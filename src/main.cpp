@@ -1,12 +1,11 @@
 //  main.cpp
 //  Efficient Compression Tool
 //  Created by Felix Hanau on 12/19/14.
-//  Copyright (c) 2014-2020 Felix Hanau.
+//  Copyright (c) 2014-2022 Felix Hanau.
 
 #include "main.h"
 #include "support.h"
 #include "miniz/miniz.h"
-#include <unistd.h>
 #include <limits.h>
 #include <atomic>
 
@@ -20,6 +19,8 @@
 
 #ifdef _WIN32
 #include <Windows.h>
+#else
+#include <unistd.h>
 #endif
 
 static std::atomic<size_t> processedfiles;
@@ -29,8 +30,8 @@ static std::atomic<long long> savings;
 static void Usage() {
     printf (
             "Efficient Compression Tool\n"
-            "(c) 2014-2020 Felix Hanau.\n"
-            "Version 0.8.3"
+            "(c) 2014-2022 Felix Hanau.\n"
+            "Version 0.9.1"
 #ifdef __DATE__
             " compiled on %s\n"
 #endif
