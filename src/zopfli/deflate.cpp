@@ -423,7 +423,7 @@ static void AddLZ77Data(const unsigned short* litlens,
       assert(ll_lengths[litlen] > 0);
 #ifdef FAST_BITWRITER
       AddBits2(ll_symbols[litlen], ll_lengths[litlen], out, &bits);
-#else 
+#else
       AddHuffmanBits(ll_symbols[litlen], ll_lengths[litlen], bp, out, outsize);
 #endif
 
@@ -479,7 +479,7 @@ static size_t AbsDiff(size_t x, size_t y) {
 /*
  Change the population counts in a way that the consequent Hufmann tree
  compression, especially its rle-part will be more likely to compress this data
- more efficiently. length containts the size of the histogram.
+ more efficiently. length contains the size of the histogram.
  */
 static void OptimizeHuffmanCountsForRlezop(int length, size_t* counts) {
   int i, k, stride;
@@ -587,7 +587,7 @@ void OptimizeHuffmanCountsForRle(int length, size_t* counts) {
   // Let's not spoil any of the existing good rle codes.
   // Mark any seq of 0's that is longer as 5 as a good_for_rle.
   // Mark any seq of non-0's that is longer as 7 as a good_for_rle.
-  int symbol = counts[0];
+  size_t symbol = counts[0];
   int stride = 0;
   for (i = 0; i < length + 1; ++i) {
     if (i == length || counts[i] != symbol) {
@@ -1133,9 +1133,9 @@ static void DeflateDynamicBlock2(const ZopfliOptions* options, const unsigned ch
     size_t inend = store->end;
     size_t blocksize = inend - instart;
     store->btype = 2;
-    
+
     ZopfliInitLZ77Store(&store->store);
-    
+
     if (blocksize <= options->skipdynamic){
       store->btype = 1;
       ZopfliLZ77OptimalFixed(options, in, instart, inend, &store->store, 0);
@@ -1143,7 +1143,7 @@ static void DeflateDynamicBlock2(const ZopfliOptions* options, const unsigned ch
     else{
       ZopfliLZ77Optimal2(options, in, instart, inend, &store->store, 1, store->statsp, 0);
     }
-    
+
     /* For small block, encoding with fixed tree can be smaller. For large block,
      don't bother doing this expensive test, dynamic tree will be better.*/
     if (blocksize > options->skipdynamic && store->store.size < options->trystatic){
@@ -1198,7 +1198,7 @@ static void DeflateSplittingFirst2(
   }
 
   if (twiceMode & 1){
-    int j = 0;
+    unsigned j = 0;
 
     for(;;){
       ZopfliInitLZ77Store(twiceStore);
@@ -1258,7 +1258,7 @@ static void ZopfliDeflateMulti(const ZopfliOptions* options, int final,
     }
   }
 
-  for (int it = 0; it <= options->twice; it++) {
+  for (unsigned it = 0; it <= options->twice; it++) {
     size_t i = 0;
     size_t npoints = 0;
     size_t* splitpoints = 0;
@@ -1306,7 +1306,7 @@ static void DeflateSplittingFirst(const ZopfliOptions* options,
   SymbolStats* statsp = 0;
   ZopfliBlockSplit(options, in, instart, inend, &splitpoints, &npoints, &statsp, twiceMode, *twiceStore);
 
-  ZopfliLZ77Store* stores;
+  ZopfliLZ77Store* stores = 0;
   if (twiceMode & 1){
     stores = (ZopfliLZ77Store*)malloc((npoints + 1) * sizeof(ZopfliLZ77Store));
     if(!stores){
@@ -1322,7 +1322,7 @@ static void DeflateSplittingFirst(const ZopfliOptions* options,
   }
   if (twiceMode & 1){
     ZopfliInitLZ77Store(twiceStore);
-    for(int i = 0; i < npoints + 1; i++){
+    for(size_t i = 0; i < npoints + 1; i++){
       twiceStore->litlens = (unsigned short*)realloc(twiceStore->litlens, sizeof(unsigned short) * (twiceStore->size + stores->size));
       twiceStore->dists = (unsigned short*)realloc(twiceStore->dists, sizeof(unsigned short) * (twiceStore->size + stores->size));
       memcpy(twiceStore->litlens + twiceStore->size, stores->litlens, stores->size * sizeof(unsigned short));
@@ -1394,7 +1394,7 @@ void ZopfliDeflate(const ZopfliOptions* options, int final,
     else{
       unsigned char cache = costmodelnotinited;
       ZopfliDeflatePart(options, final2, in, i, i + size, bp, out, outsize, &costmodelnotinited, 1, &lf);
-      for (int it = 0; it < options->twice; it++) {
+      for (unsigned it = 0; it < options->twice; it++) {
         costmodelnotinited = cache;
         ZopfliDeflatePart(options, final2, in, i, i + size, bp, out, outsize, &costmodelnotinited, 2 + (it != options->twice - 1), &lf);
       }

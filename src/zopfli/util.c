@@ -117,6 +117,20 @@ int ZopfliGetDistSymbol(int dist) {
 #endif
 }
 
+int ZopfliNextDistSymbol(int sym) {
+  if (sym < 20) {return 0;}
+  if (sym == 20) {return 1537;}
+  if (sym == 21) {return 2049;}
+  if (sym == 22) {return 3073;}
+  if (sym == 23) {return 4097;}
+  if (sym == 24) {return 6145;}
+  if (sym == 25) {return 8193;}
+  if (sym == 26) {return 12289;}
+  if (sym == 27) {return 16385;}
+  if (sym == 28) {return 24577;}
+  return 32769;
+}
+
 unsigned ZopfliGetLengthExtraBits(unsigned l) {
   static const unsigned table[259] = {
     0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 1, 1, 1, 1,
@@ -206,7 +220,7 @@ static const ZopfliOptionsMin opt[8] =
   { 3, 1, 1, 2000,    0, 180,  200}, /* 5 */
   { 8, 1, 1, 1300,  800,  80,  200}, /* 6 */
   {13, 1, 1, 1000, 1800,  80,  200}, /* 7 */
-  {60, 1, 2,  800, 2000,  80,  120}, /* 8 */
+  {40, 1, 2,  800, 2000,  80,  120}, /* 8 */
   {60, 2, 3,  800, 3000,  80,  100}  /* 9 */
 };
 
@@ -214,7 +228,9 @@ void ZopfliInitOptions(ZopfliOptions* options, unsigned _mode, unsigned multithr
   options->twice = (_mode - (_mode % 10000)) / 10000;
   unsigned mode = _mode % 10000 > 9 ? 9 : _mode % 10000;
   if (mode < 2){
-    mode = 2;
+    //mode 1 means zlib is used instead, use negative iterations to indicate this.
+    options->numiterations = -1;
+    return;
   }
 
   ZopfliOptionsMin min = opt[mode - 2];

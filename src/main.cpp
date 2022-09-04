@@ -5,6 +5,7 @@
 
 #include "main.h"
 #include "support.h"
+#include "gztools.h"
 #include "miniz/miniz.h"
 #include <limits.h>
 #include <atomic>
@@ -31,21 +32,21 @@ static void Usage() {
     printf (
             "Efficient Compression Tool\n"
             "(c) 2014-2022 Felix Hanau.\n"
-            "Version 0.9.1"
+            "Version 0.9.3"
 #ifdef __DATE__
             " compiled on %s\n"
 #endif
             "Folder support "
-#ifdef BOOST_SUPPORTED
+#ifdef FS_SUPPORTED
             "enabled\n"
 #else
             "disabled\n"
 #endif
 
-            "Losslessly optimizes GZIP, ZIP, JPEG and PNG images\n"
-            "Usage: ECT [Options] Files"
-#ifdef BOOST_SUPPORTED
-            "/Folders"
+            "Losslessly optimizes GZIP, ZIP, JPEG and PNG files\n"
+            "Usage: ect [Options] files"
+#ifdef FS_SUPPORTED
+            "/folders"
 #endif
             "...\n"
             "Options:\n"
@@ -54,7 +55,7 @@ static void Usage() {
             " -progressive      Use progressive encoding for JPEGs\n"
             " -autorotate       Automatically rotate JPEGs, when perfectly transformable\n"
             " -autorotate=force Automatically rotate JPEGs, dropping non-transformable edge blocks\n"
-#ifdef BOOST_SUPPORTED
+#ifdef FS_SUPPORTED
             " -recurse          Recursively search directories\n"
 #endif
             " -zip              Compress file(s) with  ZIP algorithm\n"
@@ -134,43 +135,53 @@ static void ECT_ReportSavings(){
 
 static int ECTGzip(const char * Infile, const unsigned Mode, unsigned char multithreading, long long fs, unsigned ZIP, int strict, unsigned iterations, unsigned stagnations, unsigned ultra){
     if (!fs){
-        printf("%s: Compression of empty files is currently not supported\n", Infile);
-        return 2;
+      printf("%s: Compression of empty files is currently not supported\n", Infile);
+      return 2;
     }
-    int isGZ = IsGzip(Infile);
+    char* gzip_name = 0;
+    int isGZ = IsGzip(Infile, &gzip_name);
     if(isGZ == 2){
-        return 2;
+      if (gzip_name) {
+        free(gzip_name);
+      }
+      return 2;
     }
     if(isGZ == 3 && strict){
-        printf("%s: File includes extra field, file name or comment, can't be optimized in strict mode\n", Infile);
-        return 2;
+      if (gzip_name) {
+        free(gzip_name);
+      }
+      fprintf(stderr, "%s: File includes extra field or comment, can't be optimized in strict mode\n", Infile);
+      return 2;
     }
+
+    std::string out_str = ((std::string)Infile).append(ZIP ? ".zip" : isGZ ? ".tmp" : ".gz");
+    const char* out_name = out_str.c_str();
     if (ZIP || !isGZ){
-        if (exists(((std::string)Infile).append(ZIP ? ".zip" : ".gz").c_str())){
-            printf("%s: Compressed file already exists\n", Infile);
-            return 2;
-        }
-        ZopfliGzip(Infile, 0, Mode, multithreading, ZIP, iterations, stagnations, ultra);
-        return 1;
-    }
-    if (exists(((std::string)Infile).append(".ungz").c_str())){
+      if (exists(out_name)) {
+        fprintf(stderr, "%s: Compressed file already exists\n", Infile);
         return 2;
-    }
-    if (exists(((std::string)Infile).append(".ungz.gz").c_str())){
-        return 2;
-    }
-    if(ungz(Infile, ((std::string)Infile).append(".ungz").c_str())){
-        return 2;
-    }
-    ZopfliGzip(((std::string)Infile).append(".ungz").c_str(), 0, Mode, multithreading, ZIP, iterations, stagnations, ultra);
-    if (filesize(((std::string)Infile).append(".ungz.gz").c_str()) < filesize(Infile)){
-        RenameAndReplace(((std::string)Infile).append(".ungz.gz").c_str(), Infile);
+      }
+      if (ZopfliGzip(Infile, out_name, Mode, multithreading, ZIP, 0, Infile, iterations, stagnations, ultra)) {return 2;}
+      return 1;
     }
     else {
-        unlink(((std::string)Infile).append(".ungz.gz").c_str());
+      if (exists(out_name) || ZopfliGzip(Infile, out_name, Mode, multithreading, ZIP, 1, gzip_name, iterations, stagnations, ultra)) {
+        if (gzip_name) {
+          free(gzip_name);
+        }
+        return 2;
+      }
+      if (gzip_name) {
+        free(gzip_name);
+      }
+      if (filesize(out_name) < filesize(Infile)){
+        RenameAndReplace(out_name, Infile);
+      }
+      else {
+        unlink(out_name);
+      }
+      return 0;
     }
-    unlink(((std::string)Infile).append(".ungz").c_str());
-    return 0;
 }
 
 static unsigned char OptimizePNG(const char * Infile, const ECTOptions& Options){
@@ -271,7 +282,7 @@ static unsigned char OptimizeJPEG(const char * Infile, const ECTOptions& Options
 }
 
 #ifdef MP3_SUPPORTED
-#error MP3 code may corrupt metadata.
+#error MP3 code may corrupt metadata and has been disabled.
 static void OptimizeMP3(const char * Infile, const ECTOptions& Options){
     ID3_Tag orig (Infile);
     size_t start = orig.Size();
@@ -308,7 +319,7 @@ static void OptimizeMP3(const char * Infile, const ECTOptions& Options){
 unsigned fileHandler(const char * Infile, const ECTOptions& Options, int internal){
     std::string Ext = Infile;
     std::string x = Ext.substr(Ext.find_last_of(".") + 1);
-    time_t t;
+    time_t t = 0;
     unsigned error = 0;
 
     if ((Options.PNG_ACTIVE && (x == "PNG" || x == "png")) || (Options.JPEG_ACTIVE && (x == "jpg" || x == "JPG" || x == "JPEG" || x == "jpeg")) || (Options.Gzip && !internal)){
@@ -359,11 +370,6 @@ unsigned fileHandler(const char * Infile, const ECTOptions& Options, int interna
 }
 
 unsigned zipHandler(std::vector<int> args, const char * argv[], int files, const ECTOptions& Options){
-#ifdef _WIN32
-#define EXTSEP "\\"
-#else
-#define EXTSEP "/"
-#endif
     std::string extension = ((std::string)argv[args[0]]).substr(((std::string)argv[args[0]]).find_last_of(".") + 1);
     std::string zipfilename = argv[args[0]];
     size_t local_bytes = 0;
@@ -381,8 +387,8 @@ unsigned zipHandler(std::vector<int> args, const char * argv[], int files, const
     else{
         //Construct name
         if(!isDirectory(argv[args[0]])
-#ifdef BOOST_SUPPORTED
-           && boost::filesystem::is_regular_file(argv[args[0]])
+#ifdef FS_SUPPORTED
+           && std::filesystem::is_regular_file(argv[args[0]])
 #endif
            ){
             if(zipfilename.find_last_of(".") > zipfilename.find_last_of("/\\")) {
@@ -395,7 +401,7 @@ unsigned zipHandler(std::vector<int> args, const char * argv[], int files, const
 
         zipfilename += ".zip";
         if(exists(zipfilename.c_str())){
-            printf("Error: ZIP file for chosen file/folder already exists, but you didn't list it.\n");
+            printf("Error: ZIP file for chosen file/folder already exists, but is not listed.\n");
             return 1;
         }
     }
@@ -403,38 +409,45 @@ unsigned zipHandler(std::vector<int> args, const char * argv[], int files, const
     int error = 0;
     for(; error == 0 && i < files; i++){
         if(isDirectory(argv[args[i]])){
-#ifdef BOOST_SUPPORTED
-            std::string fold = boost::filesystem::canonical(argv[args[i]]).string();
-            int substr = boost::filesystem::path(fold).has_parent_path() ? boost::filesystem::path(fold).parent_path().string().length() + 1 : 0;
+#ifdef FS_SUPPORTED
+            std::string fold = std::filesystem::canonical(argv[args[i]]).generic_string();
+            int substr = std::filesystem::path(fold).has_parent_path() ? std::filesystem::path(fold).parent_path().generic_string().length() + 1 : 0;
 
-            boost::filesystem::recursive_directory_iterator a(fold), b;
-            std::vector<boost::filesystem::path> paths(a, b);
+            std::filesystem::recursive_directory_iterator a(fold), b;
+            std::vector<std::filesystem::path> paths(a, b);
             for(unsigned j = 0; j < paths.size(); j++){
-                std::string newfile = paths[j].string();
+                std::string newfile = paths[j].generic_string();
                 const char* name = newfile.erase(0, substr).c_str();
+                std::string file_string = paths[j].generic_string();
+                const char* file_path = file_string.c_str();
 
-                if(isDirectory(paths[j].string().c_str())){
+                if(isDirectory(file_path)){
                     //Only add dir if it is empty to minimize filesize
-                    std::string next = paths[j + 1].string();
-                    if ((next.compare(0, paths[j].string().size() + 1, paths[j].string() + "/") != 0 || next.compare(0, paths[j].string().size() + 1, paths[j].string() + "/") != 0)&& !mz_zip_add_mem_to_archive_file_in_place(zipfilename.c_str(), ((std::string)name + EXTSEP).c_str(), 0, 0, 0, 0, paths[j].string().c_str())) {
-                        printf("can't add directory '%s'\n", argv[args[i]]);
+                    if (j + 1 < files) {
+                        std::string next = paths[j + 1].generic_string();
+                        if (next.compare(0, file_string.size(), file_string) == 0) {
+                            continue;
+                        }
+                    }
+                    if (!mz_zip_add_mem_to_archive_file_in_place(zipfilename.c_str(), (((std::string)name) + "/").c_str(), 0, 0, 0, 0, file_path)) {
+                        printf("can't add directory '%s'\n", file_path);
                     }
                 }
                 else{
-                    long long f = filesize(paths[j].string().c_str());
+                    long long f = filesize(file_path);
                     if(f > UINT_MAX){
-                        printf("%s: file too big\n", paths[j].string().c_str());
+                        printf("%s: file too big\n", file_path);
                         continue;
                     }
                     if(f < 0){
-                        printf("%s: can't read file\n", paths[j].string().c_str());
+                        printf("%s: can't read file\n", file_path);
                         continue;
                     }
                     char* file = (char*)malloc(f);
                     if(!file){
                         exit(1);
                     }
-                    FILE * stream = fopen (paths[j].string().c_str(), "rb");
+                    FILE* stream = fopen(file_path, "rb");
                     if (!stream){
                         free(file); error = 1; continue;
                     }
@@ -442,18 +455,18 @@ unsigned zipHandler(std::vector<int> args, const char * argv[], int files, const
                         fclose(stream); free(file); error = 1; continue;
                     }
                     fclose(stream);
-                    if(!mz_zip_add_mem_to_archive_file_in_place(zipfilename.c_str(), name, file, f, 0, 0, paths[j].string().c_str())){
-                        printf("can't add file '%s'\n", paths[j].string().c_str());
+                    if(!mz_zip_add_mem_to_archive_file_in_place(zipfilename.c_str(), name, file, f, 0, 0, file_path)){
+                        printf("can't add file '%s'\n", file_path);
                         free(file); error = 1; continue;
                     }
                     else{
-                        local_bytes += filesize(paths[j].string().c_str());
+                        local_bytes += filesize(file_path);
                     }
                     free(file);
                 }
             }
             if(!paths.size()){
-                if (!mz_zip_add_mem_to_archive_file_in_place(zipfilename.c_str(), (fold.erase(0, substr) + EXTSEP).c_str(), 0, 0, 0, 0, argv[args[i]])) {
+                if (!mz_zip_add_mem_to_archive_file_in_place(zipfilename.c_str(), (fold.erase(0, substr) + "/").c_str(), 0, 0, 0, 0, argv[args[i]])) {
                     printf("can't add directory '%s'\n", argv[args[i]]);
                 }
             }
@@ -528,7 +541,7 @@ int main(int argc, const char * argv[]) {
     Options.Progressive = false;
     Options.Autorotate = 0;
     Options.Mode = 3;
-#ifdef BOOST_SUPPORTED
+#ifdef FS_SUPPORTED
     Options.Recurse = false;
 #endif
     Options.PNG_ACTIVE = true;
@@ -575,7 +588,7 @@ int main(int argc, const char * argv[]) {
             else if (strncmp(argv[i], "-keep", strlen) == 0) {Options.keep = true;}
             else if (strcmp(argv[i], "--disable-jpeg") == 0 || strcmp(argv[i], "--disable-jpg") == 0 ){Options.JPEG_ACTIVE = false;}
             else if (strcmp(argv[i], "--disable-png") == 0){Options.PNG_ACTIVE = false;}
-#ifdef BOOST_SUPPORTED
+#ifdef FS_SUPPORTED
             else if (strncmp(argv[i], "-recurse", strlen) == 0)  {Options.Recurse = 1;}
 #endif
             else if (strcmp(argv[i], "--strict") == 0) {Options.Strict = true;}
@@ -636,20 +649,20 @@ int main(int argc, const char * argv[]) {
         else {
             std::vector<std::string> fileList;
             for (int j = 0; j < files; j++){
-#ifdef BOOST_SUPPORTED
-                if (boost::filesystem::is_regular_file(argv[args[j]])){
+#ifdef FS_SUPPORTED
+                if (std::filesystem::is_regular_file(argv[args[j]])){
                     fileList.push_back(argv[args[j]]);
                 }
-                else if (boost::filesystem::is_directory(argv[args[j]])){
-                    if(Options.Recurse){boost::filesystem::recursive_directory_iterator a(argv[args[j]]), b;
-                        std::vector<boost::filesystem::path> paths(a, b);
+                else if (std::filesystem::is_directory(argv[args[j]])){
+                    if(Options.Recurse){std::filesystem::recursive_directory_iterator a(argv[args[j]]), b;
+                        std::vector<std::filesystem::path> paths(a, b);
                         for(unsigned i = 0; i < paths.size(); i++){
                             fileList.push_back(paths[i].string());
                         }
                     }
                     else{
-                        boost::filesystem::directory_iterator a(argv[args[j]]), b;
-                        std::vector<boost::filesystem::path> paths(a, b);
+                        std::filesystem::directory_iterator a(argv[args[j]]), b;
+                        std::vector<std::filesystem::path> paths(a, b);
                         for(unsigned i = 0; i < paths.size(); i++){
                             fileList.push_back(paths[i].string());
                         }
@@ -666,7 +679,7 @@ int main(int argc, const char * argv[]) {
             if (Options.FileMultithreading) {
                 std::vector<std::thread> threads;
                 std::atomic<size_t> pos(0);
-                for (int i = 0; i < Options.FileMultithreading; i++) {
+                for (unsigned i = 0; i < Options.FileMultithreading; i++) {
                     threads.emplace_back(multithreadFileLoop, fileList, &pos, Options, &error);
                 }
                 for (auto &thread : threads) {

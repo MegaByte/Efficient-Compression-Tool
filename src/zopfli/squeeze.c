@@ -140,7 +140,7 @@ typedef uint32_t U32;
 #define DICTIONARY_LOGSIZE3 15
 
 #define MAXD3 (1<<DICTIONARY_LOGSIZE3)
-#define MAX_DISTANCE3 MAXD3 - 1
+#define MAX_DISTANCE3 (MAXD3 - 1)
 #define HASH_LOG3 DICTIONARY_LOGSIZE3
 #define HASHTABLESIZE3 (1 << HASH_LOG3)
 
@@ -194,12 +194,17 @@ static void LZ4HC_Insert3 (LZ3HC_Data_Structure* hc4, const BYTE* ip)
 
 static int LZ4HC_InsertAndFindBestMatch3 (LZ3HC_Data_Structure* hc4,   /* Index table will be updated */
                                           const BYTE* ip, const BYTE* const iLimit,
-                                          unsigned matches[])
+                                          unsigned* matches)
 {
   if (iLimit - ip < 3){
     return 0;
   }
+
+  unsigned diff_dsym = 0;
+  unsigned max_match = iLimit - ip;
+  unsigned last_match = 0;
   int num = 0;
+  int last_dsym = 30;
   U16* const chainTable = hc4->chainTable;
   U32* const HashTable = hc4->hashTable;
   const BYTE* const base = hc4->base;
@@ -212,9 +217,25 @@ static int LZ4HC_InsertAndFindBestMatch3 (LZ3HC_Data_Structure* hc4,   /* Index 
   while ((matchIndex>=lowLimit))
   {
     const BYTE* match = base + matchIndex;
+    int dsym;
+    if(ip - match < diff_dsym) {
+      dsym = diff_dsym;
+    }
+    else {
+      dsym = ZopfliGetDistSymbol(ip - match);
+    }
+    if (dsym == last_dsym && (last_match == max_match || *(unsigned*)&ip[last_match - 3] != *(unsigned*)&match[last_match - 3])) {matchIndex -= chainTable[matchIndex & MAX_DISTANCE3]; continue;}
     size_t mlt = GetMatch(ip, match, iLimit, iLimit - 8) - ip;
+
     if (likely(mlt >= 3)) {
-      matches[num++] = mlt; matches[num++] = ip - match;
+      if (dsym != last_dsym) {
+        matches[num++] = last_match = mlt; matches[num++] = ip - match;
+        last_dsym = dsym;
+      }
+      else if(mlt > matches[num - 2]) {
+        matches[num - 2] = last_match = mlt; matches[num - 1] = ip - match;
+        diff_dsym = ZopfliNextDistSymbol(dsym);
+      }
     }
     matchIndex -= chainTable[matchIndex & MAX_DISTANCE3];
   }
@@ -225,7 +246,7 @@ static void GetBestLengths2(const unsigned char* in, size_t instart, size_t inen
                            SymbolStats* costcontext, unsigned* length_array, LZCache* c) {
   size_t i;
 
-  /*TODO: Put this in seperate function*/
+  /*TODO: Put this in separate function*/
   float litlentable [259];
   float* disttable = (float*)malloc(ZOPFLI_WINDOW_SIZE * sizeof(float));
   float* literals = costcontext->ll_symbols;
@@ -235,7 +256,7 @@ static void GetBestLengths2(const unsigned char* in, size_t instart, size_t inen
     for (i = 3; i < 259; i++){
       litlentable[i] = costcontext->ll_symbols[ZopfliGetLengthSymbol(i)] + ZopfliGetLengthExtraBits(i);
     }
-    for (i = 0; i < 1025; i++){
+    for (i = 1; i < 1025; i++){
       disttable[i] = costcontext->d_symbols[ZopfliGetDistSymbol(i)] + ZopfliGetDistExtraBits(i);
     }
     float counter = costcontext->d_symbols[20] + 9;
@@ -285,20 +306,21 @@ static void GetBestLengths2(const unsigned char* in, size_t instart, size_t inen
   if (!costs) exit(1); /* Allocation failed. */
   costs[0] = 0;  /* Because it's the start. */
   memset(costs + 1, 127, sizeof(float) * blocksize);
+  //Special handling for files with high redundancy
+#define RLE 1
+#define ML_MATCH 2
+#define ML_RLE 3
+  unsigned match_type = 0;
 
-  unsigned notenoughsame = instart + ZOPFLI_MAX_MATCH;
   for (i = instart; i < inend; i++) {
     size_t j = i - instart;  /* Index in the costs array and length_array. */
 
-    if (i < inend - ZOPFLI_MAX_MATCH - 1 && i > notenoughsame && *(long*)&in[i - 200] == *(long*)&in[i - 8]){
-      unsigned same = GetMatch(&in[i + 1], &in[i], &in[inend], &in[inend] - 8) - &in[i];
+    if (match_type == ML_RLE) {
       /* If we're in a long repetition of the same character and have more than
-       ZOPFLI_MAX_MATCH characters before and after our position. */
-      unsigned same2 = GetMatch(&in[i + 1 - ZOPFLI_MAX_MATCH], &in[i - ZOPFLI_MAX_MATCH], &in[i + 1], &in[i] - 7) - &in[i - ZOPFLI_MAX_MATCH];
-      if (same > ZOPFLI_MAX_MATCH
-          && same2
-          > ZOPFLI_MAX_MATCH) {
-        unsigned match = same - ZOPFLI_MAX_MATCH;
+       ZOPFLI_MAX_MATCH characters after our position. */
+      const unsigned char* match_end = GetMatch(&in[i], &in[i - 1], &in[inend], &in[inend] - 8);
+      if (match_end >= &in[i] + ZOPFLI_MAX_MATCH) {
+        unsigned match = match_end - &in[i] - ZOPFLI_MAX_MATCH + 1;
 
         float symbolcost = costcontext->ll_symbols[285] + costcontext->d_symbols[0];
         /* Set the length to reach each one to ZOPFLI_MAX_MATCH, and the cost to
@@ -310,16 +332,9 @@ static void GetBestLengths2(const unsigned char* in, size_t instart, size_t inen
           j++;
         }
 
-        notenoughsame = i + same + ZOPFLI_MAX_MATCH - 1;
-
         i += match;
       }
-      else if (same <= ZOPFLI_MAX_MATCH){
-        notenoughsame = i + same + ZOPFLI_MAX_MATCH - 1;
-      }
-      else{
-        notenoughsame = i + ZOPFLI_MAX_MATCH - same2 < i + same2 - 1 ? i + ZOPFLI_MAX_MATCH - same2 : i + same2 - 1;
-      }
+      match_type = 0;
     }
 
     unsigned short* matches = c->cache + c->pointer;
@@ -330,9 +345,10 @@ static void GetBestLengths2(const unsigned char* in, size_t instart, size_t inen
     if (numPairs){
       const unsigned short * mend = matches + numPairs;
 
-      if (*(mend - 2) == ZOPFLI_MAX_MATCH && numPairs == 2){
-
+      if (matches[0] == ZOPFLI_MAX_MATCH) {
         unsigned dist = matches[1];
+        if (dist == 1) {match_type = ML_RLE;}
+
         costs[j + ZOPFLI_MAX_MATCH] = costs[j] + disttable[dist] + litlentable[ZOPFLI_MAX_MATCH];
         length_array[j + ZOPFLI_MAX_MATCH] = ZOPFLI_MAX_MATCH + (dist << 9);
 
@@ -369,7 +385,7 @@ static void GetBestLengths2(const unsigned char* in, size_t instart, size_t inen
     float newCost = costs[j] + literals[in[i]];
     if (newCost < costs[j + 1]) {
       costs[j + 1] = newCost;
-      length_array[j + 1] = 1 + (in[i] << 24);
+      length_array[j + 1] = 1U + (in[i] << 24);
     }
   }
 
@@ -383,7 +399,7 @@ static void GetBestLengths(const ZopfliOptions* options, const unsigned char* in
                            SymbolStats* costcontext, unsigned* length_array, unsigned char storeincache, LZCache* c, unsigned mfinexport) {
   size_t i;
 
-  /*TODO: Put this in seperate function*/
+  /*TODO: Put this in separate function*/
   float litlentable [259];
   float* disttable = (float*)malloc(ZOPFLI_WINDOW_SIZE * sizeof(float));
   float* literals;
@@ -396,7 +412,7 @@ static void GetBestLengths(const ZopfliOptions* options, const unsigned char* in
     for (i = 3; i < 259; i++){
       litlentable[i] = costcontext->ll_symbols[ZopfliGetLengthSymbol(i)] + ZopfliGetLengthExtraBits(i);
     }
-    for (i = 0; i < 513; i++){
+    for (i = 1; i < 513; i++){
       disttable[i] = costcontext->d_symbols[ZopfliGetDistSymbol(i)] + ZopfliGetDistExtraBits(i);
     }
     float counter = costcontext->d_symbols[18] + 8;
@@ -463,7 +479,7 @@ static void GetBestLengths(const ZopfliOptions* options, const unsigned char* in
     for (i = 3; i < 259; i++){
       litlentable[i] = 12 + (i > 114) + ZopfliGetLengthExtraBits(i);
     }
-    for (i = 0; i < 1025; i++){
+    for (i = 1; i < 1025; i++){
       disttable[i] = ZopfliGetDistExtraBits(i);
     }
     for (; i < 2049; i++){
@@ -516,20 +532,18 @@ static void GetBestLengths(const ZopfliOptions* options, const unsigned char* in
     matches = alloca(513 * sizeof(unsigned short));
   }
 
-  unsigned notenoughsame = instart + ZOPFLI_MAX_MATCH;
+  unsigned match_type = 0;
+  unsigned dist_258 = inend + 1;
   for (i = instart; i < inend; i++) {
     size_t j = i - instart;  /* Index in the costs array and length_array. */
 
-    //You think ECT will choke on files with minimum entropy? Think again!
-    if (i < inend - ZOPFLI_MAX_MATCH - 1 && i > notenoughsame && *(long*)&in[i - 200] == *(long*)&in[i - 8]){
-      unsigned same = GetMatch(&in[i + 1], &in[i], &in[inend], &in[inend] - 8) - &in[i];
+    //Faster pathway for files with minimum entropy
+    if (match_type == ML_RLE) {
       /* If we're in a long repetition of the same character and have more than
-       ZOPFLI_MAX_MATCH characters before and after our position. */
-      unsigned same2 = GetMatch(&in[i + 1 - ZOPFLI_MAX_MATCH], &in[i - ZOPFLI_MAX_MATCH], &in[i + 1], &in[i] - 7) - &in[i - ZOPFLI_MAX_MATCH];
-      if (same > ZOPFLI_MAX_MATCH
-          && same2
-          > ZOPFLI_MAX_MATCH) {
-        unsigned match = same - ZOPFLI_MAX_MATCH;
+       ZOPFLI_MAX_MATCH characters after our position. */
+      const unsigned char* match_end = GetMatch(&in[i], &in[i - 1], &in[inend], &in[inend] - 8);
+      if (match_end >= &in[i] + ZOPFLI_MAX_MATCH) {
+        unsigned match = match_end - &in[i] - ZOPFLI_MAX_MATCH + 1;
 
         float symbolcost = costcontext ? costcontext->ll_symbols[285] + costcontext->d_symbols[0] : 13;
         /* Set the length to reach each one to ZOPFLI_MAX_MATCH, and the cost to
@@ -543,32 +557,39 @@ static void GetBestLengths(const ZopfliOptions* options, const unsigned char* in
 
           if (mfinexport & 2 && i + match > inend - ZOPFLI_MAX_MATCH - 1 && i <= inend - ZOPFLI_MAX_MATCH - 1) {
             unsigned now = inend - ZOPFLI_MAX_MATCH - i;
-            Bt3Zip_MatchFinder_Skip(&p, now);
+            Bt3Zip_MatchFinder_Skip2(&p, now);
             CopyMF(&p, &mf);
             right = 1;
-            Bt3Zip_MatchFinder_Skip(&p, match - now);
-
+            Bt3Zip_MatchFinder_Skip2(&p, match - now);
           }
           else{
-            Bt3Zip_MatchFinder_Skip(&p, match);
+            if (match > 32768) {
+              p.buffer = &in[i + match - 1];
+              memset(p.hash, 0, LZFIND_HASH_SIZE * sizeof(unsigned));
+              p.cyclicBufferPos = 0;
+              p.pos = ZOPFLI_WINDOW_SIZE;
+              Bt3Zip_MatchFinder_Skip2(&p, 1);
+            }
+            else {
+              Bt3Zip_MatchFinder_Skip2(&p, match);
+            }
           }
-        notenoughsame = i + same + ZOPFLI_MAX_MATCH - 1;
-
         i += match;
       }
-      else if (same <= ZOPFLI_MAX_MATCH){
-        notenoughsame = i + same + ZOPFLI_MAX_MATCH - 1;
-      }
-      else{
-        notenoughsame = i + ZOPFLI_MAX_MATCH - same2 < i + same2 - 1 ? i + ZOPFLI_MAX_MATCH - same2 : i + same2 - 1;
-      }
+      match_type = i + ZOPFLI_MAX_MATCH < inend;
     }
 
     int numPairs;
     if (!storeincache){
-      numPairs = Bt3Zip_MatchFinder_GetMatches(&p, matches);
+      if (!match_type) {
+        numPairs = Bt3Zip_MatchFinder_GetMatches(&p, matches);
+      } else if (match_type == RLE) {
+        numPairs = Bt3Zip_MatchFinder_GetMatches2(&p, matches); match_type = 0;
+      } else {
+        numPairs = Bt3Zip_MatchFinder_GetMatches3(&p, matches, dist_258); match_type = 0;
+      }
     }
-    else{
+    else {
         if (c->size < c->pointer + (ZOPFLI_MAX_MATCH - ZOPFLI_MIN_MATCH + 1) * 2 + 1){
           c->size *= 2;
           c->cache = realloc(c->cache, c->size * sizeof(unsigned short));
@@ -577,12 +598,15 @@ static void GetBestLengths(const ZopfliOptions* options, const unsigned char* in
         numPairs = Bt3Zip_MatchFinder_GetMatches(&p, matches);
         *(matches - 1) = numPairs;
         c->pointer += numPairs + 1;
+        match_type = 0;
     }
     if (numPairs){
       const unsigned short * mend = matches + numPairs;
-
       //It would be really nice to get this faster, but that seems impossible. Using AVX1 is slower.
-      if (*(mend - 2) == ZOPFLI_MAX_MATCH && numPairs == 2){
+      if (matches[0] == ZOPFLI_MAX_MATCH) {
+        dist_258 = matches[1];
+        if (dist_258 == 1) {match_type = ML_RLE;}
+        else if (i + ZOPFLI_MAX_MATCH < inend && in[i + ZOPFLI_MAX_MATCH] == in[i + ZOPFLI_MAX_MATCH - dist_258]) {match_type = ML_MATCH;}
         unsigned dist = matches[1];
         costs[j + ZOPFLI_MAX_MATCH] = costs[j] + disttable[dist] + litlentable[ZOPFLI_MAX_MATCH];
         length_array[j + ZOPFLI_MAX_MATCH] = ZOPFLI_MAX_MATCH + (dist << 9);
@@ -595,15 +619,28 @@ static void GetBestLengths(const ZopfliOptions* options, const unsigned char* in
       }
 #endif
       else{
+        if (*(mend - 2) == ZOPFLI_MAX_MATCH && i + ZOPFLI_MAX_MATCH < inend && in[i + ZOPFLI_MAX_MATCH] == in[i + ZOPFLI_MAX_MATCH - *(mend - 1)]){match_type = ML_MATCH; dist_258 = *(mend - 1);}
+        else if (matches[1] == 1 && matches[0] > 3 && i + ZOPFLI_MAX_MATCH < inend) {match_type = RLE;}
         float price = costs[j];
         unsigned short* mp = matches;
 
         unsigned curr = ZOPFLI_MIN_MATCH;
-        while (mp < mend){
+        while (mp < mend) {
           unsigned len = *mp++;
           unsigned dist = *mp++;
           float price2 = price + disttable[dist];
           dist <<=9;
+
+          /* Speed hack to not consider matches that do not seem promising. While
+           * this may degrade compression by a tiny amount, this is acceptable as
+           * it only affects the first iteration, this should be corrected in
+           * subsequent iterations on higher levels and a high threshold is chosen. */
+          float old_costs = costs[j + len];
+          float new_costs = price2 + litlentable[len];
+          if (new_costs > old_costs + 6.0) {
+            curr = len + 1;
+            continue;
+          }
           for (; curr <= len; curr++) {
             float x = price2 + litlentable[curr];
             if (x < costs[j + curr]){
@@ -619,7 +656,7 @@ static void GetBestLengths(const ZopfliOptions* options, const unsigned char* in
     float newCost = costs[j] + literals[in[i]];
     if (newCost < costs[j + 1]) {
       costs[j + 1] = newCost;
-      length_array[j + 1] = 1 + (in[i] << 24);
+      length_array[j + 1] = 1U + (in[i] << 24);
     }
 
     if (i == inend - ZOPFLI_MAX_MATCH - 1 && mfinexport & 2){
@@ -652,7 +689,7 @@ static void GetBestLengthsultra2(const unsigned char* in, size_t instart, size_t
   for (i = 3; i < 259; i++){
     litlentable[i] = costcontext->ll_symbols[ZopfliGetLengthSymbol(i)] + ZopfliGetLengthExtraBits(i);
   }
-  for (i = 0; i < 32768; i++){
+  for (i = 1; i < 32768; i++){
     disttable[i] = costcontext->d_symbols[ZopfliGetDistSymbol(i)] + ZopfliGetDistExtraBits(i);
   }
 
@@ -668,8 +705,8 @@ static void GetBestLengthsultra2(const unsigned char* in, size_t instart, size_t
   LZ3HC_Data_Structure h3;
   LZ4HC_init3(&h3, &in[windowstart]);
 
-  unsigned matchesarr[32768 * 2 + 1];
-    unsigned* matches = matchesarr;
+  unsigned matchesarr[30 * 2 + 1];
+  unsigned* matches = matchesarr;
   for (i = instart; i < inend; i++) {
     size_t j = i - instart;  /* Index in the costs array and length_array. */
 
@@ -680,13 +717,11 @@ static void GetBestLengthsultra2(const unsigned char* in, size_t instart, size_t
       unsigned price = costs[j];
       unsigned* mp = matches;
 
-      unsigned curr = ZOPFLI_MIN_MATCH;
       while (mp < mend){
-        curr = ZOPFLI_MIN_MATCH;
         unsigned len = *mp++;
         unsigned dist = *mp++;
         unsigned price2 = price + disttable[dist];
-        for (; curr <= len; curr++) {
+        for (unsigned curr = ZOPFLI_MIN_MATCH; curr <= len; curr++) {
           unsigned x = price2 + litlentable[curr];
           if (x < costs[j + curr]){
             costs[j + curr] = x;
@@ -700,7 +735,7 @@ static void GetBestLengthsultra2(const unsigned char* in, size_t instart, size_t
     unsigned newCost = costs[j] + literals[in[i]];
     if (newCost < costs[j + 1]) {
       costs[j + 1] = newCost;
-      length_array[j + 1] = 1 + (in[i] << 24);
+      length_array[j + 1] = 1U + (in[i] << 24);
     }
   }
 
@@ -717,7 +752,7 @@ the amount of lz77 symbols.
 static void TraceBackwards(size_t size, const unsigned* length_array,
                            unsigned** path, size_t* pathsize) {
   size_t osize = size * sizeof(unsigned);
-  size_t allocsize = size / 258 + 50;
+  size_t allocsize = size / ZOPFLI_MAX_MATCH + 50;
   *path = (unsigned*)malloc(allocsize * sizeof(unsigned));
   for (;size;) {
     unsigned space = allocsize - (*pathsize);
@@ -795,7 +830,7 @@ static void FollowPath(unsigned* path, size_t pathsize, ZopfliLZ77Store* store) 
 /*
  Calculates the entropy of each symbol, based on the counts of each symbol. The
  result is similar to the result of ZopfliCalculateBitLengths, but with the
- actual theoritical bit lengths according to the entropy. Since the resulting
+ actual theoretical bit lengths according to the entropy. Since the resulting
  values are fractional, they cannot be used to encode the tree specified by
  DEFLATE.
  */
@@ -968,7 +1003,7 @@ static void ZopfliLZ77Optimal(const ZopfliOptions* options,
     ZopfliInitLZ77Store(&currentstore);
 
     //TODO: This is very powerful and needs additional tuning.
-    if ((i == options->numiterations - 1 && options->numiterations > 5)|| (i == 9/* && !options->ultra*/) || i == 30){//TODO:Disabling this helps with high iters
+    if ((i == options->numiterations - 1 && options->numiterations > 5)|| (i == 9/* && !options->ultra*/) || i == 30){//TODO:Disabling this helps with high iters, also with enwik -6
       unsigned bl[288];
 
       OptimizeHuffmanCountsForRle(32, beststats.dists);
