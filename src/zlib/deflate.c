@@ -242,6 +242,8 @@ int deflateInit2_(strm, level, method, windowBits, memLevel, strategy,
 
     if (windowBits < 0) { /* suppress zlib wrapper */
         wrap = 0;
+        if (windowBits < -15)
+            return Z_STREAM_ERROR;
         windowBits = -windowBits;
     }
     if (memLevel < 1 || memLevel > MAX_MEM_LEVEL || method != Z_DEFLATED ||
@@ -415,35 +417,49 @@ int deflateTune(strm, good_length, max_lazy, nice_length, max_chain)
 }
 
 /* =========================================================================
- * For the default windowBits of 15 and memLevel of 8, this function returns
- * a close to exact, as well as small, upper bound on the compressed size.
- * They are coded as constants here for a reason--if the #define's are
- * changed, then this function needs to be changed as well.  The return
- * value for 15 and 8 only works for those exact settings.
+ * For the default windowBits of 15 and memLevel of 8, this function returns a
+ * close to exact, as well as small, upper bound on the compressed size. This
+ * is an expansion of ~0.03%, plus a small constant.
  *
- * For any setting other than those defaults for windowBits and memLevel,
- * the value returned is a conservative worst case for the maximum expansion
- * resulting from using fixed blocks instead of stored blocks, which deflate
- * can emit on compressed data for some combinations of the parameters.
+ * For any setting other than those defaults for windowBits and memLevel, one
+ * of two worst case bounds is returned. This is at most an expansion of ~4% or
+ * ~13%, plus a small constant.
  *
- * This function could be more sophisticated to provide closer upper bounds for
- * every combination of windowBits and memLevel.  But even the conservative
- * upper bound of about 14% expansion does not seem onerous for output buffer
- * allocation.
+ * Both the 0.03% and 4% derive from the overhead of stored blocks. The first
+ * one is for stored blocks of 16383 bytes (memLevel == 8), whereas the second
+ * is for stored blocks of 127 bytes (the worst case memLevel == 1). The
+ * expansion results from five bytes of header for each stored block.
+ *
+ * The larger expansion of 13% results from a window size less than or equal to
+ * the symbols buffer size (windowBits <= memLevel + 7). In that case some of
+ * the data being compressed may have slid out of the sliding window, impeding
+ * a stored block from being emitted. Then the only choice is a fixed or
+ * dynamic block, where a fixed block limits the maximum expansion to 9 bits
+ * per 8-bit byte, plus 10 bits for every block. The smallest block size for
+ * which this can occur is 255 (memLevel == 2).
+ *
+ * Shifts are used to approximate divisions, for speed.
  */
 uint64_t deflateBound(z_streamp strm, uint64_t sourceLen)
 {
     deflate_state *s;
-    uint64_t complen, wraplen;
+    uint64_t fixedlen, storelen, wraplen;
     uint8_t *str;
 
-    /* conservative upper bound for compressed data */
-    complen = sourceLen +
-              ((sourceLen + 7) >> 3) + ((sourceLen + 63) >> 6) + 5;
+    /* upper bound for fixed blocks with 9-bit literals and length 255
+       (memLevel == 2, which is the lowest that may not use stored blocks) --
+       ~13% overhead plus a small constant */
+    fixedlen = sourceLen + (sourceLen >> 3) + (sourceLen >> 8) +
+               (sourceLen >> 9) + 4;
 
-    /* if can't get parameters, return conservative bound plus zlib wrapper */
+    /* upper bound for stored blocks with length 127 (memLevel == 1) --
+       ~4% overhead plus a small constant */
+    storelen = sourceLen + (sourceLen >> 5) + (sourceLen >> 7) +
+               (sourceLen >> 11) + 7;
+
+    /* if can't get parameters, return larger bound plus a zlib wrapper */
     if (deflateStateCheck(strm))
-        return complen + 6;
+        return (fixedlen > storelen ? fixedlen : storelen) + 6;
 
     /* compute wrapper length */
     s = strm->state;
@@ -454,6 +470,7 @@ uint64_t deflateBound(z_streamp strm, uint64_t sourceLen)
     case 1:                                 /* zlib wrapper */
         wraplen = 6 + (s->strstart ? 4 : 0);
         break;
+#ifdef GZIP
     case 2:                                 /* gzip wrapper */
         wraplen = 18;
         if (s->gzhead != Z_NULL) {          /* user-supplied gzip header */
@@ -473,15 +490,17 @@ uint64_t deflateBound(z_streamp strm, uint64_t sourceLen)
                 wraplen += 2;
         }
         break;
+#endif
     default:                                /* for compiler happiness */
         wraplen = 6;
     }
 
-    /* if not default parameters, return conservative bound */
+    /* if not default parameters, return one of the conservative bounds */
     if (s->w_bits != 15 || s->hash_bits != 8 + 7)
-        return complen + wraplen;
+        return (s->w_bits <= s->hash_bits ? fixedlen : storelen) + wraplen;
 
-    /* default settings: return tight bound for that case */
+    /* default settings: return tight bound for that case -- ~0.03% overhead
+       plus a small constant */
     return sourceLen + (sourceLen >> 12) + (sourceLen >> 14) +
            (sourceLen >> 25) + 13 - 6 + wraplen;
 }
@@ -819,7 +838,7 @@ static void lm_init (deflate_state* s)
 /* longest_match() with minor change to improve performance (in terms of
  * execution time).
  *
- * The pristine longest_match() function is sketched bellow (strip the
+ * The pristine longest_match() function is sketched below (strip the
  * then-clause of the "#ifdef UNALIGNED_OK"-directive)
  *
  * ------------------------------------------------------------
@@ -863,7 +882,7 @@ static void lm_init (deflate_state* s)
  *       lot easier for compiler to promote this quantity to register and keep
  *       its value throughout the entire small loop.
  *
- * 2) Transfrom s3 such that it examines sizeof(long)-byte-match at a time.
+ * 2) Transform s3 such that it examines sizeof(long)-byte-match at a time.
  *    This is done by:
  *        ------------------------------------------------
  *        v1 = load from "scan" by sizeof(long) bytes
@@ -986,7 +1005,7 @@ IPos cur_match;                             /* current match */
       unsigned scan_start24 = scan_start32 & 0xFFFFFF;
       uint8_t * win = s->window;
       for (;;) {
-        if (((*(unsigned*)(win + cur_match)) & 0xFFFFFF) == scan_start24) break;
+        if (unlikely(((*(unsigned*)(win + cur_match)) & 0xFFFFFF) == scan_start24)) break;
         NEXT_CHAIN;
       }
     }
@@ -999,9 +1018,8 @@ IPos cur_match;                             /* current match */
          * matched, and NEXT_CHAIN to try different place.
          */
         uint8_t * win = s->window;
-      if (best_len < MIN_MATCH) {
-        }
-      else if (best_len >= 7) {
+        if (best_len < MIN_MATCH) {
+        } else if (best_len >= 7) {
           /* current len >= 7 (looking for 8+ bytes); compare first and last 8 bytes */
           for (;;) {
             IPos cur_match2 = cur_match - OFF;
@@ -1029,22 +1047,20 @@ IPos cur_match;                             /* current match */
                       uint64_t mv = *(uint64_t*)(void*)match;
                       uint64_t xor = sv ^ mv;
                       if (xor) {
-                          scan += __builtin_ctzll(xor) / 8;
+                          scan += (__builtin_ctzll(xor) >> 3);
                           break;
                       }
-                      scan += 8;
-                      match += 8;
 
-                      sv = *(uint64_t*)(void*)scan;
-                      mv = *(uint64_t*)(void*)match;
+                      sv = *(uint64_t*)(void*)(scan + 8);
+                      mv = *(uint64_t*)(void*)(match + 8);
                       xor = sv ^ mv;
                       if (xor) {
-                          scan += __builtin_ctzll(xor) / 8;
+                          scan += 8 + (__builtin_ctzll(xor) >> 3);
                           break;
                       }
-                      scan += 8;
-                      match += 8;
-                  } while (scan < strend);
+                      scan += 16;
+                      match += 16;
+                  } while (likely(scan < strend));
 
         Assert(scan <= s->window+(uint32_t)(s->window_size-1), "wild scan");
 
@@ -1192,7 +1208,7 @@ deflate_state *s;
            *    o. the pointer advance forward, and
            *    o. demote the variable 'm' to be static to the loop, and
            *       choose type "Pos" (instead of 'unsigned int') for the
-           *       variable to avoid unncessary zero-extension.
+           *       variable to avoid unnecessary zero-extension.
            */
           {
             Pos *q = p - n;

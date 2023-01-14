@@ -115,7 +115,7 @@ static int gz_look(gz_statep state)
 
     /* look for gzip magic bytes -- if there, do gzip decoding (note: there is
        a logical dilemma here when considering the case of a partially written
-       gzip file, to wit, if a single 31 byte is written, then we cannot tell
+       gzip file, to with, if a single 31 byte is written, then we cannot tell
        whether this is a single-byte file, or just a partially written gzip
        file -- for here we assume that if a gzip file is being written, then
        the header will be written in a single operation, so that reading a
@@ -141,11 +141,9 @@ static int gz_look(gz_statep state)
        the output buffer is larger than the input buffer, which also assures
        space for gzungetc() */
     state->x.next = state->out;
-    if (strm->avail_in) {
-        memcpy(state->x.next, strm->next_in, strm->avail_in);
-        state->x.have = strm->avail_in;
-        strm->avail_in = 0;
-    }
+    memcpy(state->x.next, strm->next_in, strm->avail_in);
+    state->x.have = strm->avail_in;
+    strm->avail_in = 0;
     state->how = COPY;
     state->direct = 1;
     return 0;

@@ -498,7 +498,6 @@ static unsigned TryOptimize(unsigned char* image, size_t imagesize, unsigned w, 
     }
   }
   if (error) {
-    printf("Encoding error %u: %s\n", error, lodepng_error_text(error));
     return error;
   }
   if(best_filter != 6){
@@ -507,7 +506,7 @@ static unsigned TryOptimize(unsigned char* image, size_t imagesize, unsigned w, 
   return 0;
 }
 
-static unsigned ZopfliPNGOptimize(const std::vector<unsigned char>& origpng, const ZopfliPNGOptions& png_options, std::vector<unsigned char>* resultpng, int best_filter,
+static unsigned ZopfliPNGOptimize(const char * Infile, const std::vector<unsigned char>& origpng, const ZopfliPNGOptions& png_options, std::vector<unsigned char>* resultpng, int best_filter,
                                   const std::vector<unsigned char>& filters, unsigned palette_filter, std::vector<unsigned char>& filter_bank, int filter_index) {
   unsigned char* image = 0;
   size_t imagesize = 0;
@@ -516,44 +515,44 @@ static unsigned ZopfliPNGOptimize(const std::vector<unsigned char>& origpng, con
 
   unsigned error = lodepng::decode(&image, imagesize, w, h, inputstate, &origpng[0], origpng.size());
 
-  if (error) {
-    printf("Decoding error %i: %s\n", error, lodepng_error_text(error));
-
-    return error;
-  }
-
   bool bit16 = false;  // Using 16-bit per channel raw image
-  if (inputstate.info_png.color.bitdepth == 16 && !png_options.lossy_8bit) {
+  if (!error && inputstate.info_png.color.bitdepth == 16 && !png_options.lossy_8bit) {
     // Decode as 16-bit
     free(image);
-    image = 0;
     error = lodepng::decode(&image, imagesize, w, h, &origpng[0], origpng.size(), LCT_RGBA, 16);
     bit16 = true;
   }
-  if (!error) {
-    // If lossy_transparent, remove RGB information from pixels with alpha=0
-    if (png_options.lossy_transparent && !bit16) {
-      LossyOptimizeTransparent(&inputstate, image, w, h, best_filter < 5 ? best_filter : 1);
-    }
+
+  if (error) {
+    fprintf(stderr, "%s decoding error %i: %s\n", Infile, error, lodepng_error_text(error));
+    return error;
   }
+  // If lossy_transparent, remove RGB information from pixels with alpha=0
+  if (png_options.lossy_transparent && !bit16) {
+    LossyOptimizeTransparent(&inputstate, image, w, h, best_filter < 5 ? best_filter : 1);
+  }
+
   std::vector<unsigned char> temp;
   error = TryOptimize(image, imagesize, w, h, bit16, inputstate, &png_options, &temp, best_filter, filters, palette_filter);
   free(image);
-  image = 0;
-  if (!error) {
-    std::vector<unsigned char> new_filters;
-    lodepng::getFilterTypes(new_filters, *resultpng);
-    if (filter_bank.size() < (filter_index + 1) * h) filter_bank.resize((filter_index + 1) * h);
-    std::copy(new_filters.begin(), new_filters.end(), filter_bank.begin() + filter_index * h);
-    (*resultpng).swap(temp);  // Store best result so far in the output.
+  if (error) {
+    fprintf(stderr, "%s encoding error %u: %s\n", Infile, error, lodepng_error_text(error));
+    return error;
   }
+
+  std::vector<unsigned char> new_filters;
+  lodepng::getFilterTypes(new_filters, *resultpng);
+  if (filter_bank.size() < (filter_index + 1) * h) filter_bank.resize((filter_index + 1) * h);
+  std::copy(new_filters.begin(), new_filters.end(), filter_bank.begin() + filter_index * h);
+  (*resultpng).swap(temp);  // Store best result so far in the output.
+
   if (!png_options.strip) {
     std::vector<std::string> names[3];
     std::vector<std::vector<unsigned char> > chunks[3];
     lodepng::getChunks(names, chunks, origpng);
     lodepng::insertChunks(*resultpng, chunks);
   }
-  return error;
+  return 0;
 }
 
 int Zopflipng(bool strip, const char * Infile, bool strict, unsigned Mode, int filter, unsigned multithreading, unsigned quiet, unsigned iterations, unsigned stagnations, unsigned ultra, std::vector<unsigned char>& filter_bank, int filter_index) {
@@ -571,11 +570,15 @@ int Zopflipng(bool strip, const char * Infile, bool strict, unsigned Mode, int f
   std::vector<unsigned char> origpng;
 
   std::vector<unsigned char> filters;
-  lodepng::load_file(origpng, Infile);
+  unsigned error = lodepng::load_file(origpng, Infile);
+  if (error) {
+    fprintf(stderr, "Could not load PNG %s\n", Infile);
+    return -1;
+  }
   if (filter == 6 || filter == 14) {
     lodepng::getFilterTypes(filters, origpng);
     if(!filters.size()){
-      printf("Could not load PNG filters\n");
+      fprintf(stderr, "%s: Could not load PNG filters\n", Infile);
       return -1;
     }
   }
@@ -587,8 +590,11 @@ int Zopflipng(bool strip, const char * Infile, bool strict, unsigned Mode, int f
     lodepng::randomFilter(&filters[filter_bank.size() + h], filters.size() - filter_bank.size() - h);
   }
   std::vector<unsigned char> resultpng;
-  if (ZopfliPNGOptimize(origpng, png_options, &resultpng, filter, filters, palette_filter, filter_bank, filter_index)) {return -1;}
+  if (ZopfliPNGOptimize(Infile, origpng, png_options, &resultpng, filter, filters, palette_filter, filter_bank, filter_index)) {return -1;}
   if (resultpng.size() >= origpng.size()) {return 1;}
-  lodepng::save_file(resultpng, Infile);
+  if (lodepng::save_file(resultpng, Infile) != 0) {
+    fprintf(stderr, "Failed to write to file %s\n", Infile);
+    return -1;
+  }
   return 0;
 }
