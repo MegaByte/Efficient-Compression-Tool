@@ -448,7 +448,7 @@ static void GetBestLengths2(const unsigned char* in, size_t instart, size_t inen
 }
 
 static void GetBestLengths(const ZopfliOptions* options, const unsigned char* in, size_t instart, size_t inend,
-                           SymbolStats* costcontext, unsigned* length_array, unsigned char storeincache, LZCache* c, unsigned mfinexport) {
+                           SymbolStats* costcontext, unsigned* length_array, unsigned char storeincache, LZCache* c, unsigned mfinexport, unsigned char exact_run) {
   size_t i;
 
   /*TODO: Put this in separate function*/
@@ -686,10 +686,11 @@ static void GetBestLengths(const ZopfliOptions* options, const unsigned char* in
           /* Speed hack to not consider matches that do not seem promising. While
            * this may degrade compression by a tiny amount, this is acceptable as
            * it only affects the first iteration, this should be corrected in
-           * subsequent iterations on higher levels and a high threshold is chosen. */
+           * subsequent iterations on higher levels and a high threshold is chosen.
+           * Disabled when exact_run is set (e.g. last two iterations) for best density. */
           float old_costs = costs[j + len];
           float new_costs = price2 + litlentable[len];
-          if (new_costs > old_costs + 6.0) {
+          if (!exact_run && new_costs > old_costs + 6.0) {
             curr = len + 1;
             continue;
           }
@@ -933,7 +934,7 @@ store: place to output the LZ77 data
 returns the cost that was, according to the costmodel, needed to get to the end.
     This is not the actual cost.
 */
-static void LZ77OptimalRun(const ZopfliOptions* options, const unsigned char* in, size_t instart, size_t inend, unsigned* length_array, void* costcontext, ZopfliLZ77Store* store, unsigned char storeincache, LZCache* c, unsigned mfinexport, unsigned ultra2) {
+static void LZ77OptimalRun(const ZopfliOptions* options, const unsigned char* in, size_t instart, size_t inend, unsigned* length_array, void* costcontext, ZopfliLZ77Store* store, unsigned char storeincache, LZCache* c, unsigned mfinexport, unsigned ultra2, unsigned char exact_run) {
   if (ultra2) {
     GetBestLengthsultra2(in, instart, inend, costcontext, length_array);
   }
@@ -942,7 +943,7 @@ static void LZ77OptimalRun(const ZopfliOptions* options, const unsigned char* in
       GetBestLengths2(in, instart, inend, costcontext, length_array, c);
     }
     else{
-        GetBestLengths(options, in, instart, inend, costcontext, length_array, storeincache, c, mfinexport);
+        GetBestLengths(options, in, instart, inend, costcontext, length_array, storeincache, c, mfinexport, exact_run);
     }
   }
 
@@ -1050,7 +1051,7 @@ static void ZopfliLZ77Optimal(const ZopfliOptions* options,
     ZopfliInitLZ77Store(&currentstore);
 
     //TODO: This is very powerful and needs additional tuning.
-    if ((i == options->numiterations - 1 && options->numiterations > 5)|| (i == 9/* && !options->ultra*/) || i == 30){//TODO:Disabling this helps with high iters, also with enwik -6
+    if ((i == options->numiterations - 1 && options->numiterations > 5)|| (i == 5) || (i == 9/* && !options->ultra*/) || i == 30){//TODO:Disabling this helps with high iters, also with enwik -6
       unsigned bl[288];
 
       OptimizeHuffmanCountsForRle(32, beststats.dists);
@@ -1067,7 +1068,9 @@ static void ZopfliLZ77Optimal(const ZopfliOptions* options,
       }
     }
 
-    LZ77OptimalRun(options, in, instart, inend, length_array, &stats, &currentstore, options->useCache ? i == 1 ? 1 : 2 : 0, &c, mfinexport, 0);
+    /* Use exact run (no speed hack) on last two iterations for best density. */
+    unsigned char exact = (options->numiterations >= 2 && i >= options->numiterations - 2) ? 1 : 0;
+    LZ77OptimalRun(options, in, instart, inend, length_array, &stats, &currentstore, options->useCache ? i == 1 ? 1 : 2 : 0, &c, mfinexport, 0, exact);
 
     unsigned gui = 0;
     cost = ZopfliCalculateBlockSize(currentstore.litlens, currentstore.dists, 0, currentstore.size, 2, options->searchext, currentstore.symbols);
@@ -1128,7 +1131,7 @@ static void ZopfliLZ77Optimal(const ZopfliOptions* options,
 
       ZopfliLZ77Store peace;
       ZopfliInitLZ77Store(&peace);
-      LZ77OptimalRun(options, in, instart, inend, length_array, &sta, &peace, options->useCache ? 2 : 0, &c, mfinexport, 0);
+      LZ77OptimalRun(options, in, instart, inend, length_array, &sta, &peace, options->useCache ? 2 : 0, &c, mfinexport, 0, 1);
       double newcost = ZopfliCalculateBlockSize(peace.litlens, peace.dists, 0, peace.size, 2, options->searchext, peace.symbols);
       if (newcost < bestcost){
         double improv = bestcost - newcost;
@@ -1164,7 +1167,7 @@ static void ZopfliLZ77Optimal(const ZopfliOptions* options,
             for (int j = 0; j < 30; j++){
               ista.d_symbols[j] = bld[j];
             }
-            LZ77OptimalRun(options, in, instart, inend, length_array, &ista, &peace, 0, &c, mfinexport, 1);
+            LZ77OptimalRun(options, in, instart, inend, length_array, &ista, &peace, 0, &c, mfinexport, 1, 1);
             newcost = ZopfliCalculateBlockSize(peace.litlens, peace.dists, 0, peace.size, 2, options->searchext, peace.symbols);
             if (newcost < bestcost){
               bestcost = newcost;
@@ -1273,7 +1276,7 @@ void ZopfliLZ77Optimal2(const ZopfliOptions* options,
   /* Dist to get to here with smallest cost. */
   unsigned* length_array = (unsigned*)malloc(sizeof(unsigned) * (inend - instart + 1));
   if (!length_array) exit(1); /* Allocation failed. */
-  LZ77OptimalRun(options, in, instart, inend, length_array, options->reuse_costmodel ? &st : &stats, store, 0, 0, mfinexport, 0);
+  LZ77OptimalRun(options, in, instart, inend, length_array, options->reuse_costmodel ? &st : &stats, store, 0, 0, mfinexport, 0, 1);
   free(length_array);
 
   if (!options->multithreading){
@@ -1292,7 +1295,7 @@ void ZopfliLZ77OptimalFixed(const ZopfliOptions* options,
 
   /* Shortest path for fixed tree This one should give the shortest possible
   result for fixed tree, no repeated runs are needed since the tree is known. */
-  LZ77OptimalRun(options, in, instart, inend, length_array, 0, store, 0, 0, mfinexport, 0);
+  LZ77OptimalRun(options, in, instart, inend, length_array, 0, store, 0, 0, mfinexport, 0, 1);
 
   free(length_array);
 }
