@@ -38,6 +38,63 @@ Author: jyrki.alakuijala@gmail.com (Jyrki Alakuijala)
 #include "../LzFind.h"
 #include "../threadLocal.h"
 
+#if defined(__ARM_NEON) || defined(__ARM_NEON__)
+#include <arm_neon.h>
+#define ZOPFLI_SIMD_NEON 1
+#elif defined(__AVX2__)
+#include <immintrin.h>
+#define ZOPFLI_SIMD_AVX2 1
+#endif
+
+/* Relax the optimal-parse cost array over a contiguous run of match lengths
+   [curr..len] for one match (loop-invariant price2 and packed dist). This is the
+   inner loop of the optimal parser and the dominant cost during convergence:
+   for each length c it computes x = price2 + litlentable[c] and, if cheaper than
+   the best-so-far, writes both the cost and the packed (length | dist<<9) tag.
+   Each cell is touched once per position (curr advances monotonically across a
+   position's matches), so this is a masked min + tagged conditional store,
+   vectorized here. The SIMD path uses identical per-lane IEEE arithmetic to the
+   scalar tail, so output is bit-for-bit identical. */
+static inline void RelaxRange(float* costsj, unsigned* larrj, const float* litlentable,
+                              unsigned curr, unsigned len, float price2, unsigned dist) {
+  unsigned c = curr;
+#if defined(ZOPFLI_SIMD_NEON)
+  if (len >= c + 3) {
+    const float32x4_t vp = vdupq_n_f32(price2);
+    const uint32x4_t vd = vdupq_n_u32(dist);
+    const uint32x4_t lane = {0u, 1u, 2u, 3u};
+    for (; c + 3 <= len; c += 4) {
+      float32x4_t vx = vaddq_f32(vp, vld1q_f32(&litlentable[c]));
+      float32x4_t vc = vld1q_f32(&costsj[c]);
+      uint32x4_t m = vcltq_f32(vx, vc);                  /* x < cost */
+      vst1q_f32(&costsj[c], vbslq_f32(m, vx, vc));         /* min */
+      uint32_t* lp = (uint32_t*)&larrj[c];
+      uint32x4_t vtag = vaddq_u32(vd, vaddq_u32(vdupq_n_u32(c), lane)); /* (c+lane)+dist */
+      vst1q_u32(lp, vbslq_u32(m, vtag, vld1q_u32(lp)));
+    }
+  }
+#elif defined(ZOPFLI_SIMD_AVX2)
+  if (len >= c + 7) {
+    const __m256 vp = _mm256_set1_ps(price2);
+    const __m256i vd = _mm256_set1_epi32((int)dist);
+    const __m256i lane = _mm256_setr_epi32(0,1,2,3,4,5,6,7);
+    for (; c + 7 <= len; c += 8) {
+      __m256 vx = _mm256_add_ps(vp, _mm256_loadu_ps(&litlentable[c]));
+      __m256 vc = _mm256_loadu_ps(&costsj[c]);
+      __m256 m = _mm256_cmp_ps(vx, vc, _CMP_LT_OQ);        /* x < cost */
+      _mm256_storeu_ps(&costsj[c], _mm256_blendv_ps(vc, vx, m));
+      __m256i* lp = (__m256i*)&larrj[c];
+      __m256i vtag = _mm256_add_epi32(vd, _mm256_add_epi32(_mm256_set1_epi32((int)c), lane));
+      _mm256_storeu_si256(lp, _mm256_blendv_epi8(_mm256_loadu_si256(lp), vtag, _mm256_castps_si256(m)));
+    }
+  }
+#endif
+  for (; c <= len; c++) {
+    float x = price2 + litlentable[c];
+    if (x < costsj[c]) { costsj[c] = x; larrj[c] = c + dist; }
+  }
+}
+
 static void CopyStats(const SymbolStats* source, SymbolStats* dest) {
   memcpy(dest->litlens, source->litlens, 288 * sizeof(dest->litlens[0]));
   memcpy(dest->dists, source->dists, 32 * sizeof(dest->dists[0]));
@@ -370,13 +427,8 @@ static void GetBestLengths2(const unsigned char* in, size_t instart, size_t inen
           unsigned dist = *mp++;
           float price2 = price + disttable[dist];
           dist <<=9;
-          for (; curr <= len; curr++) {
-            float x = price2 + litlentable[curr];
-            if (x < costs[j + curr]){
-              costs[j + curr] = x;
-              length_array[j + curr] = curr + dist;
-            }
-          }
+          RelaxRange(costs + j, length_array + j, litlentable, curr, len, price2, dist);
+          if (len >= curr) curr = len + 1;
         }
       }
     }
@@ -641,13 +693,8 @@ static void GetBestLengths(const ZopfliOptions* options, const unsigned char* in
             curr = len + 1;
             continue;
           }
-          for (; curr <= len; curr++) {
-            float x = price2 + litlentable[curr];
-            if (x < costs[j + curr]){
-              costs[j + curr] = x;
-              length_array[j + curr] = curr + dist;
-            }
-          }
+          RelaxRange(costs + j, length_array + j, litlentable, curr, len, price2, dist);
+          if (len >= curr) curr = len + 1;
         }
       }
     }
