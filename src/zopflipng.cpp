@@ -415,7 +415,7 @@ static unsigned TryOptimize(unsigned char* image, size_t imagesize, unsigned w, 
     // Can also do both the order produced by lodepng and the one described above
     // TODO: The subset (LodePNGPaletteOrderStrategy) (0, 2, 3) (LodePNGPalettePriorityStrategy) (0,2) (LodePNGPaletteTransparencyStrategy)0 (LodePNGPaletteDirectionStrategy) 1 performs almost as good as trying all 120 filter strategies, change order in which we go through the different sortings and
     // consider removing the worse-performing options – always having LodePNGPaletteTransparencyStrategy 0 looks like a cheap win
-    int k4lo = 0, k4hi = 6;  // 4=LPOS_ZENG, 5=LPOS_MEMON (co-occurrence orders)
+    int k4lo = 0, k4hi = 9;  // 4=LPOS_ZENG, 5=LPOS_MEMON (co-occurrence orders)
     { const char* e = getenv("ECT_PORDER"); if (e) { k4lo = atoi(e); k4hi = k4lo + 1; } }
     for (int k4 = k4lo; k4 < k4hi; k4++){
       p.order = (LodePNGPaletteOrderStrategy)k4;
@@ -440,7 +440,7 @@ static unsigned TryOptimize(unsigned char* image, size_t imagesize, unsigned w, 
             }
             out2.clear();
             if (++tries == palette_filter){
-              k1 = k2 = k3 = k4 = 6;
+              k1 = k2 = k3 = k4 = 9;
             }
           }
         }

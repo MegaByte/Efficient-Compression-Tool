@@ -465,7 +465,17 @@ typedef enum LodePNGPaletteOrderStrategy {
   LPOS_ZENG = 4,
   /*Memon pairwise merging: agglomerative max-co-occurrence chain merging over the
     same matrix. Survey-best (more global than Zeng).*/
-  LPOS_MEMON = 5
+  LPOS_MEMON = 5,
+  /*PCA principal-axis: sort palette colors by projection onto their largest-
+    variance eigenvector (data-adaptive 1D color ordering).*/
+  LPOS_PCA = 6,
+  /*Morton/Z-order space-filling curve through the RGB cube (locality-preserving
+    1D ordering of colors).*/
+  LPOS_MORTON = 7,
+  /*Genetic algorithm over palette permutations; fitness = Huffman cost of the
+    filtered-residual distribution (DEFLATE-target-adaptive). Seeded by the other
+    orderings.*/
+  LPOS_GA = 8
 } LodePNGPaletteOrderStrategy;
 
 typedef struct LodePNGPaletteSettings{

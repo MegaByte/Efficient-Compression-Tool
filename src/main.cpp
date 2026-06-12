@@ -594,8 +594,8 @@ int main(int argc, const char * argv[]) {
             else if (strcmp(argv[i], "--genetic") == 0) {Options.Genetic = true;}
             else if (strncmp(argv[i], "--pal_sort=", 11) == 0){
                 Options.palette_sort = atoi(argv[i] + 11) << 8;
-                if(Options.palette_sort > 180 << 8){  // 6 orders x 5 priority x 3 trans x 2 dir
-                    Options.palette_sort = 180 << 8;
+                if(Options.palette_sort > 270 << 8){  // 9 orders
+                    Options.palette_sort = 270 << 8;
                 }
             }
 
