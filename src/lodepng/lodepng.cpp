@@ -2345,8 +2345,18 @@ static void optimize_palette(LodePNGColorMode* mode_out, const uint32_t* image,
           int mg=0; for(size_t e=0;e<ed.size()&&mg<n-1;++e){int a=ed[e].second.first,b=ed[e].second.second; if(dg[a]>=2||dg[b]>=2)continue; int ra=a;while(uf[ra]!=ra){uf[ra]=uf[uf[ra]];ra=uf[ra];} int rb=b;while(uf[rb]!=rb){uf[rb]=uf[uf[rb]];rb=uf[rb];} if(ra==rb)continue; (l0[a]<0?l0[a]:l1[a])=b;(l0[b]<0?l0[b]:l1[b])=a;dg[a]++;dg[b]++;uf[ra]=rb;mg++;}
           std::vector<char> vs(n,0); std::vector<int> s; for(int st=0;st<n;st++){if(vs[st]||dg[st]>1)continue;int cu=st,cm=-1;while(cu>=0&&!vs[cu]){vs[cu]=1;s.push_back(cu);int nx=(l0[cu]!=cm&&l0[cu]>=0&&!vs[l0[cu]])?l0[cu]:(l1[cu]!=cm&&l1[cu]>=0&&!vs[l1[cu]])?l1[cu]:-1;cm=cu;cu=nx;}} for(int st=0;st<n;st++)if(!vs[st]){vs[st]=1;s.push_back(st);} seeds.push_back(s); }
       }
+      /* Morton (Z-order) seed */
+      { std::vector<uint64_t> k(n); for(int a=0;a<n;a++){ const unsigned char* c=(const unsigned char*)&palette_in[a]; uint32_t m=0; for(int bit=0;bit<8;bit++) m|=((uint32_t)((c[0]>>bit)&1)<<(3*bit+2))|((uint32_t)((c[1]>>bit)&1)<<(3*bit+1))|((uint32_t)((c[2]>>bit)&1)<<(3*bit)); k[a]=m; } sortBy(k); }
+      /* MSB priority + LAB-ish luma already covered by RGB/YUV; add popularity (from index image) */
+      { std::vector<uint64_t> pop_cnt(n,0); for(size_t pix=0;pix<(size_t)w*h;pix++) pop_cnt[idximg[pix]]++; std::vector<uint64_t> k(n); for(int a=0;a<n;a++) k[a]=~pop_cnt[a]; sortBy(k); }   /* most-popular first */
+      /* NEAREST: greedy nearest-in-RGB chain (the color-distance method) */
+      { std::vector<char> pl(n,0); std::vector<int> s; int cur=0; pl[0]=1; s.push_back(0);
+        for(int m=1;m<n;m++){ const unsigned char* c=(const unsigned char*)&palette_in[cur]; long bd=-1; int bn=-1;
+          for(int u=0;u<n;u++){ if(pl[u])continue; const unsigned char* c2=(const unsigned char*)&palette_in[u]; long d=(long)(c[0]-c2[0])*(c[0]-c2[0])+(long)(c[1]-c2[1])*(c[1]-c2[1])+(long)(c[2]-c2[2])*(c[2]-c2[2]); if(bd<0||d<bd){bd=d;bn=u;} }
+          pl[bn]=1; s.push_back(bn); cur=bn; }
+        seeds.push_back(s); }
 
-      const int POP = std::min(40, std::max((int)seeds.size() + 4, 12));
+      const int POP = std::min(48, std::max((int)seeds.size() + 4, 12));
       const int GEN = 40;
       std::vector<std::vector<int> > pop = seeds;
       while((int)pop.size() < POP) { std::vector<int> r = idn; for(int k = n-1; k > 0; k--) { int j = rnd()%(k+1); std::swap(r[k], r[j]); } pop.push_back(r); }
