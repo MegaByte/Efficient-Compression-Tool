@@ -37,6 +37,8 @@ Rename this file to lodepng.cpp to use it for C++, or to lodepng.c to use it for
 
 #ifdef LODEPNG_COMPILE_CPP
 #include <algorithm>
+#include <vector>
+#include <deque>
 #endif /*LODEPNG_COMPILE_CPP*/
 
 #ifdef LODEPNG_COMPILE_DISK
@@ -2035,6 +2037,119 @@ static void optimize_palette(LodePNGColorMode* mode_out, const uint32_t* image,
       sortfield[count - 1] |= uint64_t(count - 1) << 40;
       color_tree_cleanup(&paltree);
       color_tree_cleanup(&neighbors);
+    }
+      break;
+    case LPOS_ZENG:
+    case LPOS_MEMON:
+    {
+      /* Canonical co-occurrence palette reordering (Zeng 2000 / Memon pairwise
+         merging). Unlike LPOS_NEAREST_NEIGHBOR — which is color-distance-primary
+         with co-occurrence only as a divisor weight — these use the spatial
+         co-occurrence matrix ALONE: place frequently-adjacent colors at nearby
+         indices so the per-row PNG filters (Sub/Up/Paeth, which are predictors)
+         produce smaller, lower-entropy residuals. */
+      ColorTree paltree;
+      color_tree_init(&paltree);
+      for(i = 0; i != count; ++i) {
+        const unsigned char* p = (unsigned char*)&palette_in[i];
+        color_tree_add(&paltree, p[0], p[1], p[2], p[3], (unsigned)i);
+      }
+      /* Dense symmetric co-occurrence over horizontal+vertical adjacencies. */
+      std::vector<uint32_t> C((size_t)count * count, 0u);
+      for(size_t y = 0; y < h; ++y) {
+        for(size_t x = 0; x < w; ++x) {
+          const unsigned char* c = (unsigned char*)&image[y * w + x];
+          int a = color_tree_get(&paltree, c[0], c[1], c[2], c[3]);
+          if(x + 1 < w) {
+            const unsigned char* c2 = (unsigned char*)&image[y * w + x + 1];
+            int b = color_tree_get(&paltree, c2[0], c2[1], c2[2], c2[3]);
+            if(a != b) { C[(size_t)a * count + b]++; C[(size_t)b * count + a]++; }
+          }
+          if(y + 1 < h) {
+            const unsigned char* c2 = (unsigned char*)&image[(y + 1) * w + x];
+            int b = color_tree_get(&paltree, c2[0], c2[1], c2[2], c2[3]);
+            if(a != b) { C[(size_t)a * count + b]++; C[(size_t)b * count + a]++; }
+          }
+        }
+      }
+      color_tree_cleanup(&paltree);
+
+      std::vector<int> ord;   /* output position p -> original palette index */
+      ord.reserve(count);
+      const int n = (int)count;
+
+      if(order == LPOS_ZENG) {
+        /* One-step-lookahead greedy chain (double-ended). Seed with the strongest
+           edge; repeatedly append the unplaced color with the largest co-occurrence
+           to either current end, at that end. */
+        std::vector<char> placed(n, 0);
+        uint32_t bestw = 0; int si = 0, sj = 1;
+        for(int a = 0; a < n; a++) for(int b = a + 1; b < n; b++) {
+          uint32_t wv = C[(size_t)a * count + b];
+          if(wv > bestw) { bestw = wv; si = a; sj = b; }
+        }
+        std::deque<int> dq;
+        if(bestw == 0) { for(int a = 0; a < n; a++) { dq.push_back(a); placed[a] = 1; } }
+        else {
+          dq.push_back(si); dq.push_back(sj); placed[si] = placed[sj] = 1;
+          for(int m = 2; m < n; m++) {
+            int head = dq.front(), tail = dq.back();
+            uint32_t bw = 0; int bnode = -1, bend = 1;
+            for(int u = 0; u < n; u++) {
+              if(placed[u]) continue;
+              uint32_t wh = C[(size_t)u * count + head], wt = C[(size_t)u * count + tail];
+              uint32_t wu = wh >= wt ? wh : wt; int end = wh >= wt ? 0 : 1;
+              if(bnode < 0 || wu > bw) { bw = wu; bnode = u; bend = end; }
+            }
+            if(bend == 0) dq.push_front(bnode); else dq.push_back(bnode);
+            placed[bnode] = 1;
+          }
+        }
+        for(std::deque<int>::iterator it = dq.begin(); it != dq.end(); ++it) ord.push_back(*it);
+      } else { /* LPOS_MEMON: greedy max-weight Hamiltonian-path by chain merging */
+        std::vector<int> l0(n, -1), l1(n, -1), deg(n, 0), uf(n);
+        for(int a = 0; a < n; a++) uf[a] = a;
+        std::vector<std::pair<uint32_t, std::pair<int,int> > > edges;
+        for(int a = 0; a < n; a++) for(int b = a + 1; b < n; b++) {
+          uint32_t wv = C[(size_t)a * count + b];
+          if(wv) edges.push_back(std::make_pair(wv, std::make_pair(a, b)));
+        }
+        std::sort(edges.begin(), edges.end(),
+                  [](const std::pair<uint32_t,std::pair<int,int> >& x,
+                     const std::pair<uint32_t,std::pair<int,int> >& y){ return x.first > y.first; });
+        int merges = 0;
+        for(size_t e = 0; e < edges.size() && merges < n - 1; ++e) {
+          int a = edges[e].second.first, b = edges[e].second.second;
+          if(deg[a] >= 2 || deg[b] >= 2) continue;
+          int ra = a; while(uf[ra] != ra) { uf[ra] = uf[uf[ra]]; ra = uf[ra]; }
+          int rb = b; while(uf[rb] != rb) { uf[rb] = uf[uf[rb]]; rb = uf[rb]; }
+          if(ra == rb) continue;                       /* would close a cycle */
+          (l0[a] < 0 ? l0[a] : l1[a]) = b;
+          (l0[b] < 0 ? l0[b] : l1[b]) = a;
+          deg[a]++; deg[b]++; uf[ra] = rb; merges++;
+        }
+        /* concatenate the resulting simple paths (and any isolated colors) */
+        std::vector<char> vis(n, 0);
+        for(int s = 0; s < n; s++) {
+          if(vis[s] || deg[s] > 1) continue;            /* start only at endpoints */
+          int cur = s, came = -1;
+          while(cur >= 0 && !vis[cur]) {
+            vis[cur] = 1; ord.push_back(cur);
+            int nx = (l0[cur] != came && l0[cur] >= 0 && !vis[l0[cur]]) ? l0[cur]
+                   : (l1[cur] != came && l1[cur] >= 0 && !vis[l1[cur]]) ? l1[cur] : -1;
+            came = cur; cur = nx;
+          }
+        }
+        for(int s = 0; s < n; s++) if(!vis[s]) { vis[s] = 1; ord.push_back(s); }
+      }
+
+      /* materialize: position p holds original index ord[p] -> rank in bits 40-47 */
+      std::vector<int> pos(n);
+      for(int p = 0; p < n; p++) pos[ord[p]] = p;
+      for(i = 0; i < count; i++) {
+        sortfield[i] &= ~(uint64_t(0xFF) << 40);
+        sortfield[i] |= uint64_t(pos[sortfield[i] & 0xFF] & 0xFF) << 40;
+      }
     }
       break;
   }

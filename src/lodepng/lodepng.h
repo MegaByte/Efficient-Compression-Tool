@@ -458,7 +458,14 @@ typedef enum LodePNGPaletteOrderStrategy {
   /*Order by nearest color (Euclidean distance in RGB space) multiplied by overall popularity*/
   LPOS_NEAREST_WEIGHT = 2,
   /*Order by nearest color (Euclidean distance in RGB space), only taking into account neighbors*/
-  LPOS_NEAREST_NEIGHBOR = 3
+  LPOS_NEAREST_NEIGHBOR = 3,
+  /*Zeng (canonical): one-step-lookahead greedy chain on the spatial co-occurrence
+    matrix only (no color distance). Places frequently-adjacent colors at nearby
+    indices to shrink filtered residuals.*/
+  LPOS_ZENG = 4,
+  /*Memon pairwise merging: agglomerative max-co-occurrence chain merging over the
+    same matrix. Survey-best (more global than Zeng).*/
+  LPOS_MEMON = 5
 } LodePNGPaletteOrderStrategy;
 
 typedef struct LodePNGPaletteSettings{
