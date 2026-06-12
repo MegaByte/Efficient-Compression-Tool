@@ -1810,6 +1810,57 @@ static void pal_build_cooccurrence(const uint32_t* image, unsigned w, unsigned h
   color_tree_cleanup(&pt);
 }
 
+/* Co-occurrence over the PNG PAETH context (left, up, up-left) = horizontal +
+   vertical + up-left diagonal. This is the union of all PNG filters' prediction
+   contexts (Sub=left, Up=up, Avg=left+up, Paeth=left+up+up-left), so it is the
+   format-correct generalization of Zeng's first-order H/V co-occurrence — the
+   PNG-legal projection of Chan/Lui/Lun's adaptive index prediction. */
+static void pal_build_cooccurrence_paeth(const uint32_t* image, unsigned w, unsigned h,
+                                         const uint32_t* palette_in, int n, uint32_t* C) {
+  ColorTree pt; color_tree_init(&pt);
+  for(int i = 0; i < n; ++i) { const unsigned char* p = (const unsigned char*)&palette_in[i]; color_tree_add(&pt, p[0], p[1], p[2], p[3], (unsigned)i); }
+  for(size_t y = 0; y < h; ++y) for(size_t x = 0; x < w; ++x) {
+    const unsigned char* c = (const unsigned char*)&image[y * w + x];
+    int a = color_tree_get(&pt, c[0], c[1], c[2], c[3]);
+    if(x + 1 < w) { const unsigned char* c2 = (const unsigned char*)&image[y * w + x + 1]; int b = color_tree_get(&pt, c2[0], c2[1], c2[2], c2[3]); if(a != b) { C[a*n+b] += 2; C[b*n+a] += 2; } }       /* H */
+    if(y + 1 < h) { const unsigned char* c2 = (const unsigned char*)&image[(y + 1) * w + x]; int b = color_tree_get(&pt, c2[0], c2[1], c2[2], c2[3]); if(a != b) { C[a*n+b] += 2; C[b*n+a] += 2; } } /* V */
+    if(x + 1 < w && y + 1 < h) { const unsigned char* c2 = (const unsigned char*)&image[(y + 1) * w + x + 1]; int b = color_tree_get(&pt, c2[0], c2[1], c2[2], c2[3]); if(a != b) { C[a*n+b]++; C[b*n+a]++; } } /* up-left diagonal, lighter */
+  }
+  color_tree_cleanup(&pt);
+}
+
+/* Zeng order (one-step-lookahead greedy chain) over a co-occurrence matrix. */
+static std::vector<int> pal_zeng_order(const uint32_t* C, int n) {
+  std::vector<int> ord; std::vector<char> pl(n, 0);
+  uint32_t bw = 0; int si = 0, sj = 1;
+  for(int a = 0; a < n; a++) for(int b = a + 1; b < n; b++) { uint32_t wv = C[a*n+b]; if(wv > bw) { bw = wv; si = a; sj = b; } }
+  std::deque<int> dq;
+  if(bw == 0) { for(int a = 0; a < n; a++) dq.push_back(a); }
+  else { dq.push_back(si); dq.push_back(sj); pl[si] = pl[sj] = 1;
+    for(int m = 2; m < n; m++) { int hd = dq.front(), tl = dq.back(); uint32_t b2 = 0; int bn = -1, be = 1;
+      for(int u = 0; u < n; u++) { if(pl[u]) continue; uint32_t wh = C[u*n+hd], wt = C[u*n+tl]; uint32_t wu = wh >= wt ? wh : wt; int e = wh >= wt ? 0 : 1; if(bn < 0 || wu > b2) { b2 = wu; bn = u; be = e; } }
+      if(be == 0) dq.push_front(bn); else dq.push_back(bn); pl[bn] = 1; } }
+  for(std::deque<int>::iterator it = dq.begin(); it != dq.end(); ++it) ord.push_back(*it);
+  return ord;
+}
+
+/* Memon pairwise-merging order (max-weight Hamiltonian path) over a matrix. */
+static std::vector<int> pal_memon_order(const uint32_t* C, int n) {
+  std::vector<int> l0(n, -1), l1(n, -1), dg(n, 0), uf(n); for(int a = 0; a < n; a++) uf[a] = a;
+  std::vector<std::pair<uint32_t, std::pair<int,int> > > ed;
+  for(int a = 0; a < n; a++) for(int b = a + 1; b < n; b++) { uint32_t wv = C[a*n+b]; if(wv) ed.push_back(std::make_pair(wv, std::make_pair(a, b))); }
+  std::sort(ed.begin(), ed.end(), [](const std::pair<uint32_t,std::pair<int,int> >& x, const std::pair<uint32_t,std::pair<int,int> >& y){ return x.first > y.first; });
+  int mg = 0;
+  for(size_t e = 0; e < ed.size() && mg < n - 1; ++e) { int a = ed[e].second.first, b = ed[e].second.second; if(dg[a] >= 2 || dg[b] >= 2) continue;
+    int ra = a; while(uf[ra] != ra) { uf[ra] = uf[uf[ra]]; ra = uf[ra]; } int rb = b; while(uf[rb] != rb) { uf[rb] = uf[uf[rb]]; rb = uf[rb]; } if(ra == rb) continue;
+    (l0[a] < 0 ? l0[a] : l1[a]) = b; (l0[b] < 0 ? l0[b] : l1[b]) = a; dg[a]++; dg[b]++; uf[ra] = rb; mg++; }
+  std::vector<char> vs(n, 0); std::vector<int> ord;
+  for(int st = 0; st < n; st++) { if(vs[st] || dg[st] > 1) continue; int cu = st, cm = -1;
+    while(cu >= 0 && !vs[cu]) { vs[cu] = 1; ord.push_back(cu); int nx = (l0[cu] != cm && l0[cu] >= 0 && !vs[l0[cu]]) ? l0[cu] : (l1[cu] != cm && l1[cu] >= 0 && !vs[l1[cu]]) ? l1[cu] : -1; cm = cu; cu = nx; } }
+  for(int st = 0; st < n; st++) if(!vs[st]) { vs[st] = 1; ord.push_back(st); }
+  return ord;
+}
+
 /* Fitness: approximate Huffman cost (bits) of the filtered-residual stream under
    an ordering. For a Sub/Up-style predictor the residual of an adjacent pair
    (a,b) is pos[a]-pos[b]; its distribution is determined by C and pos alone, so
@@ -2355,6 +2406,9 @@ static void optimize_palette(LodePNGColorMode* mode_out, const uint32_t* image,
           for(int u=0;u<n;u++){ if(pl[u])continue; const unsigned char* c2=(const unsigned char*)&palette_in[u]; long d=(long)(c[0]-c2[0])*(c[0]-c2[0])+(long)(c[1]-c2[1])*(c[1]-c2[1])+(long)(c[2]-c2[2])*(c[2]-c2[2]); if(bd<0||d<bd){bd=d;bn=u;} }
           pl[bn]=1; s.push_back(bn); cur=bn; }
         seeds.push_back(s); }
+      /* Paeth-context (left+up+up-left) Zeng + Memon seeds — the strongest model */
+      { std::vector<uint32_t> Cp((size_t)n*n,0u); pal_build_cooccurrence_paeth(image,w,h,palette_in,n,Cp.data());
+        seeds.push_back(pal_zeng_order(Cp.data(),n)); seeds.push_back(pal_memon_order(Cp.data(),n)); }
 
       const int POP = std::min(48, std::max((int)seeds.size() + 4, 12));
       const int GEN = 40;
@@ -2385,6 +2439,17 @@ static void optimize_palette(LodePNGColorMode* mode_out, const uint32_t* image,
       }
       if(zok) deflateEnd(&zs);
       std::vector<int> pos(n); for(int p = 0; p < n; p++) pos[best[p]] = p;
+      for(i = 0; i < count; i++) { sortfield[i] &= ~(uint64_t(0xFF) << 40); sortfield[i] |= uint64_t(pos[sortfield[i] & 0xFF] & 0xFF) << 40; }
+    }
+      break;
+    case LPOS_PAETH:
+    {
+      /* Memon merging over the full PNG predictor context (left+up+up-left). */
+      const int n = (int)count;
+      std::vector<uint32_t> C((size_t)n * n, 0u);
+      pal_build_cooccurrence_paeth(image, w, h, palette_in, n, C.data());
+      std::vector<int> ord = pal_memon_order(C.data(), n);
+      std::vector<int> pos(n); for(int p = 0; p < n; p++) pos[ord[p]] = p;
       for(i = 0; i < count; i++) { sortfield[i] &= ~(uint64_t(0xFF) << 40); sortfield[i] |= uint64_t(pos[sortfield[i] & 0xFF] & 0xFF) << 40; }
     }
       break;

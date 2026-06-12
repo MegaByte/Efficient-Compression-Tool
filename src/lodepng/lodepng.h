@@ -475,7 +475,11 @@ typedef enum LodePNGPaletteOrderStrategy {
   /*Genetic algorithm over palette permutations; fitness = Huffman cost of the
     filtered-residual distribution (DEFLATE-target-adaptive). Seeded by the other
     orderings.*/
-  LPOS_GA = 8
+  LPOS_GA = 8,
+  /*Paeth-context order: Memon merging over co-occurrence of the full PNG predictor
+    context (left+up+up-left). PNG-legal projection of Chan/Lui/Lun adaptive
+    index prediction.*/
+  LPOS_PAETH = 9
 } LodePNGPaletteOrderStrategy;
 
 typedef struct LodePNGPaletteSettings{
