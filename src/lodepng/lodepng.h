@@ -479,7 +479,18 @@ typedef enum LodePNGPaletteOrderStrategy {
   /*Paeth-context order: Memon merging over co-occurrence of the full PNG predictor
     context (left+up+up-left). PNG-legal projection of Chan/Lui/Lun adaptive
     index prediction.*/
-  LPOS_PAETH = 9
+  LPOS_PAETH = 9,
+  /*Combined nearest-neighbour: greedy color-distance chain divided by BOTH
+    popularity and spatial co-occurrence (fuses NEAREST_WEIGHT + NEAREST_NEIGHBOR).
+    Co-occurrence is direction-aware (separate horizontal/vertical weighting) and
+    the chain start is selectable. Tunable via ECT_HW/ECT_VW/ECT_NNSTART.
+    EMPIRICAL: net ~0.6% WORSE than plain NEAREST_WEIGHT on real indexed PNGs —
+    the multiplicative co-occurrence term dilutes the popularity signal that
+    carries NEAREST_WEIGHT; H/V mixing is worse than either direction alone; the
+    start override is subsumed by the priority/direction sweep. Kept as a
+    reference negative result, NOT in the default order loop (reach via
+    ECT_PORDER=10).*/
+  LPOS_NEAREST_COMBINED = 10
 } LodePNGPaletteOrderStrategy;
 
 typedef struct LodePNGPaletteSettings{

@@ -415,9 +415,12 @@ static unsigned TryOptimize(unsigned char* image, size_t imagesize, unsigned w, 
     // Can also do both the order produced by lodepng and the one described above
     // TODO: The subset (LodePNGPaletteOrderStrategy) (0, 2, 3) (LodePNGPalettePriorityStrategy) (0,2) (LodePNGPaletteTransparencyStrategy)0 (LodePNGPaletteDirectionStrategy) 1 performs almost as good as trying all 120 filter strategies, change order in which we go through the different sortings and
     // consider removing the worse-performing options – always having LodePNGPaletteTransparencyStrategy 0 looks like a cheap win
-    int k4lo = 0, k4hi = 10;  // 4=LPOS_ZENG, 5=LPOS_MEMON (co-occurrence orders)
+    int k4lo = 0, k4hi = 10;  // 4=ZENG 5=MEMON 6=PCA 7=MORTON 8=GA 9=PAETH
     { const char* e = getenv("ECT_PORDER"); if (e) { k4lo = atoi(e); k4hi = k4lo + 1; } }
+    { const char* e = getenv("ECT_PMAX"); if (e) { int m = atoi(e); if (m < k4hi) k4hi = m; } }  // cap orders tried (baseline=8 -> orders 0..7)
+    int pskip = -1; { const char* e = getenv("ECT_PSKIP"); if (e) pskip = atoi(e); }  // skip one order (e.g. 8=GA)
     for (int k4 = k4lo; k4 < k4hi; k4++){
+      if (k4 == pskip) continue;
       p.order = (LodePNGPaletteOrderStrategy)k4;
       for (int k3 = 0; k3 < 5; k3++){
         p.priority = (LodePNGPalettePriorityStrategy)k3;
@@ -499,6 +502,7 @@ static unsigned ZopfliPNGOptimize(const char * Infile, const std::vector<unsigne
   size_t imagesize = 0;
   unsigned w, h;
   lodepng::State inputstate;
+  { const char* e = getenv("ECT_FILTER"); if(e) best_filter = atoi(e); }  /* experiment: pin filter strategy */
 
   unsigned error = lodepng::decode(&image, imagesize, w, h, inputstate, &origpng[0], origpng.size());
 

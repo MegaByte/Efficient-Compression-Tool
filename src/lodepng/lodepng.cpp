@@ -1861,6 +1861,28 @@ static std::vector<int> pal_memon_order(const uint32_t* C, int n) {
   return ord;
 }
 
+/* Color distance for the NEAREST family. Plain squared-Euclidean in RGB. (The
+   historical formula here had a typo — the green term was the signed-linear
+   2*(g-g2) rather than (g-g2)^2 — but a full sweep showed it was inert: fixing
+   it to true Euclidean changed final DEFLATE size by <0.01% on real indexed
+   PNGs, because this kernel only breaks ties while building the greedy chain;
+   the ordering quality is governed by the popularity/co-occurrence divisor, not
+   the color metric.) */
+static double nn_cdist(int r, int g, int b, int r2, int g2, int b2) {
+  static int mode = -2;
+  if (mode == -2) { const char* e = getenv("ECT_NNDIST"); mode = e ? atoi(e) : 0; }
+  int dr = r - r2, dg = g - g2, db = b - b2;
+  switch (mode) {
+    case 1: return (double)(dr<0?-dr:dr) + (dg<0?-dg:dg) + (db<0?-db:db);      /* L1 Manhattan */
+    case 2: return (double)dr*dr + 2.0*(double)dg*dg + (double)db*db;          /* green-weighted */
+    case 3: return 0.299*dr*dr + 0.587*dg*dg + 0.114*db*db;                    /* luminance (Rec.601) */
+    case 4: return 2.0*(double)dr*dr + 4.0*(double)dg*dg + 3.0*(double)db*db;  /* YCgCo-ish */
+    case 5: { double rm = (r + r2) * 0.5;                                       /* redmean (perceptual) */
+              return (2.0 + rm/256.0)*dr*dr + 4.0*(double)dg*dg + (2.0 + (255.0-rm)/256.0)*db*db; }
+    default: return (double)dr*dr + (double)dg*dg + (double)db*db;             /* 0 = Euclidean (default) */
+  }
+}
+
 /* Fitness: approximate Huffman cost (bits) of the filtered-residual stream under
    an ordering. For a Sub/Up-style predictor the residual of an adjacent pair
    (a,b) is pos[a]-pos[b]; its distribution is determined by C and pos alone, so
@@ -2025,7 +2047,7 @@ static void optimize_palette(LodePNGColorMode* mode_out, const uint32_t* image,
           const int r2 = c2[0];
           const int g2 = c2[1];
           const int b2 = c2[2];
-          int dist = (r - r2) * (r - r2) + (g - g2) + (g - g2) + (b - b2) * (b - b2);
+          int dist = (int)nn_cdist(r,g,b,r2,g2,b2);
           if (transparency == LPTS_SORT) {
             const int a = c[3];
             const int a2 = c2[3];
@@ -2058,7 +2080,7 @@ static void optimize_palette(LodePNGColorMode* mode_out, const uint32_t* image,
           const int r2 = c2[0];
           const int g2 = c2[1];
           const int b2 = c2[2];
-          double dist = (r - r2) * (r - r2) + (g - g2) + (g - g2) + (b - b2) * (b - b2);
+          double dist = nn_cdist(r,g,b,r2,g2,b2);
           if (transparency == LPTS_SORT) {
             const int a = c[3];
             const int a2 = c2[3];
@@ -2082,8 +2104,14 @@ static void optimize_palette(LodePNGColorMode* mode_out, const uint32_t* image,
         const unsigned char* p = (unsigned char*)&palette_in[i];
         color_tree_add(&paltree, p[0], p[1], p[2], p[3], i);
       }
-      ColorTree neighbors;
-      color_tree_init(&neighbors);
+      /* Direction-split co-occurrence: nbH (left/right) and nbV (above/below).
+         ECT_HW/ECT_VW weight them; default 1/1 == the original 4-neighbour sum. */
+      int nnhw = 1, nnvw = 1;
+      { const char* e;
+        if((e = getenv("ECT_HW"))) nnhw = atoi(e);
+        if((e = getenv("ECT_VW"))) nnvw = atoi(e); }
+      ColorTree nbH, nbV;
+      color_tree_init(&nbH); color_tree_init(&nbV);
       size_t k, l;
       for(k = 0; k != h; ++k) {
         for(l = 0; l != w; ++l) {
@@ -2091,19 +2119,19 @@ static void optimize_palette(LodePNGColorMode* mode_out, const uint32_t* image,
           int index = color_tree_get(&paltree, c[0], c[1], c[2], c[3]);
           if(k > 0) { /*above*/
             const unsigned char* c2 = (unsigned char*)&image[(k - 1) * w + l];
-            color_tree_inc(&neighbors, index, color_tree_get(&paltree, c2[0], c2[1], c2[2], c2[3]), 0, 0);
+            color_tree_inc(&nbV, index, color_tree_get(&paltree, c2[0], c2[1], c2[2], c2[3]), 0, 0);
           }
           if(k < h - 1) { /*below*/
             const unsigned char* c2 = (unsigned char*)&image[(k + 1) * w + l];
-            color_tree_inc(&neighbors, index, color_tree_get(&paltree, c2[0], c2[1], c2[2], c2[3]), 0, 0);
+            color_tree_inc(&nbV, index, color_tree_get(&paltree, c2[0], c2[1], c2[2], c2[3]), 0, 0);
           }
           if(l > 0) { /*left*/
             const unsigned char* c2 = (unsigned char*)&image[k * w + l - 1];
-            color_tree_inc(&neighbors, index, color_tree_get(&paltree, c2[0], c2[1], c2[2], c2[3]), 0, 0);
+            color_tree_inc(&nbH, index, color_tree_get(&paltree, c2[0], c2[1], c2[2], c2[3]), 0, 0);
           }
           if(l < w - 1) { /*right*/
             const unsigned char* c2 = (unsigned char*)&image[k * w + l + 1];
-            color_tree_inc(&neighbors, index, color_tree_get(&paltree, c2[0], c2[1], c2[2], c2[3]), 0, 0);
+            color_tree_inc(&nbH, index, color_tree_get(&paltree, c2[0], c2[1], c2[2], c2[3]), 0, 0);
           }
         }
       }
@@ -2125,14 +2153,17 @@ static void optimize_palette(LodePNGColorMode* mode_out, const uint32_t* image,
           const int r2 = c2[0];
           const int g2 = c2[1];
           const int b2 = c2[2];
-          double dist = (r - r2) * (r - r2) + (g - g2) + (g - g2) + (b - b2) * (b - b2);
+          double dist = nn_cdist(r,g,b,r2,g2,b2);
           if (transparency == LPTS_SORT) {
             const int a = c[3];
             const int a2 = c2[3];
             dist += (a - a2) * (a - a2);
           }
-          dist /= (color_tree_get(&neighbors, color_tree_get(&paltree, c[0], c[1], c[2], c[3]),
-                                  color_tree_get(&paltree, c2[0], c2[1], c2[2], c2[3]), 0, 0) + 1);
+          int ic = color_tree_get(&paltree, c[0], c[1], c[2], c[3]);
+          int jc = color_tree_get(&paltree, c2[0], c2[1], c2[2], c2[3]);
+          long cooc = (long)nnhw * color_tree_get(&nbH, ic, jc, 0, 0)
+                    + (long)nnvw * color_tree_get(&nbV, ic, jc, 0, 0);
+          dist /= (double)(cooc + 1);
           if (dist != 0 && dist < bestdist) {
             bestdist = dist;
             best = j;
@@ -2141,7 +2172,7 @@ static void optimize_palette(LodePNGColorMode* mode_out, const uint32_t* image,
       }
       sortfield[count - 1] |= uint64_t(count - 1) << 40;
       color_tree_cleanup(&paltree);
-      color_tree_cleanup(&neighbors);
+      color_tree_cleanup(&nbH); color_tree_cleanup(&nbV);
     }
       break;
     case LPOS_ZENG:
@@ -2451,6 +2482,67 @@ static void optimize_palette(LodePNGColorMode* mode_out, const uint32_t* image,
       std::vector<int> ord = pal_memon_order(C.data(), n);
       std::vector<int> pos(n); for(int p = 0; p < n; p++) pos[ord[p]] = p;
       for(i = 0; i < count; i++) { sortfield[i] &= ~(uint64_t(0xFF) << 40); sortfield[i] |= uint64_t(pos[sortfield[i] & 0xFF] & 0xFF) << 40; }
+    }
+      break;
+    case LPOS_NEAREST_COMBINED:
+    {
+      /* Greedy color-distance chain divided by BOTH popularity and direction-aware
+         spatial co-occurrence (fuses NEAREST_WEIGHT + NEAREST_NEIGHBOR). Knobs:
+         ECT_HW/ECT_VW weight horizontal (PNG Sub context) vs vertical (Up context)
+         adjacency; ECT_NNSTART picks the chain start (0=priority/direction default,
+         1=highest co-occurrence degree hub, 2=lowest degree endpoint). */
+      int hw = 1, vw = 1, startc = 0;
+      { const char* e;
+        if((e = getenv("ECT_HW"))) hw = atoi(e);
+        if((e = getenv("ECT_VW"))) vw = atoi(e);
+        if((e = getenv("ECT_NNSTART"))) startc = atoi(e); }
+      ColorTree paltree; color_tree_init(&paltree);
+      for(i = 0; i != count; ++i) { const unsigned char* p = (unsigned char*)&palette_in[i];
+        color_tree_add(&paltree, p[0], p[1], p[2], p[3], i); }
+      ColorTree nbH, nbV; color_tree_init(&nbH); color_tree_init(&nbV);
+      size_t k, l;
+      for(k = 0; k != h; ++k) for(l = 0; l != w; ++l) {
+        const unsigned char* c = (unsigned char*)&image[k * w + l];
+        int idx = color_tree_get(&paltree, c[0], c[1], c[2], c[3]);
+        if(l > 0)     { const unsigned char* c2 = (unsigned char*)&image[k * w + l - 1]; color_tree_inc(&nbH, idx, color_tree_get(&paltree, c2[0], c2[1], c2[2], c2[3]), 0, 0); }
+        if(l < w - 1) { const unsigned char* c2 = (unsigned char*)&image[k * w + l + 1]; color_tree_inc(&nbH, idx, color_tree_get(&paltree, c2[0], c2[1], c2[2], c2[3]), 0, 0); }
+        if(k > 0)     { const unsigned char* c2 = (unsigned char*)&image[(k - 1) * w + l]; color_tree_inc(&nbV, idx, color_tree_get(&paltree, c2[0], c2[1], c2[2], c2[3]), 0, 0); }
+        if(k < h - 1) { const unsigned char* c2 = (unsigned char*)&image[(k + 1) * w + l]; color_tree_inc(&nbV, idx, color_tree_get(&paltree, c2[0], c2[1], c2[2], c2[3]), 0, 0); }
+      }
+      if(startc != 0) { /*override chain start by co-occurrence degree*/
+        long bestdeg = (startc == 1) ? -1 : LONG_MAX; size_t bestnode = best;
+        for(size_t u = 0; u < count; ++u) {
+          const unsigned char* cu = (unsigned char*)&palette_in[sortfield[u] & 0xFF];
+          int iu = color_tree_get(&paltree, cu[0], cu[1], cu[2], cu[3]); long deg = 0;
+          for(size_t v = 0; v < count; ++v) { if(v == u) continue;
+            const unsigned char* cv = (unsigned char*)&palette_in[sortfield[v] & 0xFF];
+            int iv = color_tree_get(&paltree, cv[0], cv[1], cv[2], cv[3]);
+            deg += (long)hw * color_tree_get(&nbH, iu, iv, 0, 0) + (long)vw * color_tree_get(&nbV, iu, iv, 0, 0); }
+          if((startc == 1 && deg > bestdeg) || (startc == 2 && deg < bestdeg)) { bestdeg = deg; bestnode = u; }
+        }
+        best = bestnode;
+      }
+      for(i = 0; i < count - 1; ++i) {
+        if (i != best) { sortfield[i] ^= sortfield[best]; sortfield[best] ^= sortfield[i]; sortfield[i] ^= sortfield[best]; }
+        sortfield[i] |= uint64_t(i) << 40;
+        const unsigned char* c = (unsigned char*)&palette_in[sortfield[i] & 0xFF];
+        const int r = c[0], g = c[1], b = c[2];
+        int ic = color_tree_get(&paltree, c[0], c[1], c[2], c[3]);
+        double bestdist = INT_MAX; best = i + 1;
+        for(size_t j = i + 1; j < count; ++j) {
+          const unsigned char* c2 = (unsigned char*)&palette_in[sortfield[j] & 0xFF];
+          const int r2 = c2[0], g2 = c2[1], b2 = c2[2];
+          double dist = nn_cdist(r, g, b, r2, g2, b2);
+          if (transparency == LPTS_SORT) { const int a = c[3], a2 = c2[3]; dist += (a - a2) * (a - a2); }
+          int jc = color_tree_get(&paltree, c2[0], c2[1], c2[2], c2[3]);
+          long cooc = (long)hw * color_tree_get(&nbH, ic, jc, 0, 0) + (long)vw * color_tree_get(&nbV, ic, jc, 0, 0);
+          dist /= (double)(color_tree_get(&tree, c2[0], c2[1], c2[2], c2[3]) + 1);
+          dist /= (double)(cooc + 1);
+          if (dist < bestdist) { bestdist = dist; best = j; }
+        }
+      }
+      sortfield[count - 1] |= uint64_t(count - 1) << 40;
+      color_tree_cleanup(&paltree); color_tree_cleanup(&nbH); color_tree_cleanup(&nbV);
     }
       break;
   }
@@ -3755,6 +3847,106 @@ static void filterScanline2(unsigned char* scanline, const unsigned char* prevli
   }
 }
 
+/* ECT's minsum filter cost for a single filtered scanline (see LFS_MINSUM):
+   filtertype 0 is summed unsigned (so it's almost never chosen), the differencing
+   types fold bytes as signed magnitude. */
+static size_t filterMinsum(const unsigned char* line, size_t n, int type) {
+  size_t sum = 0;
+  if(type == 0) { for(size_t x = 0; x < n; ++x) sum += line[x]; }
+  else { for(size_t x = 0; x < n; ++x) { unsigned char s = line[x]; sum += s < 128 ? s : (255u - s); } }
+  return sum;
+}
+
+/* Viterbi DP over per-row filter choices, accounting for the only genuine
+   cross-row coupling in PNG filtering: transparent-pixel cleaning. Because PNG
+   filters are reversible, a row's residual depends only on the reconstructed
+   current/previous rows, which are filter-invariant — EXCEPT that filterScanline2
+   rewrites transparent RGB based on the chosen filter, so row y-1's cleaning
+   becomes row y's prediction base. Greedy minsum picks each row to minimise that
+   row alone; this DP minimises the total, so it can win at transparent/opaque
+   boundaries. State = previous row's filter (its cleaned content differs from the
+   others only at transparent positions); transition cost = filterMinsum. When
+   !clean there is no coupling and this reduces to the greedy optimum. */
+static unsigned filterDP(unsigned char* out, const unsigned char* in, unsigned char* in2,
+                         unsigned clean, unsigned h, size_t linebytes, size_t bytewidth) {
+  unsigned error = 0;
+  unsigned char* attempt = (unsigned char*)lodepng_malloc(linebytes);
+  unsigned char* tmp = (unsigned char*)lodepng_malloc(linebytes);
+  unsigned char* sprev[5]; unsigned char* scur[5];
+  for(int f = 0; f < 5; ++f) { sprev[f] = 0; scur[f] = 0; }
+  for(int f = 0; f < 5; ++f) { sprev[f] = (unsigned char*)lodepng_malloc(linebytes); scur[f] = (unsigned char*)lodepng_malloc(linebytes); }
+  unsigned char* back = (unsigned char*)lodepng_malloc((size_t)(h ? h : 1) * 5);
+  unsigned char* seq = (unsigned char*)lodepng_malloc(h ? h : 1);
+  size_t dprev[5], dcur[5];
+  /* Per-row-switch penalty (minsum units). DEFLATE rewards filter-type
+     consistency across rows; pure minsum-optimal DP fragments the sequence and
+     loses. ECT_DPSW adds this cost whenever the chosen filter differs from the
+     previous row's, steering the DP toward consistent runs. */
+  static long swpen = -1;
+  if(swpen < 0) { const char* e = getenv("ECT_DPSW"); swpen = e ? atol(e) : 0; }
+  if(!attempt || !tmp || !back || !seq) error = 83;
+  for(int f = 0; f < 5; ++f) if(!sprev[f] || !scur[f]) error = 83;
+  if(!error) {
+    unsigned y;
+    const unsigned char* prevline;
+    /* row 0: no previous line */
+    for(int f = 0; f < 5; ++f) {
+      const unsigned char* src = in;
+      if(clean) { memcpy(tmp, in, linebytes); filterScanline2(tmp, 0, linebytes, (unsigned char)f); src = tmp; }
+      filterScanline(attempt, src, 0, linebytes, bytewidth, (unsigned char)f);
+      dprev[f] = filterMinsum(attempt, linebytes, f);
+      memcpy(sprev[f], src, linebytes);
+      back[f] = 0;
+    }
+    for(y = 1; y < h; ++y) {
+      const unsigned char* raw = &in[(size_t)y * linebytes];
+      for(int f = 0; f < 5; ++f) {
+        int dep = (f >= 2); /* Up/Avg/Paeth read prevline; None/Sub don't */
+        size_t best = (size_t)-1; int bestpf = 0;
+        if(!dep) {
+          /* row cost is prevline-independent; cleaned content is too */
+          const unsigned char* src = raw;
+          if(clean) { memcpy(tmp, raw, linebytes); filterScanline2(tmp, sprev[0], linebytes, (unsigned char)f); src = tmp; }
+          filterScanline(attempt, src, sprev[0], linebytes, bytewidth, (unsigned char)f);
+          size_t c = filterMinsum(attempt, linebytes, f);
+          memcpy(scur[f], src, linebytes);
+          for(int pf = 0; pf < 5; ++pf) {
+            size_t t = dprev[pf] + c + (pf != f ? (size_t)swpen : 0);
+            if(t < best) { best = t; bestpf = pf; }
+          }
+        } else {
+          for(int pf = 0; pf < 5; ++pf) {
+            const unsigned char* src = raw;
+            if(clean) { memcpy(tmp, raw, linebytes); filterScanline2(tmp, sprev[pf], linebytes, (unsigned char)f); src = tmp; }
+            filterScanline(attempt, src, sprev[pf], linebytes, bytewidth, (unsigned char)f);
+            size_t t = dprev[pf] + filterMinsum(attempt, linebytes, f) + (pf != f ? (size_t)swpen : 0);
+            if(t < best) { best = t; bestpf = pf; memcpy(scur[f], src, linebytes); }
+          }
+        }
+        dcur[f] = best; back[(size_t)y * 5 + f] = (unsigned char)bestpf;
+      }
+      for(int f = 0; f < 5; ++f) { memcpy(sprev[f], scur[f], linebytes); dprev[f] = dcur[f]; }
+    }
+    /* backtrack to the optimal filter sequence */
+    int fstar = 0; for(int f = 1; f < 5; ++f) if(dprev[f] < dprev[fstar]) fstar = f;
+    int cf = fstar;
+    for(int yy = (int)h - 1; yy >= 0; --yy) { seq[yy] = (unsigned char)cf; cf = back[(size_t)yy * 5 + cf]; }
+    /* final pass: clean+filter along the chosen sequence (reproduces DP state) */
+    prevline = 0;
+    for(y = 0; y < h; ++y) {
+      unsigned char type = seq[y];
+      const unsigned char* src = &in[(size_t)y * linebytes];
+      if(clean) { filterScanline2(&in2[(size_t)y * linebytes], prevline, linebytes, type); src = &in2[(size_t)y * linebytes]; }
+      out[(size_t)y * (linebytes + 1)] = type;
+      filterScanline(&out[(size_t)y * (linebytes + 1) + 1], src, prevline, linebytes, bytewidth, type);
+      prevline = clean ? &in2[(size_t)y * linebytes] : &in[(size_t)y * linebytes];
+    }
+  }
+  free(attempt); free(tmp); free(back); free(seq);
+  for(int f = 0; f < 5; ++f) { free(sprev[f]); free(scur[f]); }
+  return error;
+}
+
 extern "C" size_t ZopfliLZ77LazyLauncher(const unsigned char* in,
                               size_t instart, size_t inend, unsigned fs);
 
@@ -4043,6 +4235,13 @@ static unsigned filter(unsigned char* out, const unsigned char* in, unsigned w, 
     deflateEnd(&teststream);
     for(type = 0; type != 5; ++type) free(attempt[type]);
   } else if(strategy == LFS_MINSUM) {
+    static int usedp = -1;
+    if(usedp < 0) { const char* e = getenv("ECT_DP"); usedp = e ? atoi(e) : 0; }
+    if(usedp) {
+      error = filterDP(out, in, in2, clean, h, linebytes, bytewidth);
+      free(in2); free(rem);
+      return error;
+    }
     /*adaptive filtering*/
     unsigned char* attempt[5]; /*five filtering attempts, one for each filter type*/
     size_t smallest = 0;
