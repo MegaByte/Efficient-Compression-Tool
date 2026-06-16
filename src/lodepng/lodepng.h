@@ -490,7 +490,14 @@ typedef enum LodePNGPaletteOrderStrategy {
     start override is subsumed by the priority/direction sweep. Kept as a
     reference negative result, NOT in the default order loop (reach via
     ECT_PORDER=10).*/
-  LPOS_NEAREST_COMBINED = 10
+  LPOS_NEAREST_COMBINED = 10,
+  /*pingo v1.26 "+0xd variant": single-ended greedy over H+V co-occurrence, seed =
+    highest-degree node, append entry maximising position/recency-weighted
+    co-occurrence to placed entries. Reverse-engineered from pingo1.26 FUN_14002eeb0.
+    EMPIRICAL: loses to ECT's existing orders (2/23 wins, both noise; net +2478B) —
+    confirms pingo's own oracle that the v1.26 variant never beats the base ordering.
+    Reference negative result, NOT in the default loop (reach via ECT_PORDER=11).*/
+  LPOS_PINGO126 = 11
 } LodePNGPaletteOrderStrategy;
 
 typedef struct LodePNGPaletteSettings{

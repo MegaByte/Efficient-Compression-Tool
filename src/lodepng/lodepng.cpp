@@ -1861,6 +1861,32 @@ static std::vector<int> pal_memon_order(const uint32_t* C, int n) {
   return ord;
 }
 
+/* pingo v1.26 "+0xd variant" ordering (reverse-engineered from FUN_14002eeb0; see
+   ../pingo/reports/v126_diff/). Single-ended greedy: seed = highest-degree node,
+   then repeatedly append the unused entry maximising its POSITION/RECENCY-weighted
+   co-occurrence to already-placed entries (sum_k M[e][placed[k]] * (k+1); later
+   placements weigh more). Distinct from ZENG (head/tail deque) and MEMON
+   (Hamiltonian path). EMPIRICAL: loses to ECT's existing orders (2/23 wins, both
+   noise; net +2478B vs best static) — confirms pingo's own oracle (the v1.26 variant
+   never beats the base ordering on real images). Kept as a faithful reference. */
+static std::vector<int> pal_pingo126_order(const uint32_t* C, int n) {
+  std::vector<int> placed; std::vector<char> used(n, 0);
+  int seed = 0; uint64_t bestdeg = 0;
+  for(int i = 0; i < n; i++) { uint64_t d = 0; for(int j = 0; j < n; j++) d += C[(size_t)i*n+j]; if(d > bestdeg) { bestdeg = d; seed = i; } }
+  placed.push_back(seed); used[seed] = 1;
+  while((int)placed.size() < n) {
+    int best = -1; uint64_t bestscore = 0; char have = 0;
+    for(int e = 0; e < n; e++) {
+      if(used[e]) continue;
+      uint64_t s = 0;
+      for(size_t k = 0; k < placed.size(); k++) s += (uint64_t)C[(size_t)e*n + placed[k]] * (uint64_t)(k + 1);
+      if(!have || s > bestscore) { bestscore = s; best = e; have = 1; }
+    }
+    placed.push_back(best); used[best] = 1;
+  }
+  return placed;
+}
+
 /* Color distance for the NEAREST family. Plain squared-Euclidean in RGB. (The
    historical formula here had a typo — the green term was the signed-linear
    2*(g-g2) rather than (g-g2)^2 — but a full sweep showed it was inert: fixing
@@ -2543,6 +2569,17 @@ static void optimize_palette(LodePNGColorMode* mode_out, const uint32_t* image,
       }
       sortfield[count - 1] |= uint64_t(count - 1) << 40;
       color_tree_cleanup(&paltree); color_tree_cleanup(&nbH); color_tree_cleanup(&nbV);
+    }
+      break;
+    case LPOS_PINGO126:
+    {
+      /* pingo v1.26 recency-weighted co-occurrence greedy (H+V context). */
+      const int n = (int)count;
+      std::vector<uint32_t> C((size_t)n * n, 0u);
+      pal_build_cooccurrence(image, w, h, palette_in, n, C.data());
+      std::vector<int> ord = pal_pingo126_order(C.data(), n);
+      std::vector<int> pos(n); for(int p = 0; p < n; p++) pos[ord[p]] = p;
+      for(i = 0; i < count; i++) { sortfield[i] &= ~(uint64_t(0xFF) << 40); sortfield[i] |= uint64_t(pos[sortfield[i] & 0xFF] & 0xFF) << 40; }
     }
       break;
   }
