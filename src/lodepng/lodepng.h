@@ -416,7 +416,11 @@ typedef enum LodePNGFilterStrategy {
   LFS_INCREMENTAL2 = 12,
   LFS_INCREMENTAL3 = 13,
   LFS_GENETIC = 14,
-  LFS_ALL_CHEAP = 15
+  LFS_ALL_CHEAP = 15,
+  /*Per-row greedy filter selection scored by the zopfli single-pass optimal-parse
+    cost of the filtered IDAT prefix (sees cross-row context). Experimental; reach
+    via ECT_FILTER=16.*/
+  LFS_ZOPT = 16
 } LodePNGFilterStrategy;
 
 typedef enum LodePNGPalettePriorityStrategy {

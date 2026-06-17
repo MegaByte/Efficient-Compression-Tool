@@ -419,10 +419,12 @@ static unsigned TryOptimize(unsigned char* image, size_t imagesize, unsigned w, 
     { const char* e = getenv("ECT_PORDER"); if (e) { k4lo = atoi(e); k4hi = k4lo + 1; } }
     { const char* e = getenv("ECT_PMAX"); if (e) { int m = atoi(e); if (m < k4hi) k4hi = m; } }  // cap orders tried (baseline=8 -> orders 0..7)
     int pskip = -1; { const char* e = getenv("ECT_PSKIP"); if (e) pskip = atoi(e); }  // skip one order (e.g. 8=GA)
+    int k3lo = 0, k3hi = 5; { const char* e = getenv("ECT_PPRIO"); if (e) { k3lo = atoi(e); k3hi = k3lo + 1; } }  // pin priority
+    int k1lo = 0, k1hi = 2; { const char* e = getenv("ECT_PDIR");  if (e) { k1lo = atoi(e); k1hi = k1lo + 1; } }  // pin direction
     for (int k4 = k4lo; k4 < k4hi; k4++){
       if (k4 == pskip) continue;
       p.order = (LodePNGPaletteOrderStrategy)k4;
-      for (int k3 = 0; k3 < 5; k3++){
+      for (int k3 = k3lo; k3 < k3hi; k3++){
         p.priority = (LodePNGPalettePriorityStrategy)k3;
         for (int k2 = 0; k2 < 3; k2++){
           p.trans = (LodePNGPaletteTransparencyStrategy)k2;
@@ -430,7 +432,7 @@ static unsigned TryOptimize(unsigned char* image, size_t imagesize, unsigned w, 
             k2 = 3;
           }
 
-          for (int k1 = 0; k1 < 2; k1++){
+          for (int k1 = k1lo; k1 < k1hi; k1++){
             p.direction = (LodePNGPaletteDirectionStrategy)k1;
 
             lodepng_color_mode_cleanup(&state.out_mode);
