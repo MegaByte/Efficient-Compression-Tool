@@ -47,6 +47,10 @@ struct ZopfliPNGOptions {
   // remove PNG chunks
   bool strip;
 
+  // Keep the exact color mode (type, depth, palette order) of the input.
+  // Required for APNG: fdAT frames are raw scanlines in the original mode.
+  bool keep_color;
+
   //Use per block multithreading
   unsigned multithreading;
 
@@ -66,6 +70,7 @@ ZopfliPNGOptions::ZopfliPNGOptions()
 : lossy_transparent(true)
 , lossy_8bit(false)
 , strip(false)
+, keep_color(false)
 {
 }
 
@@ -392,6 +397,12 @@ static unsigned TryOptimize(unsigned char* image, size_t imagesize, unsigned w, 
   } else if (best_filter == 14) {
     state.encoder.predefined_filters = &filters[0];
   }
+  if (png_options->keep_color && best_filter != 6) {
+    // APNG: fdAT frames are raw scanlines in the original color mode, so the
+    // IHDR color type/bit depth and palette order must not change.
+    state.encoder.auto_convert = 0;
+    lodepng_color_mode_copy(&state.info_png.color, &inputstate.info_png.color);
+  }
 
   LodePNGPaletteSettings p;
   p.order = LPOS_NONE;
@@ -400,7 +411,7 @@ static unsigned TryOptimize(unsigned char* image, size_t imagesize, unsigned w, 
   LodePNGColorMode ref_color;
 
   // No need for palette sort or compressing without palette when reusing color.
-  if (best_filter == 6 || error){
+  if (best_filter == 6 || png_options->keep_color || error){
     return error;
   }
   lodepng_color_mode_init(&ref_color);
@@ -490,6 +501,19 @@ static unsigned TryOptimize(unsigned char* image, size_t imagesize, unsigned w, 
     lodepng_color_mode_cleanup(&state.out_mode);
   }
   return error;
+}
+
+// Returns true if the PNG stream contains a chunk of the given type.
+static bool HasChunk(const std::vector<unsigned char>& png, const char* name) {
+  if (png.size() < 8) return false;
+  const unsigned char* chunk = &png[8];
+  const unsigned char* end = &png[0] + png.size();
+  while (chunk < end && end - chunk >= 8) {
+    if (lodepng_chunk_type_equals(chunk, name)) return true;
+    if (lodepng_chunk_type_equals(chunk, "IEND")) break;
+    chunk = lodepng_chunk_next_const(chunk, end);
+  }
+  return false;
 }
 
 // ---- Embedded-stream recompression (iCCP / zTXt / iTXt / tEXt) ----
@@ -709,6 +733,16 @@ int Zopflipng(bool strip, const char * Infile, bool strict, unsigned Mode, int f
   if (error) {
     fprintf(stderr, "Could not load PNG %s\n", Infile);
     return -1;
+  }
+  /* APNG: fdAT frames are raw filtered scanlines in the ORIGINAL color mode and
+     may composite over frame 0, so the color type/bit depth/palette must not be
+     converted and fully transparent pixels of the default image must not be
+     altered. When stripping, acTL/fcTL/fdAT are removed entirely (getChunks
+     output is only reinserted when not stripping), so the result is a plain
+     still PNG and needs no protection. */
+  if (!strip && HasChunk(origpng, "acTL")) {
+    png_options.keep_color = true;
+    png_options.lossy_transparent = false;
   }
   if (filter == 6 || filter == 14) {
     lodepng::getFilterTypes(filters, origpng);
