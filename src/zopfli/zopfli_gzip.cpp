@@ -34,6 +34,19 @@ Author: jyrki.alakuijala@gmail.com (Jyrki Alakuijala)
 (*size)++;\
 }
 
+/* zlib's crc32 takes an unsigned length; feed it in 1GB chunks so inputs
+   larger than UINT_MAX are checksummed correctly. */
+static unsigned long CRC32Chunked(const unsigned char* in, size_t insize) {
+  unsigned long crc = crc32(0L, 0, 0);
+  while (insize) {
+    unsigned chunk = insize > (1u << 30) ? (1u << 30) : (unsigned)insize;
+    crc = crc32(crc, in, chunk);
+    in += chunk;
+    insize -= chunk;
+  }
+  return crc;
+}
+
 static void ZopfliZipCompress(unsigned mode, unsigned multithreading,
                               const unsigned char* in, size_t insize, time_t time, std::string name,
                               unsigned char** out, size_t* outsize,
@@ -43,7 +56,7 @@ static void ZopfliZipCompress(unsigned mode, unsigned multithreading,
   static const unsigned char CDIRPKs[12]     = {  0,  0,  0,  0,  0,  0,  0,  0, 32,  0,  0,  0};
   static const unsigned char EndCDIRPKh[12]  = { 80, 75,  5,  6,  0,  0,  0,  0,  1,  0,  1,  0};
 
-  unsigned long crcvalue = crc32(0, in, insize);
+  unsigned long crcvalue = CRC32Chunked(in, insize);
   unsigned long i;
   std::string infilename = name.substr(name.find_last_of('/') + 1);
   size_t max = infilename.size();
@@ -138,7 +151,7 @@ static void ZopfliGzipCompress(unsigned mode, unsigned multithreading,
                         const unsigned char* in, size_t insize, time_t time,
                         unsigned char** out, size_t* outsize, unsigned iterations,
                         unsigned stagnations, unsigned ultra, std::string name = "") {
-  unsigned crcvalue = crc32(0, in, insize);
+  unsigned crcvalue = (unsigned)CRC32Chunked(in, insize);
 
   unsigned char has_name = name != "";
   std::string infile_str = name.substr(name.find_last_of('/') + 1);
@@ -191,8 +204,8 @@ static void ZopfliGzipCompress(unsigned mode, unsigned multithreading,
   /* CRC */
   *(unsigned*)(&(*out)[*outsize]) = crcvalue; (*outsize) += 4;
 
-  /* ISIZE */
-  *(unsigned*)(&(*out)[*outsize]) = insize % UINT_MAX; (*outsize) += 4;
+  /* ISIZE is the input size mod 2^32; "% UINT_MAX" would be mod 2^32-1. */
+  *(unsigned*)(&(*out)[*outsize]) = (unsigned)(insize & 0xFFFFFFFFu); (*outsize) += 4;
 }
 
 static void LoadGzip(const char* filename, unsigned char** out, long long* outsize_p) {
@@ -204,6 +217,12 @@ static void LoadGzip(const char* filename, unsigned char** out, long long* outsi
 #define GZIP_READ_SIZE 65536
   size_t alloc_size = GZIP_READ_SIZE;
   *out = (unsigned char*)malloc(alloc_size + 16);
+  if (!*out) {
+    fprintf(stderr, "%s: out of memory\n", filename);
+    gzclose_r(r);
+    *outsize_p = -1;
+    return;
+  }
   size_t out_size = 0;
   do {
     int bytes = gzread(r, (*out) + out_size, GZIP_READ_SIZE);
@@ -211,7 +230,16 @@ static void LoadGzip(const char* filename, unsigned char** out, long long* outsi
       out_size += bytes;
       if (alloc_size - out_size < GZIP_READ_SIZE) {
         alloc_size *= 2;
-        (*out) = (unsigned char*)realloc(*out, alloc_size + 16);
+        unsigned char* grown = (unsigned char*)realloc(*out, alloc_size + 16);
+        if (!grown) {
+          fprintf(stderr, "%s: out of memory\n", filename);
+          free(*out);
+          *out = 0;
+          gzclose_r(r);
+          *outsize_p = -1;
+          return;
+        }
+        *out = grown;
       }
     } else if (bytes == 0) {
       break;

@@ -22,11 +22,24 @@ Author: jyrki.alakuijala@gmail.com (Jyrki Alakuijala)
 #include "util.h"
 #include "../zlib/zlib.h"
 
+/* zlib's adler32 takes an unsigned length; feed it in 1GB chunks so inputs
+   larger than UINT_MAX are checksummed correctly. */
+static unsigned Adler32Chunked(const unsigned char* in, size_t insize) {
+  unsigned long checksum = adler32(1L, 0, 0);
+  while (insize) {
+    unsigned chunk = insize > (1u << 30) ? (1u << 30) : (unsigned)insize;
+    checksum = adler32(checksum, in, chunk);
+    in += chunk;
+    insize -= chunk;
+  }
+  return (unsigned)checksum;
+}
+
 void ZopfliZlibCompress(const ZopfliOptions* options,
                         const unsigned char* in, size_t insize,
                         unsigned char** out, size_t* outsize) {
   unsigned char bitpointer = 0;
-  unsigned checksum = adler32(1, in, (unsigned)insize);
+  unsigned checksum = Adler32Chunked(in, insize);
   unsigned cmf = 120;  /* CM 8, CINFO 7. See zlib spec.*/
   unsigned flevel = 3;
   unsigned fdict = 0;
