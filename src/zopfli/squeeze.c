@@ -410,6 +410,12 @@ static void GetBestLengths2(const unsigned char* in, size_t instart, size_t inen
         costs[j + ZOPFLI_MAX_MATCH] = costs[j] + disttable[dist] + litlentable[ZOPFLI_MAX_MATCH];
         length_array[j + ZOPFLI_MAX_MATCH] = ZOPFLI_MAX_MATCH + (dist << 9);
 
+        /* The first BT candidate has the smallest delta of any match, so this
+           dist is minimal for every sublength; sweep them too on exact runs. */
+        if (exact_run) {
+          RelaxRange(costs + j, length_array + j, litlentable, ZOPFLI_MIN_MATCH,
+                     ZOPFLI_MAX_MATCH - 1, costs[j] + disttable[dist], dist << 9);
+        }
       }
       else{
         float price = costs[j];
@@ -678,6 +684,12 @@ static void GetBestLengths(const ZopfliOptions* options, const unsigned char* in
         unsigned dist = matches[1];
         costs[j + ZOPFLI_MAX_MATCH] = costs[j] + disttable[dist] + litlentable[ZOPFLI_MAX_MATCH];
         length_array[j + ZOPFLI_MAX_MATCH] = ZOPFLI_MAX_MATCH + (dist << 9);
+        /* The first BT candidate has the smallest delta of any match, so this
+           dist is minimal for every sublength; sweep them too on exact runs. */
+        if (exact_run) {
+          RelaxRange(costs + j, length_array + j, litlentable, ZOPFLI_MIN_MATCH,
+                     ZOPFLI_MAX_MATCH - 1, costs[j] + disttable[dist], dist << 9);
+        }
       }
 #if 0 //More speed, less compression.
       else if (*(mend - 2) == ZOPFLI_MAX_MATCH){
