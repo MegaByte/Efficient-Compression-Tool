@@ -211,6 +211,18 @@ static unsigned char OptimizePNG(const char * Infile, const ECTOptions& Options)
     if(filter && !Options.Allfilters && Options.Allfilterscheap && !Options.Reuse){
         filter = 15;
     }
+    //The genetic filter search performs best when seeded with every other
+    //strategy's filter vector. --allfilters-b populates the bank from its
+    //full-quality sweep; for --genetic alone, run a fast mode-2 strategy
+    //sweep first so the GA does not start from random genomes. (Filter
+    //selection is independent of the final deflate effort, so cheap encodes
+    //yield the same seed vectors; any smaller intermediate result is kept.)
+    if (filter == 14 && !Options.Allfilters && mode != 1) {
+        static const unsigned char seed_strategies[] = {0, 5, 1, 2, 3, 4, 7, 8, 11, 12, 13, 9, 10};
+        for (unsigned k = 0; k < sizeof(seed_strategies); k++) {
+            Zopflipng(Options.strip, Infile, Options.Strict, 2, seed_strategies[k], Options.DeflateMultithreading, quiet, UINT_MAX, 0, Options.Ultra, filter_bank, ++attempt);
+        }
+    }
     if (mode != 1){
         if (Options.Allfilters){
             x = Zopflipng(Options.strip, Infile, Options.Strict, _mode, 6 + Options.palette_sort, Options.DeflateMultithreading, quiet, Options.Iterations, Options.Stagnations, Options.Ultra, filter_bank, ++attempt);

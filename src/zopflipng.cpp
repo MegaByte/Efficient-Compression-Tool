@@ -573,11 +573,16 @@ int Zopflipng(bool strip, const char * Infile, bool strict, unsigned Mode, int f
     }
   }
   if (filter == 14) {
-    unsigned h = filters.size();
+    size_t h = filters.size();
     lodepng::State state;
     filters.resize(h * state.encoder.ga.population_size);
-    std::copy(filter_bank.begin(), filter_bank.end(), filters.begin() + h);
-    lodepng::randomFilter(&filters[filter_bank.size() + h], filters.size() - filter_bank.size() - h);
+    /* Clamp: the bank can hold more strategy vectors than the population has
+       slots (genome 0 is the on-disk filters). */
+    size_t bank_use = filter_bank.size() < filters.size() - h ? filter_bank.size() : filters.size() - h;
+    std::copy(filter_bank.begin(), filter_bank.begin() + bank_use, filters.begin() + h);
+    if (bank_use + h < filters.size()) {
+      lodepng::randomFilter(&filters[bank_use + h], filters.size() - bank_use - h);
+    }
   }
   std::vector<unsigned char> resultpng;
   if (ZopfliPNGOptimize(Infile, origpng, png_options, &resultpng, filter, filters, palette_filter, filter_bank, filter_index)) {return -1;}
