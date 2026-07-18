@@ -13,6 +13,17 @@ if(NOT CMAKE_BUILD_TYPE)
   set(CMAKE_BUILD_TYPE Release)
 endif()
 
+# Link-time optimization across the statically-linked subprojects (lodepng,
+# zopfli, zlib, miniz, optipng, leanify) enables cross-TU inlining of the hot
+# deflate/match-finder loops.
+include(CheckIPOSupported)
+check_ipo_supported(RESULT ECT_IPO_SUPPORTED OUTPUT ECT_IPO_ERROR)
+if(ECT_IPO_SUPPORTED AND NOT CMAKE_BUILD_TYPE STREQUAL "Debug")
+  set(CMAKE_INTERPROCEDURAL_OPTIMIZATION TRUE)
+else()
+  message(STATUS "IPO/LTO not enabled: ${ECT_IPO_ERROR}")
+endif()
+
 # Check that submodules are present only if source was downloaded with git
 if(EXISTS "${CMAKE_SOURCE_DIR}/../.git" AND NOT EXISTS "${CMAKE_SOURCE_DIR}/../src/libpng/README")
     message (FATAL_ERROR "Submodules are not initialized. Run \n\tgit submodule update --init --recursive\n within the repository")
