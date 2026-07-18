@@ -359,6 +359,25 @@ size_t Zip::Leanify(const ECTOptions& Options, size_t* files) {
     size_t new_comp_size = 0;
     ZopfliBuffer(Options.Mode, Options.DeflateMultithreading, decompress_buf, new_uncomp_size, &compress_buf, &new_comp_size, Options.Iterations, Options.Stagnations, Options.Ultra);
 
+    // Round-trip verification: the new deflate stream must inflate back to
+    // the exact bytes whose CRC we are about to store in the entry header.
+    // On mismatch, fall back to the original entry bytes below.
+    bool new_stream_ok = false;
+    if (new_comp_size < local_header->compressed_size &&
+        !(new_uncomp_size <= new_comp_size && new_uncomp_size <= local_header->compressed_size)) {
+      size_t verify_size = 0;
+      uint8_t* verify_buf = 0;
+      unsigned verify_error = lodepng_inflate((unsigned char**)&verify_buf, &verify_size,
+                                              (unsigned char*)compress_buf, new_comp_size);
+      new_stream_ok = !verify_error && verify_size == new_uncomp_size &&
+                      crc32(0, verify_buf, verify_size) == crc32(0, decompress_buf, new_uncomp_size) &&
+                      memcmp(verify_buf, decompress_buf, new_uncomp_size) == 0;
+      free(verify_buf);
+      if (!new_stream_ok) {
+        cerr << "Verification of recompressed stream failed, keeping original data for this file." << endl;
+      }
+    }
+
     // switch to store if deflate makes file larger
     if (new_uncomp_size <= new_comp_size && new_uncomp_size <= local_header->compressed_size) {
       cd_header.compression_method = local_header->compression_method = 0;
@@ -366,7 +385,7 @@ size_t Zip::Leanify(const ECTOptions& Options, size_t* files) {
       cd_header.compressed_size = local_header->compressed_size = new_uncomp_size;
       cd_header.uncompressed_size = local_header->uncompressed_size = new_uncomp_size;
       memcpy(p_write, decompress_buf, new_uncomp_size);
-    } else if (new_comp_size < local_header->compressed_size) {
+    } else if (new_comp_size < local_header->compressed_size && new_stream_ok) {
       cd_header.crc32 = local_header->crc32 = crc32(0, decompress_buf, new_uncomp_size);
       cd_header.compressed_size = local_header->compressed_size = new_comp_size;
       cd_header.uncompressed_size = local_header->uncompressed_size = new_uncomp_size;

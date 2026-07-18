@@ -257,6 +257,61 @@ static void LoadFile(const char* filename,
 }
 
 /*
+ Round-trip verification: inflate the just-produced compressed stream and
+ check that it reproduces the original input bytes exactly. window_bits
+ follows zlib's inflateInit2 convention (15 + 16 = gzip wrapper, which also
+ makes zlib verify the stored CRC32/ISIZE trailer; -15 = raw deflate).
+ Returns 1 if the stream decodes to exactly the original data, else 0.
+ */
+static int VerifyCompressedStream(const unsigned char* comp, size_t compsize,
+                                  int window_bits,
+                                  const unsigned char* orig, size_t origsize) {
+  z_stream stream;
+  memset(&stream, 0, sizeof(stream));
+  if (inflateInit2(&stream, window_bits) != Z_OK) return 0;
+
+  static const size_t CHUNK = 1 << 24;
+  unsigned char* buf = (unsigned char*)malloc(CHUNK);
+  if (!buf) {
+    inflateEnd(&stream);
+    return 0;
+  }
+  size_t in_pos = 0;
+  size_t out_pos = 0;
+  int ok = 0;
+  while (1) {
+    if (stream.avail_in == 0 && in_pos < compsize) {
+      size_t take = compsize - in_pos > CHUNK ? CHUNK : compsize - in_pos;
+      stream.next_in = (z_const unsigned char*)(comp + in_pos);
+      stream.avail_in = (unsigned)take;
+      in_pos += take;
+    }
+    stream.next_out = buf;
+    stream.avail_out = (unsigned)CHUNK;
+    int err = inflate(&stream, Z_NO_FLUSH);
+    size_t produced = CHUNK - stream.avail_out;
+    if (produced) {
+      if (out_pos + produced > origsize || memcmp(orig + out_pos, buf, produced) != 0) {
+        break;
+      }
+      out_pos += produced;
+    }
+    if (err == Z_STREAM_END) {
+      ok = out_pos == origsize;
+      break;
+    }
+    if (err != Z_OK) {
+      /* Z_BUF_ERROR just means "give me more input" as long as input is left */
+      if (err == Z_BUF_ERROR && (stream.avail_in || in_pos < compsize)) continue;
+      break;
+    }
+  }
+  free(buf);
+  inflateEnd(&stream);
+  return ok;
+}
+
+/*
  Saves a file from a memory array, overwriting the file if it existed.
  */
 static void SaveFile(const char* filename,
@@ -300,7 +355,29 @@ int ZopfliGzip(const char* infilename, const char* outfilename, unsigned mode, u
   else {
     ZopfliZipCompress(mode, multithreading, in, insize, time, infilename, &out, &outsize, iterations, stagnations, ultra);
   }
+
+  /* Round-trip verification before anything is written to disk: the produced
+     stream must decode back to the exact input bytes (for gzip, zlib's
+     wrapper mode additionally checks the stored CRC32/ISIZE trailer). */
+  int verified;
+  if (!ZIP) {
+    verified = VerifyCompressedStream(out, outsize, 15 + 16, in, insize);
+  }
+  else {
+    /* Raw deflate data starts after the 30-byte local header + filename. */
+    size_t data_offset = 0;
+    if (outsize > 30) {
+      data_offset = 30 + (size_t)(out[26] | (out[27] << 8));
+    }
+    verified = data_offset && outsize > data_offset &&
+               VerifyCompressedStream(out + data_offset, outsize - data_offset, -15, in, insize);
+  }
   free(in);
+  if (!verified) {
+    fprintf(stderr, "%s: verification of compressed data failed, keeping original file\n", infilename);
+    free(out);
+    return EXIT_FAILURE;
+  }
 
   SaveFile(outfilename, out, outsize);
 
