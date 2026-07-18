@@ -366,7 +366,7 @@ unsigned fileHandler(const char * Infile, const ECTOptions& Options, int interna
     return error;
 }
 
-unsigned zipHandler(std::vector<int> args, const char * argv[], int files, const ECTOptions& Options){
+unsigned zipHandler(std::vector<int> args, const char * argv[], int files, const ECTOptions& Options, unsigned depth){
     std::string extension = ((std::string)argv[args[0]]).substr(((std::string)argv[args[0]]).find_last_of(".") + 1);
     std::string zipfilename = argv[args[0]];
     size_t local_bytes = 0;
@@ -525,7 +525,7 @@ unsigned zipHandler(std::vector<int> args, const char * argv[], int files, const
         }
     }
     size_t localProcessedFiles = 0;
-    error |= ReZipFile(zipfilename.c_str(), Options, &localProcessedFiles);
+    error |= ReZipFile(zipfilename.c_str(), Options, &localProcessedFiles, depth);
     processedfiles.fetch_add(localProcessedFiles);
     if(t >= 0){
         set_file_time(zipfilename.c_str(), t);

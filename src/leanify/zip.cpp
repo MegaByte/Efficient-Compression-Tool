@@ -141,8 +141,14 @@ bool GetCDHeaders(const uint8_t* fp, size_t size, const EOCD& eocd, size_t zip_o
 
 }  // namespace
 
-uint32_t Zip::RecompressFile(unsigned char* data, uint32_t size, uint32_t size_leanified, string filename, const ECTOptions& Options){
+uint32_t Zip::RecompressFile(unsigned char* data, uint32_t size, uint32_t size_leanified, string filename, const ECTOptions& Options, unsigned depth){
   bool isZIP = size > sizeof(Zip::header_magic) && memcmp(data, Zip::header_magic, sizeof(Zip::header_magic)) == 0;
+
+  // Cap recursion into nested zips (zip bombs nest arbitrarily deep);
+  // entries beyond the cap are kept verbatim.
+  if (isZIP && depth >= ECT_MAX_ZIP_DEPTH) {
+    return size;
+  }
 
   int dotpos = filename.find_last_of('.');
   if(dotpos == filename.npos){
@@ -195,7 +201,7 @@ uint32_t Zip::RecompressFile(unsigned char* data, uint32_t size, uint32_t size_l
     args.push_back(0);
     const char * v[1];
     v[0] = tempname;
-    zipHandler(args, v, 1, Options);
+    zipHandler(args, v, 1, Options, depth + 1);
   } else {
     fileHandler(tempname, Options, 1);
   }
@@ -216,7 +222,7 @@ uint32_t Zip::RecompressFile(unsigned char* data, uint32_t size, uint32_t size_l
   return size;
 }
 
-size_t Zip::Leanify(const ECTOptions& Options, size_t* files, int* hard_error) {
+size_t Zip::Leanify(const ECTOptions& Options, size_t* files, int* hard_error, unsigned depth) {
   uint8_t* first_local_header = std::search(fp_, fp_ + size_, header_magic, std::end(header_magic));
   // The offset of the first local header, we should keep everything before this offset.
   size_t zip_offset = first_local_header - fp_;
@@ -333,7 +339,7 @@ size_t Zip::Leanify(const ECTOptions& Options, size_t* files, int* hard_error) {
     if (local_header->compression_method == 0) {
       // method is store
       if (local_header->compressed_size) {
-        uint32_t new_size = Options.Strict ? local_header->compressed_size : RecompressFile(p_read, local_header->compressed_size, p_read - p_write, filename, Options);
+        uint32_t new_size = Options.Strict ? local_header->compressed_size : RecompressFile(p_read, local_header->compressed_size, p_read - p_write, filename, Options, depth);
         if(new_size == local_header->compressed_size){
           memmove(p_write, p_read, local_header->compressed_size);
         }
@@ -376,7 +382,7 @@ size_t Zip::Leanify(const ECTOptions& Options, size_t* files, int* hard_error) {
     decompress_buf = (uint8_t*)realloc(decompress_buf, decompressed_size + 16);
 
     // Leanify uncompressed file
-    uint32_t new_uncomp_size = Options.Strict ? local_header->uncompressed_size : RecompressFile(decompress_buf, decompressed_size, 0, filename, Options);
+    uint32_t new_uncomp_size = Options.Strict ? local_header->uncompressed_size : RecompressFile(decompress_buf, decompressed_size, 0, filename, Options, depth);
 
     // recompress
     uint8_t* compress_buf = nullptr;
