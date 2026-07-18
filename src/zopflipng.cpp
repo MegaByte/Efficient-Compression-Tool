@@ -419,6 +419,23 @@ static unsigned TryOptimize(unsigned char* image, size_t imagesize, unsigned w, 
   lodepng_color_mode_init(&ref_color);
   lodepng_color_mode_copy(&ref_color, &state.out_mode);
 
+  // Default path (no --pal_sort): for palette images with transparency, try one
+  // extra encode with the transparent-first sorted palette; it frequently beats
+  // the unsorted order (see the TODO below) at the cost of a single encode.
+  if (!palette_filter && state.out_mode.colortype == LCT_PALETTE && state.out_mode.palettesize > 1
+      && lodepng_has_palette_alpha(&state.out_mode)) {
+    std::vector<unsigned char> out2;
+    p.order = (LodePNGPaletteOrderStrategy)3;
+    p.priority = (LodePNGPalettePriorityStrategy)0;
+    p.trans = (LodePNGPaletteTransparencyStrategy)0;
+    p.direction = (LodePNGPaletteDirectionStrategy)1;
+    lodepng_color_mode_cleanup(&state.out_mode);
+    lodepng::encode(out2, image, imagesize, w, h, state, p);
+    if (out2.size() < out->size() && !state.note){
+      out->swap(out2);
+    }
+  }
+
   // Try different ways to sort palette
   if (!error && state.out_mode.colortype == LCT_PALETTE && palette_filter && state.out_mode.palettesize > 1) {
     /* Trial-local palette-order dedup set; freed unconditionally at loop exit
