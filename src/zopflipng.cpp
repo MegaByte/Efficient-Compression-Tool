@@ -525,9 +525,11 @@ static unsigned ZopfliPNGOptimize(const char * Infile, const std::vector<unsigne
   }
 
   std::vector<unsigned char> new_filters;
-  lodepng::getFilterTypes(new_filters, *resultpng);
+  lodepng::getFilterTypes(new_filters, temp);
   if (filter_bank.size() < (filter_index + 1) * h) filter_bank.resize((filter_index + 1) * h);
-  std::copy(new_filters.begin(), new_filters.end(), filter_bank.begin() + filter_index * h);
+  if (new_filters.size() == h) {
+    std::copy(new_filters.begin(), new_filters.end(), filter_bank.begin() + filter_index * h);
+  }
   (*resultpng).swap(temp);  // Store best result so far in the output.
 
   if (!png_options.strip) {
