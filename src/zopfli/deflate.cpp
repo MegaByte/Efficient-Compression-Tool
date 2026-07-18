@@ -890,8 +890,8 @@ static unsigned char ReplaceBadCodes(unsigned short** litlens,
                             size_t* lend, const unsigned char* in, size_t instart, unsigned* ll_lengths, unsigned* d_lengths){
   size_t end = *lend;
 
-  /* Each replaced match of length L (up to 7) expands to L entries, so the
-     worst case is 7x the input; start at 3x and grow on demand. */
+  /* Each replaced match of length L (up to 12) expands to L entries, so the
+     worst case is 12x the input; start at 3x and grow on demand. */
   size_t capacity = end * 3 + 16;
   unsigned short* litlens2 = (unsigned short*)malloc(capacity * sizeof(unsigned short));
   unsigned short* dists2 = (unsigned short*)malloc(capacity * sizeof(unsigned short));
@@ -902,7 +902,7 @@ static unsigned char ReplaceBadCodes(unsigned short** litlens,
   size_t pos = instart;
   size_t k = 0;
   for (size_t i = 0; i < end; i++){
-    if (i + k + 7 >= capacity){
+    if (i + k + 12 >= capacity){
       capacity *= 2;
       litlens2 = (unsigned short*)realloc(litlens2, capacity * sizeof(unsigned short));
       dists2 = (unsigned short*)realloc(dists2, capacity * sizeof(unsigned short));
@@ -912,7 +912,7 @@ static unsigned char ReplaceBadCodes(unsigned short** litlens,
     }
     unsigned char change = 0;
     size_t length = (*dists)[i] == 0 ? 1 : (*litlens)[i];
-    if (length >= 3 && length <= 7){
+    if (length >= 3 && length <= 12){
       /*Check if the match is cheaper than several literals*/
       const unsigned char* litplace = &in[pos - (*dists)[i]];
       unsigned litprice = 0;
