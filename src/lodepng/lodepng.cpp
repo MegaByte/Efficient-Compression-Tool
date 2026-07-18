@@ -3888,37 +3888,11 @@ static void filterScanline(unsigned char* out, const unsigned char* scanline, co
 
 static void filterScanline2(unsigned char* scanline, const unsigned char* prevline,
                            size_t length, unsigned char filterType) {
-  /* Filter-integrated alpha cleaning: rewrite the RGB of fully-transparent pixels
-     so the chosen filter's residual is zero, matched per filter. The adaptive
-     filter scans call this per row for each candidate filter, so every row's
-     cleaning matches its chosen filter — making the up-front whole-image
-     LossyOptimizeTransparent pass redundant for RGBA. (Filters 1/4 were
-     historically omitted as "not helping"; measured to help once matched per row.) */
+  //The corresponding filtering for types 1 and 4 did not seem to improve compression and is no longer included.
   if(!filterType) {
     for(size_t i = 0; i < length; i+=4) {
       if(!scanline[i + 3]) {
         *(unsigned*)&scanline[i] = 0;
-      }
-    }
-  }
-  else if(filterType == 1) { /*Sub: transparent RGB := left pixel (residual 0)*/
-    for(size_t i = 0; i < length; i+=4) {
-      if(!scanline[i + 3]) {
-        scanline[i]     = i >= 4 ? scanline[i - 4] : 0;
-        scanline[i + 1] = i >= 4 ? scanline[i - 3] : 0;
-        scanline[i + 2] = i >= 4 ? scanline[i - 2] : 0;
-      }
-    }
-  }
-  else if(filterType == 4) { /*Paeth: transparent RGB := Paeth prediction (residual 0)*/
-    for(size_t i = 0; i < length; i+=4) {
-      if(!scanline[i + 3]) {
-        for(int k = 0; k < 3; ++k) {
-          unsigned char a = i >= 4 ? scanline[i - 4 + k] : 0;
-          unsigned char b = prevline ? prevline[i + k] : 0;
-          unsigned char c = (prevline && i >= 4) ? prevline[i - 4 + k] : 0;
-          scanline[i + k] = paethPredictor(a, b, c);
-        }
       }
     }
   }
