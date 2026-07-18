@@ -208,51 +208,91 @@ static void ZopfliGzipCompress(unsigned mode, unsigned multithreading,
   *(unsigned*)(&(*out)[*outsize]) = (unsigned)(insize & 0xFFFFFFFFu); (*outsize) += 4;
 }
 
+static void LoadFile(const char* filename, unsigned char** out, long long* outsize);
+
+/*
+ Decompresses all gzip members of a file into *out. Unlike gzread (which
+ silently stops at the end of the last gzip member, so trailing non-gzip
+ bytes would be lost when the file is replaced), this accounts for every
+ input byte: trailing garbage is detected and reported via *outsize_p = -2
+ so the caller can refuse to optimize the file.
+ */
 static void LoadGzip(const char* filename, unsigned char** out, long long* outsize_p) {
-  gzFile r = gzopen(filename, "rb");
-  if (!r) {
+#define GZIP_READ_SIZE 65536
+  *out = 0;
+  unsigned char* comp = 0;
+  long long compsize = -1;
+  LoadFile(filename, &comp, &compsize);
+  /* Callers gate file size at ~1.2GB, but stay safe: avail_in is 32-bit. */
+  if (compsize < 0 || (unsigned long long)compsize > 0x7FFFFFFFull) {
+    free(comp);
     *outsize_p = -1;
     return;
   }
-#define GZIP_READ_SIZE 65536
+
+  z_stream stream;
+  memset(&stream, 0, sizeof(stream));
+  if (inflateInit2(&stream, 15 + 16) != Z_OK) {
+    free(comp);
+    *outsize_p = -1;
+    return;
+  }
+  stream.next_in = comp;
+  stream.avail_in = (unsigned)compsize;
+
   size_t alloc_size = GZIP_READ_SIZE;
+  size_t out_size = 0;
   *out = (unsigned char*)malloc(alloc_size + 16);
+  long long result = -1;
   if (!*out) {
     fprintf(stderr, "%s: out of memory\n", filename);
-    gzclose_r(r);
-    *outsize_p = -1;
-    return;
+    goto cleanup;
   }
-  size_t out_size = 0;
-  do {
-    int bytes = gzread(r, (*out) + out_size, GZIP_READ_SIZE);
-    if (bytes > 0) {
-      out_size += bytes;
-      if (alloc_size - out_size < GZIP_READ_SIZE) {
-        alloc_size *= 2;
-        unsigned char* grown = (unsigned char*)realloc(*out, alloc_size + 16);
-        if (!grown) {
-          fprintf(stderr, "%s: out of memory\n", filename);
-          free(*out);
-          *out = 0;
-          gzclose_r(r);
-          *outsize_p = -1;
-          return;
-        }
-        *out = grown;
+  while (1) {
+    if (alloc_size - out_size < GZIP_READ_SIZE) {
+      alloc_size *= 2;
+      unsigned char* grown = (unsigned char*)realloc(*out, alloc_size + 16);
+      if (!grown) {
+        fprintf(stderr, "%s: out of memory\n", filename);
+        goto cleanup;
       }
-    } else if (bytes == 0) {
+      *out = grown;
+    }
+    stream.next_out = (*out) + out_size;
+    stream.avail_out = GZIP_READ_SIZE;
+    int err = inflate(&stream, Z_NO_FLUSH);
+    out_size += GZIP_READ_SIZE - stream.avail_out;
+    if (err == Z_STREAM_END) {
+      if (stream.avail_in == 0) {
+        result = (long long)out_size;  /* every input byte consumed */
+        break;
+      }
+      /* Data left after a complete member: either another concatenated gzip
+         member (continue) or trailing garbage (refuse to optimize). */
+      if (stream.avail_in >= 2 && stream.next_in[0] == 31 && stream.next_in[1] == 139) {
+        if (inflateReset(&stream) != Z_OK) {
+          fprintf(stderr, "%s: gzip decompression error\n", filename);
+          break;
+        }
+        continue;
+      }
+      fprintf(stderr, "%s: warning: trailing data after end of gzip stream, file will not be optimized\n", filename);
+      result = -2;
       break;
-    } else {  // bytes < 0
+    }
+    if (err != Z_OK) {  /* corrupt or truncated stream */
       fprintf(stderr, "%s: gzip decompression error\n", filename);
-      gzclose_r(r);
-      *outsize_p = -1;
-      return;
+      break;
     }
   }
-  while (!gzeof(r));
-  gzclose_r(r);
-  *outsize_p = (long long)out_size;
+cleanup:
+  inflateEnd(&stream);
+  free(comp);
+  if (result < 0) {
+    free(*out);
+    *out = 0;
+  }
+  *outsize_p = result;
 }
 
 /*
@@ -370,7 +410,10 @@ int ZopfliGzip(const char* infilename, const char* outfilename, unsigned mode, u
     LoadFile(infilename, &in, &insize);
   }
   if (insize < 0) {
-    fprintf(stderr, "Invalid file: %s\n", infilename);
+    /* -2: LoadGzip already printed a specific warning (trailing data). */
+    if (insize != -2) {
+      fprintf(stderr, "Invalid file: %s\n", infilename);
+    }
     return EXIT_FAILURE;
   }
 
