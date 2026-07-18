@@ -148,6 +148,12 @@ typedef struct
 #include <nmmintrin.h>
 static U32 LZ4HC_hashPtr(const void* ptr) { return _mm_crc32_u32(0, *(unsigned*)ptr) >> (32-HASH_LOG); }
 static U32 LZ4HC_hashPtr3(const void* ptr) { return _mm_crc32_u32(0, (*(unsigned*)ptr) & 0xFFFFFF) >> (32-HASH_LOG3); }
+#elif defined(__ARM_FEATURE_CRC32)
+/* __crc32cw is the same CRC-32C polynomial as _mm_crc32_u32, so hashes (and
+   therefore output) match x86 builds exactly. */
+#include <arm_acle.h>
+static U32 LZ4HC_hashPtr(const void* ptr) { return __crc32cw(0, *(const unsigned*)ptr) >> (32-HASH_LOG); }
+static U32 LZ4HC_hashPtr3(const void* ptr) { return __crc32cw(0, (*(const unsigned*)ptr) & 0xFFFFFF) >> (32-HASH_LOG3); }
 #else
 #define HASH_FUNCTION(i)       (((i) * 2654435761U) >> (32-HASH_LOG))
 #define HASH_FUNCTION3(i)       (((i) * 2654435761U) >> (32-HASH_LOG3))
@@ -432,7 +438,7 @@ void ZopfliLZ77Counts(const unsigned short* litlens, const unsigned short* dists
   size_t i;
 
   if (symbols){
-#if defined(__GNUC__) && (defined(__x86_64__) || defined(_M_X64))
+#if defined(__GNUC__) && (defined(__x86_64__) || defined(_M_X64) || defined(__aarch64__))
     size_t d_count1[32] = {0};
     size_t d_count2[32] = {0};
     size_t d_count3[32] = {0};

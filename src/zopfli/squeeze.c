@@ -212,6 +212,9 @@ typedef struct
 #ifdef __SSE4_2__
 #include <nmmintrin.h>
 static U32 LZ4HC_hashPtr3(const void* ptr) { return _mm_crc32_u32(0, (*(unsigned*)ptr) & 0xFFFFFF) >> (32-HASH_LOG3); }
+#elif defined(__ARM_FEATURE_CRC32)
+#include <arm_acle.h>
+static U32 LZ4HC_hashPtr3(const void* ptr) { return __crc32cw(0, (*(const unsigned*)ptr) & 0xFFFFFF) >> (32-HASH_LOG3); }
 #else
 #define HASH_FUNCTION3(i)       (((i) * 2654435761U) >> (32-HASH_LOG3))
 

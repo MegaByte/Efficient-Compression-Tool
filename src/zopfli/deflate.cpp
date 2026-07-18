@@ -59,7 +59,7 @@ static void AddBits(unsigned symbol, unsigned length,
   //2. 32-bit unaligned read/write
   //3. Little endian architecture
 //As this code is not that much faster it should be ok to only enable it on x86 with MSVC, GCC and clang
-#if defined(__i386__) || defined(_M_IX86) || defined(__x86_64__) || defined(_M_X64)
+#if defined(__i386__) || defined(_M_IX86) || defined(__x86_64__) || defined(_M_X64) || defined(__aarch64__) || defined(_M_ARM64)
   //Length must be nonzero.
     *(unsigned*)(&(out[*outsize - (!!(*bp))])) |= (symbol << (*bp));
     (*outsize) += ((*bp) + length - 1) / 8 + (!(*bp));
@@ -375,7 +375,7 @@ static void AddLZ77Data(const unsigned short* litlens,
   size_t testlength = 0;
   size_t i;
   //Revert some codes so we can choose the fast AddBits() function
-#if defined(__i386__) || defined(_M_IX86) || defined(__x86_64__) || defined(_M_X64)
+#if defined(__i386__) || defined(_M_IX86) || defined(__x86_64__) || defined(_M_X64) || defined(__aarch64__) || defined(_M_ARM64)
 
   for (i = 0; i < 30; i++){
     for (unsigned j = 0; j < d_lengths[i] / 2; j++){
