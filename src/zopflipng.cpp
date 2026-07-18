@@ -31,6 +31,7 @@
 #include "zopfli/deflate.h"
 #include "main.h"
 #include "lodepng/lodepng.h"
+#include "support.h"
 #include "zlib/zlib.h"
 
 struct ZopfliPNGOptions {
@@ -770,9 +771,14 @@ int Zopflipng(bool strip, const char * Infile, bool strict, unsigned Mode, int f
   std::vector<unsigned char> resultpng;
   if (ZopfliPNGOptimize(Infile, origpng, png_options, &resultpng, filter, filters, palette_filter, filter_bank, filter_index)) {return -1;}
   if (resultpng.size() >= origpng.size()) {return 1;}
-  if (lodepng::save_file(resultpng, Infile) != 0) {
-    fprintf(stderr, "Failed to write to file %s\n", Infile);
+  /* Write to a temp file and rename over the input (as the gzip path does) so
+     an interrupted write cannot destroy the original. */
+  std::string tmpname = std::string(Infile) + ".tmp";
+  if (lodepng::save_file(resultpng, tmpname.c_str()) != 0) {
+    fprintf(stderr, "Failed to write to file %s\n", tmpname.c_str());
+    remove(tmpname.c_str());
     return -1;
   }
+  RenameAndReplace(tmpname.c_str(), Infile);
   return 0;
 }
