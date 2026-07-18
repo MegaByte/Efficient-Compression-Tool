@@ -4216,14 +4216,19 @@ static unsigned filter(unsigned char* out, const unsigned char* in, unsigned w, 
     unsigned char* attempt[5]; /*five filtering attempts, one for each filter type*/
     size_t smallest;
     unsigned type, bestType = 0;
-    unsigned char count[65536];
+    /*Generation-counter array: a slot is "seen" iff it holds the current
+    generation id, so no per-attempt 64KB memset or 64K scan is needed.*/
+    uint32_t* count = (uint32_t*)lodepng_malloc(65536 * sizeof(uint32_t));
+    uint32_t gen = 0;
+    if(!count) error = 83; /*alloc fail*/
+    else memset(count, 0, 65536 * sizeof(uint32_t));
 
     for(type = 0; type != 5; ++type) {
       attempt[type] = (unsigned char*)lodepng_malloc(linebytes);
       if(!attempt[type]) error = 83; /*alloc fail*/
     }
 
-    for(y = 0; y != h; ++y) {
+    for(y = 0; y != h && !error; ++y) {
       memcpy(rem, &in2[y * linebytes], linebytes * clean);
       /*try the 5 filter types*/
       for(type = 0; type != 5; ++type) {
@@ -4234,11 +4239,21 @@ static unsigned filter(unsigned char* out, const unsigned char* in, unsigned w, 
         } else {
           filterScanline(attempt[type], &in[y * linebytes], prevline, linebytes, bytewidth, type);
         }
-        memset(count, 0, 65536);
-        for(x = 1; x != linebytes; ++x) count[(attempt[type][x - 1] << 8) + attempt[type][x]] = 1;
-        count[type] = 1; /*the filter type itself is part of the scanline*/
-        for(x = 0; x != 65536; ++x) {
-          if(count[x] != 0) ++sum;
+        if(++gen == 0) { /*generation id wrapped: reset the slots once*/
+          memset(count, 0, 65536 * sizeof(uint32_t));
+          gen = 1;
+        }
+        for(x = 1; x != linebytes; ++x) {
+          uint32_t idx = (attempt[type][x - 1] << 8) + attempt[type][x];
+          if(count[idx] != gen) {
+            count[idx] = gen;
+            ++sum;
+          }
+        }
+        /*the filter type itself is part of the scanline*/
+        if(count[type] != gen) {
+          count[type] = gen;
+          ++sum;
         }
         /*check if this is smallest sum (or if type == 0 it's the first case so always store the values)*/
         if(type == 0 || sum < smallest) {
@@ -4262,6 +4277,7 @@ static unsigned filter(unsigned char* out, const unsigned char* in, unsigned w, 
     }
 
     for(type = 0; type != 5; ++type) free(attempt[type]);
+    free(count);
   } else if(strategy == LFS_ENTROPY) {
     unsigned char* attempt[5]; /*five filtering attempts, one for each filter type*/
     float smallest = 0;
