@@ -114,25 +114,30 @@ void File::Write(size_t new_size, const char* filepath) {
 // the new location of the file will be file_pointer - size_leanified
 // it's designed this way to avoid extra memmove or memcpy
 // return new size
-static size_t LeanifyFile(void* file_pointer, size_t file_size, const ECTOptions& Options, size_t* files) {
+static size_t LeanifyFile(void* file_pointer, size_t file_size, const ECTOptions& Options, size_t* files,
+                          int* hard_error) {
   if (memcmp(file_pointer, Zip::header_magic, sizeof(Zip::header_magic)) != 0) {
+    *hard_error = 1;
     return file_size;
   }
 
   Zip* f = new Zip(file_pointer, file_size);
-  size_t r = f->Leanify(Options, files);
+  size_t r = f->Leanify(Options, files, hard_error);
   delete f;
   return r;
 }
 
-void ReZipFile(const char* file_path, const ECTOptions& Options, size_t* files) {
+int ReZipFile(const char* file_path, const ECTOptions& Options, size_t* files) {
   string filename(file_path);
   File input_file(file_path);
 
-  if (input_file.IsOK()) {
-    size_t original_size = input_file.GetSize();
-
-    size_t new_size = LeanifyFile(input_file.GetFilePionter(), original_size, Options, files);
-    input_file.Write(new_size, file_path);
+  if (!input_file.IsOK()) {
+    return 1;
   }
+  size_t original_size = input_file.GetSize();
+
+  int hard_error = 0;
+  size_t new_size = LeanifyFile(input_file.GetFilePionter(), original_size, Options, files, &hard_error);
+  input_file.Write(new_size, file_path);
+  return hard_error;
 }

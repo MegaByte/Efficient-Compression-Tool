@@ -167,7 +167,10 @@ static int ECTGzip(const char * Infile, const unsigned Mode, unsigned char multi
         free(gzip_name);
       }
       if (filesize(out_name) < filesize(Infile)){
-        RenameAndReplace(out_name, Infile);
+        if (RenameAndReplace(out_name, Infile)) {
+          unlink(out_name);
+          return 2;
+        }
       }
       else {
         unlink(out_name);
@@ -350,7 +353,7 @@ unsigned fileHandler(const char * Infile, const ECTOptions& Options, int interna
                 }
             }
         }
-        else{printf("File too big\n");}
+        else{printf("%s: File too big\n", Infile);}
         if(Options.keep && !statcompressedfile){
             set_file_time(Infile, t);
         }
@@ -522,7 +525,7 @@ unsigned zipHandler(std::vector<int> args, const char * argv[], int files, const
         }
     }
     size_t localProcessedFiles = 0;
-    ReZipFile(zipfilename.c_str(), Options, &localProcessedFiles);
+    error |= ReZipFile(zipfilename.c_str(), Options, &localProcessedFiles);
     processedfiles.fetch_add(localProcessedFiles);
     if(t >= 0){
         set_file_time(zipfilename.c_str(), t);
@@ -647,7 +650,7 @@ int main(int argc, const char * argv[]) {
                 Options.Ultra = atoi(argv[i] + 8);
                 if (Options.Ultra > 3) Options.Ultra = 3;
             }
-            else {printf("Unknown flag: %s\n", argv[i]); return 0;}
+            else {printf("Unknown flag: %s\n", argv[i]); return 1;}
         }
         if(Options.Autorotate > 0) {
             if (!Options.strip) {printf("Flag -autorotate requires -strip\n"); return 0;}

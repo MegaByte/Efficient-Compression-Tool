@@ -21,7 +21,8 @@ bool exists(const char * Infile);
 
 bool writepermission (const char * Infile);
 
-void RenameAndReplace(const char * Infile, const char * Outfile);
+// Returns 0 on success, nonzero if the replace failed (error already printed).
+int RenameAndReplace(const char * Infile, const char * Outfile);
 
 bool isDirectory(const char *path);
 

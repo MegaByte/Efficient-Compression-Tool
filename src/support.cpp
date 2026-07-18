@@ -39,12 +39,19 @@ bool writepermission (const char * Infile) {
     return !access (Infile, W_OK);
 }
 
-void RenameAndReplace(const char * Infile, const char * Outfile) {
+int RenameAndReplace(const char * Infile, const char * Outfile) {
 #ifdef _WIN32
-    MoveFileExA(Infile, Outfile, MOVEFILE_REPLACE_EXISTING);
+    if (MoveFileExA(Infile, Outfile, MOVEFILE_REPLACE_EXISTING) == 0) {
+        fprintf(stderr, "%s: replace failed (error %lu)\n", Outfile, GetLastError());
+        return 1;
+    }
 #else
-    rename(Infile, Outfile);
+    if (rename(Infile, Outfile) != 0) {
+        perror(Outfile);
+        return 1;
+    }
 #endif
+    return 0;
 }
 
 bool isDirectory(const char *path) {
