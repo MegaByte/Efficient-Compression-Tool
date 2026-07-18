@@ -406,6 +406,7 @@ static unsigned TryOptimize(unsigned char* image, size_t imagesize, unsigned w, 
 
   LodePNGPaletteSettings p;
   p.order = LPOS_NONE;
+  p.dedup = 0;
   state.div = png_options->Mode == 2 ? 6 : png_options->Mode < 8 ? 3 : 2;
   unsigned error = lodepng::encode(*out, image, imagesize, w, h, state, p);
   LodePNGColorMode ref_color;
@@ -419,7 +420,10 @@ static unsigned TryOptimize(unsigned char* image, size_t imagesize, unsigned w, 
 
   // Try different ways to sort palette
   if (!error && state.out_mode.colortype == LCT_PALETTE && palette_filter && state.out_mode.palettesize > 1) {
-    p._first = 1;
+    /* Trial-local palette-order dedup set; freed unconditionally at loop exit
+       (the old file-static leaked on duplicate-detected or truncated loops and
+       raced under concurrent --mt-file encodes). */
+    p.dedup = lodepng_palette_dedup_new();
     std::vector<unsigned char> out2;
     unsigned tries = 0;
 
@@ -441,9 +445,7 @@ static unsigned TryOptimize(unsigned char* image, size_t imagesize, unsigned w, 
             p.direction = (LodePNGPaletteDirectionStrategy)k1;
 
             lodepng_color_mode_cleanup(&state.out_mode);
-            p._first += ((tries + 1) == palette_filter) << 1;
             lodepng::encode(out2, image, imagesize, w, h, state, p);
-            p._first = 0;
 
             if (out2.size() < out->size() && !state.note){
               out->swap(out2);
@@ -456,6 +458,8 @@ static unsigned TryOptimize(unsigned char* image, size_t imagesize, unsigned w, 
         }
       }
     }
+    lodepng_palette_dedup_free(p.dedup);
+    p.dedup = 0;
   }
 
   // For very small output, also try without palette, it may be smaller thanks

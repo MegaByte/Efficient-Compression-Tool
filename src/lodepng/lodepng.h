@@ -483,8 +483,17 @@ typedef struct LodePNGPaletteSettings{
   LodePNGPaletteDirectionStrategy direction;
   LodePNGPaletteTransparencyStrategy trans;
   LodePNGPaletteOrderStrategy order;
-  int _first;
+  /*Optional palette-order dedup set, owned by the caller of encode. When
+  non-NULL, encoding fails with error 96 if the produced palette order was
+  already seen by an earlier encode using the same handle, letting trial loops
+  skip identical palettes. Create with lodepng_palette_dedup_new(), free with
+  lodepng_palette_dedup_free(). NULL disables deduplication.*/
+  void* dedup;
 } LodePNGPaletteSettings;
+
+/*Create/destroy a palette-order dedup set for LodePNGPaletteSettings.dedup.*/
+void* lodepng_palette_dedup_new(void);
+void lodepng_palette_dedup_free(void* dedup);
 
 /*Gives characteristics about the integer RGBA colors of the image (count, alpha channel usage, bit depth, ...),
 which helps decide which color model to use for encoding.

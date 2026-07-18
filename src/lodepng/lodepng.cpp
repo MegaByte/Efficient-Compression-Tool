@@ -1140,6 +1140,21 @@ static int color_tree_inc(ColorTree* tree,
   return ++(tree->index);
 }
 
+/*Caller-owned palette-order dedup set (see LodePNGPaletteSettings.dedup).
+Owned by the encode trial loop instead of a file-scope static so that
+concurrent encodes cannot race and cleanup is unconditional.*/
+void* lodepng_palette_dedup_new(void) {
+  ColorTree* tree = (ColorTree*)lodepng_malloc(sizeof(ColorTree));
+  if(tree) color_tree_init(tree);
+  return tree;
+}
+
+void lodepng_palette_dedup_free(void* dedup) {
+  if(!dedup) return;
+  color_tree_cleanup((ColorTree*)dedup);
+  free(dedup);
+}
+
 #ifdef LODEPNG_COMPILE_ENCODER
 static int color_tree_has(ColorTree* tree, unsigned char r, unsigned char g, unsigned char b, unsigned char a) {
   return color_tree_get(tree, r, g, b, a) >= 0;
@@ -4696,7 +4711,6 @@ static unsigned addUnknownChunks(ucvector* out, unsigned char* data, size_t data
 }
 #endif /*LODEPNG_COMPILE_ANCILLARY_CHUNKS*/
 
-static ColorTree ct;
 static unsigned lodepng_encode(unsigned char** out, size_t* outsize,
                                const unsigned char* image, unsigned w, unsigned h,
                                LodePNGState* state, LodePNGPaletteSettings palset) {
@@ -4741,19 +4755,15 @@ static unsigned lodepng_encode(unsigned char** out, size_t* outsize,
     state->error = auto_choose_color(&info.color, &stats, state->div);
     if(state->error) goto cleanup;
     if(info.color.colortype == LCT_PALETTE && palset.order != LPOS_NONE) {
-      if(palset._first & 1) {
-        color_tree_init(&ct);
-      }
       optimize_palette(&info.color, (uint32_t*)image, w, h, palset.priority, palset.direction,
                        palset.trans, palset.order);
 
-      unsigned crc = crc32(0, info.color.palette, info.color.palettesize);
-      /* error is set to 96 if color_tree_inc returns true, otherwise proceed */
-      if(color_tree_inc(&ct, crc & 0xFF, crc & 0xFF00, crc & 0xFF0000, crc & 0xFF000000)) {
-        state->error = 96; goto cleanup;
-      }
-      if(palset._first & 2) {
-        color_tree_cleanup(&ct);
+      if(palset.dedup) {
+        unsigned crc = crc32(0, info.color.palette, info.color.palettesize);
+        /* error is set to 96 if this palette order was already tried */
+        if(color_tree_inc((ColorTree*)palset.dedup, crc & 0xFF, crc & 0xFF00, crc & 0xFF0000, crc & 0xFF000000)) {
+          state->error = 96; goto cleanup;
+        }
       }
     }
     lodepng_color_mode_init(&state->out_mode);
