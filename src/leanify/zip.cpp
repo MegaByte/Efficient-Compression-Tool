@@ -152,6 +152,12 @@ uint32_t Zip::RecompressFile(unsigned char* data, uint32_t size, uint32_t size_l
   if(!(extension == ".PNG" || extension == ".png" || extension == ".jpg" || extension == ".jpeg" || extension == ".JPEG" || extension == ".JPG" || isZIP)){
     return size;
   }
+  /* isZIP is content-detected, so the entry name (and thus extension) is
+     attacker-controlled and unbounded -- it must not be memcpy'd into the
+     fixed tempname buffer. The zip branch routes by content anyway. */
+  if (isZIP) {
+    extension = ".zip";
+  }
 
   char tempname[32];
   memcpy(tempname, "tmpXXXXXX", 10);

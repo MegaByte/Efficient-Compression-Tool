@@ -59,7 +59,9 @@ int IsGzip(const char * Infile, char** gzip_name){
             return 2;
           }
         }
-        long file_pos = extra_size ? 10 : 12 + extra_size;
+        //Current position: 10-byte header, plus the 2-byte XLEN and the extra
+        //field itself when FEXTRA is set.
+        long file_pos = fextra ? 12 + extra_size : 10;
         unsigned max_fname_length = 2048;
         if (file_size - file_pos < max_fname_length) {
           max_fname_length = file_size - file_pos;
@@ -94,6 +96,7 @@ int IsZIP(const char * Infile){
   }
   unsigned char buf [4];
   if (fread(&buf, 1, 4, stream) != 4){
+    fclose(stream);
     return -1;
   }
   fclose(stream);

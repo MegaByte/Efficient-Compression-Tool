@@ -309,6 +309,28 @@ int ZopfliGzip(const char* infilename, const char* outfilename, unsigned mode, u
 }
 
 void ZopfliBuffer(unsigned mode, unsigned multithreading, const unsigned char* in, size_t insize, unsigned char** out, size_t* outsize, unsigned iterations, unsigned stagnations, unsigned ultra) {
+  /* ZopfliInitOptions leaves most fields uninitialized for mode < 2 ("zlib is
+     used instead"), but the ZIP entry recompressor calls this for every mode --
+     running ZopfliDeflate on those options is UB. Honor the mode-1 contract
+     here with a raw zlib deflate instead. */
+  if (mode < 2) {
+    z_stream stream;
+    stream.zalloc = 0;
+    stream.zfree = 0;
+    stream.opaque = 0;
+    if (deflateInit2(&stream, 9, Z_DEFLATED, -15, 8, Z_DEFAULT_STRATEGY) != Z_OK) exit(EXIT_FAILURE);
+    size_t bound = deflateBound(&stream, insize);
+    *out = (unsigned char*)realloc(*out, *outsize + bound);
+    if (!*out) exit(EXIT_FAILURE);
+    stream.next_in = (z_const unsigned char*)in;
+    stream.avail_in = insize;
+    stream.next_out = &((*out)[*outsize]);
+    stream.avail_out = bound;
+    deflate(&stream, Z_FINISH);
+    deflateEnd(&stream);
+    (*outsize) += stream.total_out;
+    return;
+  }
   ZopfliOptions options;
   ZopfliInitOptions(&options, mode, multithreading, 0, iterations, stagnations, ultra);
   unsigned char bp = 0;
