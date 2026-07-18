@@ -416,11 +416,7 @@ typedef enum LodePNGFilterStrategy {
   LFS_INCREMENTAL2 = 12,
   LFS_INCREMENTAL3 = 13,
   LFS_GENETIC = 14,
-  LFS_ALL_CHEAP = 15,
-  /*Per-row greedy filter selection scored by the zopfli single-pass optimal-parse
-    cost of the filtered IDAT prefix (sees cross-row context). Experimental; reach
-    via ECT_FILTER=16.*/
-  LFS_ZOPT = 16
+  LFS_ALL_CHEAP = 15
 } LodePNGFilterStrategy;
 
 typedef enum LodePNGPalettePriorityStrategy {
@@ -479,29 +475,7 @@ typedef enum LodePNGPaletteOrderStrategy {
   /*Genetic algorithm over palette permutations; fitness = Huffman cost of the
     filtered-residual distribution (DEFLATE-target-adaptive). Seeded by the other
     orderings.*/
-  LPOS_GA = 8,
-  /*Paeth-context order: Memon merging over co-occurrence of the full PNG predictor
-    context (left+up+up-left). PNG-legal projection of Chan/Lui/Lun adaptive
-    index prediction.*/
-  LPOS_PAETH = 9,
-  /*Combined nearest-neighbour: greedy color-distance chain divided by BOTH
-    popularity and spatial co-occurrence (fuses NEAREST_WEIGHT + NEAREST_NEIGHBOR).
-    Co-occurrence is direction-aware (separate horizontal/vertical weighting) and
-    the chain start is selectable. Tunable via ECT_HW/ECT_VW/ECT_NNSTART.
-    EMPIRICAL: net ~0.6% WORSE than plain NEAREST_WEIGHT on real indexed PNGs —
-    the multiplicative co-occurrence term dilutes the popularity signal that
-    carries NEAREST_WEIGHT; H/V mixing is worse than either direction alone; the
-    start override is subsumed by the priority/direction sweep. Kept as a
-    reference negative result, NOT in the default order loop (reach via
-    ECT_PORDER=10).*/
-  LPOS_NEAREST_COMBINED = 10,
-  /*pingo v1.26 "+0xd variant": single-ended greedy over H+V co-occurrence, seed =
-    highest-degree node, append entry maximising position/recency-weighted
-    co-occurrence to placed entries. Reverse-engineered from pingo1.26 FUN_14002eeb0.
-    EMPIRICAL: loses to ECT's existing orders (2/23 wins, both noise; net +2478B) —
-    confirms pingo's own oracle that the v1.26 variant never beats the base ordering.
-    Reference negative result, NOT in the default loop (reach via ECT_PORDER=11).*/
-  LPOS_PINGO126 = 11
+  LPOS_GA = 8
 } LodePNGPaletteOrderStrategy;
 
 typedef struct LodePNGPaletteSettings{

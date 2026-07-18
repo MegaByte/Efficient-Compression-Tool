@@ -314,25 +314,6 @@ size_t ZopfliLZ77LazyLauncher(const unsigned char* in,
   return ret;
 }
 
-/* Single-pass OPTIMAL-parse cost proxy: same shortest-path LZ77 parser zopfli uses
-   for its final encode (one pass, no iteration), scored as a dynamic-Huffman block.
-   Returns block size in BITS. Much closer to full-zopfli RANKING than the lazy/zlib
-   proxies (which use greedy parsing), so it ranks candidate orderings the way the
-   real encoder will. Far cheaper than full ZopfliDeflate. */
-void ZopfliLZ77OptimalFixed(const ZopfliOptions* options, const unsigned char* in,
-                            size_t instart, size_t inend, ZopfliLZ77Store* store, unsigned mfinexport);
-double ZopfliOptimalCost(const unsigned char* in, size_t instart, size_t inend);
-double ZopfliOptimalCost(const unsigned char* in, size_t instart, size_t inend) {
-  ZopfliLZ77Store store;
-  ZopfliInitLZ77Store(&store);
-  ZopfliOptions options;
-  ZopfliInitOptions(&options, 4, 0, 0, UINT_MAX, 0, UINT_MAX);
-  ZopfliLZ77OptimalFixed(&options, in, instart, inend, &store, 0);
-  double ret = ZopfliCalculateBlockSize(store.litlens, store.dists, 0, store.size, 2, options.searchext, store.symbols);
-  ZopfliCleanLZ77Store(&store);
-  return ret;
-}
-
 void ZopfliLZ77Lazy(const ZopfliOptions* options, const unsigned char* in,
                       size_t instart, size_t inend,
                       ZopfliLZ77Store* store) {
