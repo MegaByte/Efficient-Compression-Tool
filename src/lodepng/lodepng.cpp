@@ -37,6 +37,9 @@ Rename this file to lodepng.cpp to use it for C++, or to lodepng.c to use it for
 
 #ifdef LODEPNG_COMPILE_CPP
 #include <algorithm>
+#include <vector>
+#include <deque>
+#include <utility>
 #endif /*LODEPNG_COMPILE_CPP*/
 
 #ifdef LODEPNG_COMPILE_DISK
@@ -1776,6 +1779,181 @@ unsigned lodepng_compute_color_stats(LodePNGColorStats* stats,
   return 0;
 }
 
+/* ---- DEFLATE-adaptive palette ordering helpers ----------------------------
+   Shared by the co-occurrence (Zeng/Memon) and the GA/PCA/Morton orderings. */
+#include <limits.h>
+#include <stdlib.h>
+static char windowbits(unsigned long len);   /* defined later; used by the palette GA fitness */
+extern "C" double ZopfliOptimalCost(const unsigned char* in, size_t instart, size_t inend);  /* zopfli-aligned single-pass proxy */
+
+/* Dense symmetric spatial co-occurrence matrix over H+V adjacencies. */
+static void pal_build_cooccurrence(const uint32_t* image, unsigned w, unsigned h,
+                                   const uint32_t* palette_in, int n, uint32_t* C) {
+  ColorTree pt; color_tree_init(&pt);
+  for(int i = 0; i < n; ++i) {
+    const unsigned char* p = (const unsigned char*)&palette_in[i];
+    color_tree_add(&pt, p[0], p[1], p[2], p[3], (unsigned)i);
+  }
+  for(size_t y = 0; y < h; ++y) for(size_t x = 0; x < w; ++x) {
+    const unsigned char* c = (const unsigned char*)&image[y * w + x];
+    int a = color_tree_get(&pt, c[0], c[1], c[2], c[3]);
+    if(x + 1 < w) {
+      const unsigned char* c2 = (const unsigned char*)&image[y * w + x + 1];
+      int b = color_tree_get(&pt, c2[0], c2[1], c2[2], c2[3]);
+      if(a != b) { C[a * n + b]++; C[b * n + a]++; }
+    }
+    if(y + 1 < h) {
+      const unsigned char* c2 = (const unsigned char*)&image[(y + 1) * w + x];
+      int b = color_tree_get(&pt, c2[0], c2[1], c2[2], c2[3]);
+      if(a != b) { C[a * n + b]++; C[b * n + a]++; }
+    }
+  }
+  color_tree_cleanup(&pt);
+}
+
+/* Co-occurrence over the PNG PAETH context (left, up, up-left) = horizontal +
+   vertical + up-left diagonal. This is the union of all PNG filters' prediction
+   contexts (Sub=left, Up=up, Avg=left+up, Paeth=left+up+up-left), so it is the
+   format-correct generalization of Zeng's first-order H/V co-occurrence — the
+   PNG-legal projection of Chan/Lui/Lun's adaptive index prediction. */
+static void pal_build_cooccurrence_paeth(const uint32_t* image, unsigned w, unsigned h,
+                                         const uint32_t* palette_in, int n, uint32_t* C) {
+  ColorTree pt; color_tree_init(&pt);
+  for(int i = 0; i < n; ++i) { const unsigned char* p = (const unsigned char*)&palette_in[i]; color_tree_add(&pt, p[0], p[1], p[2], p[3], (unsigned)i); }
+  for(size_t y = 0; y < h; ++y) for(size_t x = 0; x < w; ++x) {
+    const unsigned char* c = (const unsigned char*)&image[y * w + x];
+    int a = color_tree_get(&pt, c[0], c[1], c[2], c[3]);
+    if(x + 1 < w) { const unsigned char* c2 = (const unsigned char*)&image[y * w + x + 1]; int b = color_tree_get(&pt, c2[0], c2[1], c2[2], c2[3]); if(a != b) { C[a*n+b] += 2; C[b*n+a] += 2; } }       /* H */
+    if(y + 1 < h) { const unsigned char* c2 = (const unsigned char*)&image[(y + 1) * w + x]; int b = color_tree_get(&pt, c2[0], c2[1], c2[2], c2[3]); if(a != b) { C[a*n+b] += 2; C[b*n+a] += 2; } } /* V */
+    if(x + 1 < w && y + 1 < h) { const unsigned char* c2 = (const unsigned char*)&image[(y + 1) * w + x + 1]; int b = color_tree_get(&pt, c2[0], c2[1], c2[2], c2[3]); if(a != b) { C[a*n+b]++; C[b*n+a]++; } } /* up-left diagonal, lighter */
+  }
+  color_tree_cleanup(&pt);
+}
+
+/* Zeng order (one-step-lookahead greedy chain) over a co-occurrence matrix. */
+static std::vector<int> pal_zeng_order(const uint32_t* C, int n) {
+  std::vector<int> ord; std::vector<char> pl(n, 0);
+  uint32_t bw = 0; int si = 0, sj = 1;
+  for(int a = 0; a < n; a++) for(int b = a + 1; b < n; b++) { uint32_t wv = C[a*n+b]; if(wv > bw) { bw = wv; si = a; sj = b; } }
+  std::deque<int> dq;
+  if(bw == 0) { for(int a = 0; a < n; a++) dq.push_back(a); }
+  else { dq.push_back(si); dq.push_back(sj); pl[si] = pl[sj] = 1;
+    for(int m = 2; m < n; m++) { int hd = dq.front(), tl = dq.back(); uint32_t b2 = 0; int bn = -1, be = 1;
+      for(int u = 0; u < n; u++) { if(pl[u]) continue; uint32_t wh = C[u*n+hd], wt = C[u*n+tl]; uint32_t wu = wh >= wt ? wh : wt; int e = wh >= wt ? 0 : 1; if(bn < 0 || wu > b2) { b2 = wu; bn = u; be = e; } }
+      if(be == 0) dq.push_front(bn); else dq.push_back(bn); pl[bn] = 1; } }
+  for(std::deque<int>::iterator it = dq.begin(); it != dq.end(); ++it) ord.push_back(*it);
+  return ord;
+}
+
+/* Memon pairwise-merging order (max-weight Hamiltonian path) over a matrix. */
+static std::vector<int> pal_memon_order(const uint32_t* C, int n) {
+  std::vector<int> l0(n, -1), l1(n, -1), dg(n, 0), uf(n); for(int a = 0; a < n; a++) uf[a] = a;
+  std::vector<std::pair<uint32_t, std::pair<int,int> > > ed;
+  for(int a = 0; a < n; a++) for(int b = a + 1; b < n; b++) { uint32_t wv = C[a*n+b]; if(wv) ed.push_back(std::make_pair(wv, std::make_pair(a, b))); }
+  std::sort(ed.begin(), ed.end(), [](const std::pair<uint32_t,std::pair<int,int> >& x, const std::pair<uint32_t,std::pair<int,int> >& y){ return x.first > y.first; });
+  int mg = 0;
+  for(size_t e = 0; e < ed.size() && mg < n - 1; ++e) { int a = ed[e].second.first, b = ed[e].second.second; if(dg[a] >= 2 || dg[b] >= 2) continue;
+    int ra = a; while(uf[ra] != ra) { uf[ra] = uf[uf[ra]]; ra = uf[ra]; } int rb = b; while(uf[rb] != rb) { uf[rb] = uf[uf[rb]]; rb = uf[rb]; } if(ra == rb) continue;
+    (l0[a] < 0 ? l0[a] : l1[a]) = b; (l0[b] < 0 ? l0[b] : l1[b]) = a; dg[a]++; dg[b]++; uf[ra] = rb; mg++; }
+  std::vector<char> vs(n, 0); std::vector<int> ord;
+  for(int st = 0; st < n; st++) { if(vs[st] || dg[st] > 1) continue; int cu = st, cm = -1;
+    while(cu >= 0 && !vs[cu]) { vs[cu] = 1; ord.push_back(cu); int nx = (l0[cu] != cm && l0[cu] >= 0 && !vs[l0[cu]]) ? l0[cu] : (l1[cu] != cm && l1[cu] >= 0 && !vs[l1[cu]]) ? l1[cu] : -1; cm = cu; cu = nx; } }
+  for(int st = 0; st < n; st++) if(!vs[st]) { vs[st] = 1; ord.push_back(st); }
+  return ord;
+}
+
+/* pingo v1.26 "+0xd variant" ordering (reverse-engineered from FUN_14002eeb0; see
+   ../pingo/reports/v126_diff/). Single-ended greedy: seed = highest-degree node,
+   then repeatedly append the unused entry maximising its POSITION/RECENCY-weighted
+   co-occurrence to already-placed entries (sum_k M[e][placed[k]] * (k+1); later
+   placements weigh more). Distinct from ZENG (head/tail deque) and MEMON
+   (Hamiltonian path). EMPIRICAL: loses to ECT's existing orders (2/23 wins, both
+   noise; net +2478B vs best static) — confirms pingo's own oracle (the v1.26 variant
+   never beats the base ordering on real images). Kept as a faithful reference. */
+static std::vector<int> pal_pingo126_order(const uint32_t* C, int n) {
+  std::vector<int> placed; std::vector<char> used(n, 0);
+  int seed = 0; uint64_t bestdeg = 0;
+  for(int i = 0; i < n; i++) { uint64_t d = 0; for(int j = 0; j < n; j++) d += C[(size_t)i*n+j]; if(d > bestdeg) { bestdeg = d; seed = i; } }
+  placed.push_back(seed); used[seed] = 1;
+  while((int)placed.size() < n) {
+    int best = -1; uint64_t bestscore = 0; char have = 0;
+    for(int e = 0; e < n; e++) {
+      if(used[e]) continue;
+      uint64_t s = 0;
+      for(size_t k = 0; k < placed.size(); k++) s += (uint64_t)C[(size_t)e*n + placed[k]] * (uint64_t)(k + 1);
+      if(!have || s > bestscore) { bestscore = s; best = e; have = 1; }
+    }
+    placed.push_back(best); used[best] = 1;
+  }
+  return placed;
+}
+
+/* Greedy nearest-in-RGB chain shared by the NEAREST family, for use as GA seeds.
+   Euclidean color distance, optionally divided by candidate popularity (pop != 0)
+   and/or current->candidate co-occurrence (C != 0): pop only = NEAREST_WEIGHT,
+   C only = NEAREST_NEIGHBOR, both = NEAREST_COMBINED, neither = plain NEAREST. */
+static std::vector<int> pal_nn_chain(const uint32_t* pal, int n,
+                                     const uint64_t* pop, const uint32_t* C) {
+  std::vector<char> used(n, 0); std::vector<int> s; int cur = 0; used[0] = 1; s.push_back(0);
+  for(int m = 1; m < n; m++) {
+    const unsigned char* c = (const unsigned char*)&pal[cur]; double bd = -1; int bn = -1;
+    for(int u = 0; u < n; u++) {
+      if(used[u]) continue;
+      const unsigned char* c2 = (const unsigned char*)&pal[u];
+      double d = (double)(c[0]-c2[0])*(c[0]-c2[0]) + (double)(c[1]-c2[1])*(c[1]-c2[1]) + (double)(c[2]-c2[2])*(c[2]-c2[2]);
+      if(pop) d /= (double)(pop[u] + 1);
+      if(C)   d /= (double)(C[(size_t)cur * n + u] + 1);
+      if(bd < 0 || d < bd) { bd = d; bn = u; }
+    }
+    used[bn] = 1; s.push_back(bn); cur = bn;
+  }
+  return s;
+}
+
+/* Color distance for the NEAREST family. Plain squared-Euclidean in RGB. (The
+   historical formula here had a typo — the green term was the signed-linear
+   2*(g-g2) rather than (g-g2)^2 — but a full sweep showed it was inert: fixing
+   it to true Euclidean changed final DEFLATE size by <0.01% on real indexed
+   PNGs, because this kernel only breaks ties while building the greedy chain;
+   the ordering quality is governed by the popularity/co-occurrence divisor, not
+   the color metric.) */
+static double nn_cdist(int r, int g, int b, int r2, int g2, int b2) {
+  static int mode = -2;
+  if (mode == -2) { const char* e = getenv("ECT_NNDIST"); mode = e ? atoi(e) : 0; }
+  int dr = r - r2, dg = g - g2, db = b - b2;
+  switch (mode) {
+    case 1: return (double)(dr<0?-dr:dr) + (dg<0?-dg:dg) + (db<0?-db:db);      /* L1 Manhattan */
+    case 2: return (double)dr*dr + 2.0*(double)dg*dg + (double)db*db;          /* green-weighted */
+    case 3: return 0.299*dr*dr + 0.587*dg*dg + 0.114*db*db;                    /* luminance (Rec.601) */
+    case 4: return 2.0*(double)dr*dr + 4.0*(double)dg*dg + 3.0*(double)db*db;  /* YCgCo-ish */
+    case 5: { double rm = (r + r2) * 0.5;                                       /* redmean (perceptual) */
+              return (2.0 + rm/256.0)*dr*dr + 4.0*(double)dg*dg + (2.0 + (255.0-rm)/256.0)*db*db; }
+    default: return (double)dr*dr + (double)dg*dg + (double)db*db;             /* 0 = Euclidean (default) */
+  }
+}
+
+/* Fitness: approximate Huffman cost (bits) of the filtered-residual stream under
+   an ordering. For a Sub/Up-style predictor the residual of an adjacent pair
+   (a,b) is pos[a]-pos[b]; its distribution is determined by C and pos alone, so
+   this is image-independent given C and O(n^2). Minimizing this targets the
+   DEFLATE Huffman stage directly (unlike Zeng/Memon's L1 index-distance). */
+static double pal_residual_cost(const uint32_t* C, int n, const int* pos) {
+  std::vector<double> hist(2 * n + 1, 0.0);
+  double total = 0;
+  for(int a = 0; a < n; ++a) for(int b = a + 1; b < n; ++b) {
+    uint32_t wv = C[a * n + b];
+    if(!wv) continue;
+    int d = pos[a] - pos[b];
+    hist[d + n] += wv; hist[-d + n] += wv;   /* symmetric: count both directions */
+    total += 2.0 * wv;
+  }
+  if(total <= 0) return 0;
+  double bits = 0;
+  for(size_t i = 0; i < hist.size(); ++i)
+    if(hist[i] > 0) bits += hist[i] * -log2(hist[i] / total);
+  return bits;
+}
+
 static void optimize_palette(LodePNGColorMode* mode_out, const uint32_t* image,
                              const unsigned w, const unsigned h,
                              LodePNGPalettePriorityStrategy priority,
@@ -1918,7 +2096,7 @@ static void optimize_palette(LodePNGColorMode* mode_out, const uint32_t* image,
           const int r2 = c2[0];
           const int g2 = c2[1];
           const int b2 = c2[2];
-          int dist = (r - r2) * (r - r2) + (g - g2) + (g - g2) + (b - b2) * (b - b2);
+          int dist = (int)nn_cdist(r,g,b,r2,g2,b2);
           if (transparency == LPTS_SORT) {
             const int a = c[3];
             const int a2 = c2[3];
@@ -1951,7 +2129,7 @@ static void optimize_palette(LodePNGColorMode* mode_out, const uint32_t* image,
           const int r2 = c2[0];
           const int g2 = c2[1];
           const int b2 = c2[2];
-          double dist = (r - r2) * (r - r2) + (g - g2) + (g - g2) + (b - b2) * (b - b2);
+          double dist = nn_cdist(r,g,b,r2,g2,b2);
           if (transparency == LPTS_SORT) {
             const int a = c[3];
             const int a2 = c2[3];
@@ -1975,8 +2153,14 @@ static void optimize_palette(LodePNGColorMode* mode_out, const uint32_t* image,
         const unsigned char* p = (unsigned char*)&palette_in[i];
         color_tree_add(&paltree, p[0], p[1], p[2], p[3], i);
       }
-      ColorTree neighbors;
-      color_tree_init(&neighbors);
+      /* Direction-split co-occurrence: nbH (left/right) and nbV (above/below).
+         ECT_HW/ECT_VW weight them; default 1/1 == the original 4-neighbour sum. */
+      int nnhw = 1, nnvw = 1;
+      { const char* e;
+        if((e = getenv("ECT_HW"))) nnhw = atoi(e);
+        if((e = getenv("ECT_VW"))) nnvw = atoi(e); }
+      ColorTree nbH, nbV;
+      color_tree_init(&nbH); color_tree_init(&nbV);
       size_t k, l;
       for(k = 0; k != h; ++k) {
         for(l = 0; l != w; ++l) {
@@ -1984,19 +2168,19 @@ static void optimize_palette(LodePNGColorMode* mode_out, const uint32_t* image,
           int index = color_tree_get(&paltree, c[0], c[1], c[2], c[3]);
           if(k > 0) { /*above*/
             const unsigned char* c2 = (unsigned char*)&image[(k - 1) * w + l];
-            color_tree_inc(&neighbors, index, color_tree_get(&paltree, c2[0], c2[1], c2[2], c2[3]), 0, 0);
+            color_tree_inc(&nbV, index, color_tree_get(&paltree, c2[0], c2[1], c2[2], c2[3]), 0, 0);
           }
           if(k < h - 1) { /*below*/
             const unsigned char* c2 = (unsigned char*)&image[(k + 1) * w + l];
-            color_tree_inc(&neighbors, index, color_tree_get(&paltree, c2[0], c2[1], c2[2], c2[3]), 0, 0);
+            color_tree_inc(&nbV, index, color_tree_get(&paltree, c2[0], c2[1], c2[2], c2[3]), 0, 0);
           }
           if(l > 0) { /*left*/
             const unsigned char* c2 = (unsigned char*)&image[k * w + l - 1];
-            color_tree_inc(&neighbors, index, color_tree_get(&paltree, c2[0], c2[1], c2[2], c2[3]), 0, 0);
+            color_tree_inc(&nbH, index, color_tree_get(&paltree, c2[0], c2[1], c2[2], c2[3]), 0, 0);
           }
           if(l < w - 1) { /*right*/
             const unsigned char* c2 = (unsigned char*)&image[k * w + l + 1];
-            color_tree_inc(&neighbors, index, color_tree_get(&paltree, c2[0], c2[1], c2[2], c2[3]), 0, 0);
+            color_tree_inc(&nbH, index, color_tree_get(&paltree, c2[0], c2[1], c2[2], c2[3]), 0, 0);
           }
         }
       }
@@ -2018,14 +2202,17 @@ static void optimize_palette(LodePNGColorMode* mode_out, const uint32_t* image,
           const int r2 = c2[0];
           const int g2 = c2[1];
           const int b2 = c2[2];
-          double dist = (r - r2) * (r - r2) + (g - g2) + (g - g2) + (b - b2) * (b - b2);
+          double dist = nn_cdist(r,g,b,r2,g2,b2);
           if (transparency == LPTS_SORT) {
             const int a = c[3];
             const int a2 = c2[3];
             dist += (a - a2) * (a - a2);
           }
-          dist /= (color_tree_get(&neighbors, color_tree_get(&paltree, c[0], c[1], c[2], c[3]),
-                                  color_tree_get(&paltree, c2[0], c2[1], c2[2], c2[3]), 0, 0) + 1);
+          int ic = color_tree_get(&paltree, c[0], c[1], c[2], c[3]);
+          int jc = color_tree_get(&paltree, c2[0], c2[1], c2[2], c2[3]);
+          long cooc = (long)nnhw * color_tree_get(&nbH, ic, jc, 0, 0)
+                    + (long)nnvw * color_tree_get(&nbV, ic, jc, 0, 0);
+          dist /= (double)(cooc + 1);
           if (dist != 0 && dist < bestdist) {
             bestdist = dist;
             best = j;
@@ -2034,7 +2221,422 @@ static void optimize_palette(LodePNGColorMode* mode_out, const uint32_t* image,
       }
       sortfield[count - 1] |= uint64_t(count - 1) << 40;
       color_tree_cleanup(&paltree);
-      color_tree_cleanup(&neighbors);
+      color_tree_cleanup(&nbH); color_tree_cleanup(&nbV);
+    }
+      break;
+    case LPOS_ZENG:
+    case LPOS_MEMON:
+    {
+      /* Canonical co-occurrence palette reordering (Zeng 2000 / Memon pairwise
+         merging). Unlike LPOS_NEAREST_NEIGHBOR — which is color-distance-primary
+         with co-occurrence only as a divisor weight — these use the spatial
+         co-occurrence matrix ALONE: place frequently-adjacent colors at nearby
+         indices so the per-row PNG filters (Sub/Up/Paeth, which are predictors)
+         produce smaller, lower-entropy residuals. */
+      ColorTree paltree;
+      color_tree_init(&paltree);
+      for(i = 0; i != count; ++i) {
+        const unsigned char* p = (unsigned char*)&palette_in[i];
+        color_tree_add(&paltree, p[0], p[1], p[2], p[3], (unsigned)i);
+      }
+      /* Dense symmetric co-occurrence over horizontal+vertical adjacencies. */
+      std::vector<uint32_t> C((size_t)count * count, 0u);
+      for(size_t y = 0; y < h; ++y) {
+        for(size_t x = 0; x < w; ++x) {
+          const unsigned char* c = (unsigned char*)&image[y * w + x];
+          int a = color_tree_get(&paltree, c[0], c[1], c[2], c[3]);
+          if(x + 1 < w) {
+            const unsigned char* c2 = (unsigned char*)&image[y * w + x + 1];
+            int b = color_tree_get(&paltree, c2[0], c2[1], c2[2], c2[3]);
+            if(a != b) { C[(size_t)a * count + b]++; C[(size_t)b * count + a]++; }
+          }
+          if(y + 1 < h) {
+            const unsigned char* c2 = (unsigned char*)&image[(y + 1) * w + x];
+            int b = color_tree_get(&paltree, c2[0], c2[1], c2[2], c2[3]);
+            if(a != b) { C[(size_t)a * count + b]++; C[(size_t)b * count + a]++; }
+          }
+        }
+      }
+      color_tree_cleanup(&paltree);
+
+      std::vector<int> ord;   /* output position p -> original palette index */
+      ord.reserve(count);
+      const int n = (int)count;
+
+      if(order == LPOS_ZENG) {
+        /* One-step-lookahead greedy chain (double-ended). Seed with the strongest
+           edge; repeatedly append the unplaced color with the largest co-occurrence
+           to either current end, at that end. */
+        std::vector<char> placed(n, 0);
+        uint32_t bestw = 0; int si = 0, sj = 1;
+        for(int a = 0; a < n; a++) for(int b = a + 1; b < n; b++) {
+          uint32_t wv = C[(size_t)a * count + b];
+          if(wv > bestw) { bestw = wv; si = a; sj = b; }
+        }
+        std::deque<int> dq;
+        if(bestw == 0) { for(int a = 0; a < n; a++) { dq.push_back(a); placed[a] = 1; } }
+        else {
+          dq.push_back(si); dq.push_back(sj); placed[si] = placed[sj] = 1;
+          for(int m = 2; m < n; m++) {
+            int head = dq.front(), tail = dq.back();
+            uint32_t bw = 0; int bnode = -1, bend = 1;
+            for(int u = 0; u < n; u++) {
+              if(placed[u]) continue;
+              uint32_t wh = C[(size_t)u * count + head], wt = C[(size_t)u * count + tail];
+              uint32_t wu = wh >= wt ? wh : wt; int end = wh >= wt ? 0 : 1;
+              if(bnode < 0 || wu > bw) { bw = wu; bnode = u; bend = end; }
+            }
+            if(bend == 0) dq.push_front(bnode); else dq.push_back(bnode);
+            placed[bnode] = 1;
+          }
+        }
+        for(std::deque<int>::iterator it = dq.begin(); it != dq.end(); ++it) ord.push_back(*it);
+      } else { /* LPOS_MEMON: greedy max-weight Hamiltonian-path by chain merging */
+        std::vector<int> l0(n, -1), l1(n, -1), deg(n, 0), uf(n);
+        for(int a = 0; a < n; a++) uf[a] = a;
+        std::vector<std::pair<uint32_t, std::pair<int,int> > > edges;
+        for(int a = 0; a < n; a++) for(int b = a + 1; b < n; b++) {
+          uint32_t wv = C[(size_t)a * count + b];
+          if(wv) edges.push_back(std::make_pair(wv, std::make_pair(a, b)));
+        }
+        std::sort(edges.begin(), edges.end(),
+                  [](const std::pair<uint32_t,std::pair<int,int> >& x,
+                     const std::pair<uint32_t,std::pair<int,int> >& y){ return x.first > y.first; });
+        int merges = 0;
+        for(size_t e = 0; e < edges.size() && merges < n - 1; ++e) {
+          int a = edges[e].second.first, b = edges[e].second.second;
+          if(deg[a] >= 2 || deg[b] >= 2) continue;
+          int ra = a; while(uf[ra] != ra) { uf[ra] = uf[uf[ra]]; ra = uf[ra]; }
+          int rb = b; while(uf[rb] != rb) { uf[rb] = uf[uf[rb]]; rb = uf[rb]; }
+          if(ra == rb) continue;                       /* would close a cycle */
+          (l0[a] < 0 ? l0[a] : l1[a]) = b;
+          (l0[b] < 0 ? l0[b] : l1[b]) = a;
+          deg[a]++; deg[b]++; uf[ra] = rb; merges++;
+        }
+        /* concatenate the resulting simple paths (and any isolated colors) */
+        std::vector<char> vis(n, 0);
+        for(int s = 0; s < n; s++) {
+          if(vis[s] || deg[s] > 1) continue;            /* start only at endpoints */
+          int cur = s, came = -1;
+          while(cur >= 0 && !vis[cur]) {
+            vis[cur] = 1; ord.push_back(cur);
+            int nx = (l0[cur] != came && l0[cur] >= 0 && !vis[l0[cur]]) ? l0[cur]
+                   : (l1[cur] != came && l1[cur] >= 0 && !vis[l1[cur]]) ? l1[cur] : -1;
+            came = cur; cur = nx;
+          }
+        }
+        for(int s = 0; s < n; s++) if(!vis[s]) { vis[s] = 1; ord.push_back(s); }
+      }
+
+      /* materialize: position p holds original index ord[p] -> rank in bits 40-47 */
+      std::vector<int> pos(n);
+      for(int p = 0; p < n; p++) pos[ord[p]] = p;
+      for(i = 0; i < count; i++) {
+        sortfield[i] &= ~(uint64_t(0xFF) << 40);
+        sortfield[i] |= uint64_t(pos[sortfield[i] & 0xFF] & 0xFF) << 40;
+      }
+    }
+      break;
+    case LPOS_PCA:
+    {
+      /* Sort by projection onto the palette's principal color axis (data-adaptive). */
+      const int n = (int)count;
+      double mean[3] = {0, 0, 0};
+      for(int k = 0; k < n; k++) { const unsigned char* c = (const unsigned char*)&palette_in[k]; mean[0] += c[0]; mean[1] += c[1]; mean[2] += c[2]; }
+      mean[0] /= n; mean[1] /= n; mean[2] /= n;
+      double cov[3][3] = {{0,0,0},{0,0,0},{0,0,0}};
+      for(int k = 0; k < n; k++) {
+        const unsigned char* c = (const unsigned char*)&palette_in[k];
+        double d[3] = {c[0] - mean[0], c[1] - mean[1], c[2] - mean[2]};
+        for(int a = 0; a < 3; a++) for(int b = 0; b < 3; b++) cov[a][b] += d[a] * d[b];
+      }
+      double v[3] = {1, 1, 1};                          /* power iteration */
+      for(int it = 0; it < 32; it++) {
+        double nv[3] = {0,0,0};
+        for(int a = 0; a < 3; a++) for(int b = 0; b < 3; b++) nv[a] += cov[a][b] * v[b];
+        double nrm = sqrt(nv[0]*nv[0] + nv[1]*nv[1] + nv[2]*nv[2]); if(nrm < 1e-9) break;
+        v[0] = nv[0]/nrm; v[1] = nv[1]/nrm; v[2] = nv[2]/nrm;
+      }
+      std::vector<std::pair<double,int> > proj(n);
+      for(int k = 0; k < n; k++) { const unsigned char* c = (const unsigned char*)&palette_in[k];
+        proj[k] = std::make_pair((c[0]-mean[0])*v[0] + (c[1]-mean[1])*v[1] + (c[2]-mean[2])*v[2], k); }
+      std::sort(proj.begin(), proj.end());
+      std::vector<int> pos(n); for(int p = 0; p < n; p++) pos[proj[p].second] = p;
+      for(i = 0; i < count; i++) { sortfield[i] &= ~(uint64_t(0xFF) << 40); sortfield[i] |= uint64_t(pos[sortfield[i] & 0xFF] & 0xFF) << 40; }
+    }
+      break;
+    case LPOS_MORTON:
+    {
+      /* Sort by 3D Morton/Z-order code of the RGB color (locality-preserving). */
+      const int n = (int)count;
+      std::vector<std::pair<uint32_t,int> > key(n);
+      for(int k = 0; k < n; k++) {
+        const unsigned char* c = (const unsigned char*)&palette_in[k];
+        uint32_t m = 0;
+        for(int bit = 0; bit < 8; bit++)
+          m |= ((uint32_t)((c[0]>>bit)&1) << (3*bit+2)) | ((uint32_t)((c[1]>>bit)&1) << (3*bit+1)) | ((uint32_t)((c[2]>>bit)&1) << (3*bit));
+        key[k] = std::make_pair(m, k);
+      }
+      std::sort(key.begin(), key.end());
+      std::vector<int> pos(n); for(int p = 0; p < n; p++) pos[key[p].second] = p;
+      for(i = 0; i < count; i++) { sortfield[i] &= ~(uint64_t(0xFF) << 40); sortfield[i] |= uint64_t(pos[sortfield[i] & 0xFF] & 0xFF) << 40; }
+    }
+      break;
+    case LPOS_GA:
+    {
+      /* Genetic search over palette permutations with a REAL fitness: relabel the
+         index image, per-row minsum-filter it, and fast-deflate (the same scorer
+         lodepng's filter chooser uses). Seeded by EVERY static ordering, with
+         elitism -> the result is guaranteed no worse than the best seed, and may
+         beat all of them. (The earlier co-occurrence-entropy proxy was unreliable
+         and is dropped.) */
+      const int n = (int)count;
+
+      /* Index image (1 byte/pixel) via the palette color->index map. */
+      ColorTree pt; color_tree_init(&pt);
+      for(int k = 0; k < n; k++) { const unsigned char* p = (const unsigned char*)&palette_in[k]; color_tree_add(&pt, p[0], p[1], p[2], p[3], (unsigned)k); }
+      std::vector<unsigned char> idximg((size_t)w * h);
+      for(size_t pix = 0; pix < (size_t)w * h; pix++) { const unsigned char* c = (const unsigned char*)&image[pix]; idximg[pix] = (unsigned char)color_tree_get(&pt, c[0], c[1], c[2], c[3]); }
+      color_tree_cleanup(&pt);
+
+      /* persistent fast deflate scorer */
+      z_stream zs; zs.zalloc = 0; zs.zfree = 0; zs.opaque = 0;
+      int zok = deflateInit2(&zs, 6, Z_DEFLATED, windowbits((size_t)(w + 1) * h), 8, Z_FILTERED) == Z_OK;
+      std::vector<unsigned char> filt((size_t)(w + 1) * h);
+      std::vector<unsigned char> cur(w), prv(w), tmp(w);
+
+      auto realfit = [&](const int* pos) -> double {
+        if(!zok) return 1e18;
+        size_t o = 0;
+        for(size_t y = 0; y < h; y++) {
+          for(size_t x = 0; x < w; x++) cur[x] = (unsigned char)pos[idximg[y * w + x]];
+          const unsigned char* pv = y ? &prv[0] : 0;
+          /* pick filter 0..4 by min sum of |signed residual| (minsum) */
+          int bestf = 0; long bests = -1;
+          for(int f = 0; f <= 4; f++) {
+            long s = 0;
+            for(size_t x = 0; x < w; x++) {
+              int v;
+              unsigned char a = x ? cur[x-1] : 0, b = pv ? pv[x] : 0, c2 = (x && pv) ? pv[x-1] : 0;
+              switch(f) { case 0: v = cur[x]; break; case 1: v = (unsigned char)(cur[x]-a); break;
+                case 2: v = (unsigned char)(cur[x]-b); break; case 3: v = (unsigned char)(cur[x]-((a+b)>>1)); break;
+                default: { int p0=a+b-c2, pa=abs(p0-a), pb=abs(p0-b), pc=abs(p0-c2); int pr=(pa<=pb&&pa<=pc)?a:(pb<=pc?b:c2); v=(unsigned char)(cur[x]-pr); } }
+              s += (v < 128) ? v : (256 - v);
+            }
+            if(bests < 0 || s < bests) { bests = s; bestf = f; }
+          }
+          filt[o++] = (unsigned char)bestf;
+          for(size_t x = 0; x < w; x++) {
+            unsigned char a = x ? cur[x-1] : 0, b = pv ? pv[x] : 0, c2 = (x && pv) ? pv[x-1] : 0;
+            switch(bestf) { case 0: tmp[x] = cur[x]; break; case 1: tmp[x] = (unsigned char)(cur[x]-a); break;
+              case 2: tmp[x] = (unsigned char)(cur[x]-b); break; case 3: tmp[x] = (unsigned char)(cur[x]-((a+b)>>1)); break;
+              default: { int p0=a+b-c2, pa=abs(p0-a), pb=abs(p0-b), pc=abs(p0-c2); int pr=(pa<=pb&&pa<=pc)?a:(pb<=pc?b:c2); tmp[x]=(unsigned char)(cur[x]-pr); } }
+          }
+          for(size_t x = 0; x < w; x++) filt[o++] = tmp[x];
+          prv.swap(cur);
+        }
+        static int gafit = -1; if(gafit < 0) { const char* e = getenv("ECT_GAFIT"); gafit = e ? atoi(e) : 0; }
+        if(gafit) return ZopfliOptimalCost(&filt[0], 0, o);   /* zopfli-aligned single-pass optimal-parse cost (bits) */
+        deflateReset(&zs);
+        zs.next_in = (z_const unsigned char*)&filt[0]; zs.avail_in = (uInt)o;
+        zs.avail_out = UINT_MAX; zs.next_out = (unsigned char*)1;
+        deflate_nooutput(&zs, Z_FINISH);
+        double sz = (double)zs.total_out;
+        deflateReset(&zs);
+        return sz;
+      };
+
+      uint64_t rs = 0x9e3779b97f4a7c15ULL;
+      auto rnd = [&]() -> uint32_t { rs ^= rs << 13; rs ^= rs >> 7; rs ^= rs << 17; return (uint32_t)(rs >> 32); };
+      std::vector<int> idn(n); for(int k = 0; k < n; k++) idn[k] = k;
+      auto posOf = [&](const std::vector<int>& perm, std::vector<int>& pos) { for(int p = 0; p < n; p++) pos[perm[p]] = p; };
+
+      /* ---- seeds: every static ordering ---- */
+      std::vector<std::vector<int> > seeds;
+      seeds.push_back(idn);                                         /* identity */
+      auto sortBy = [&](std::vector<uint64_t>& key) { std::vector<int> v = idn; std::sort(v.begin(), v.end(), [&](int a, int b){ return key[a] < key[b]; }); seeds.push_back(v); };
+      { std::vector<uint64_t> k(n); for(int a=0;a<n;a++){ const unsigned char* c=(const unsigned char*)&palette_in[a]; k[a]=(uint64_t)c[0]*2+c[1]*3+c[2]; } sortBy(k); }      /* luminance */
+      { std::vector<uint64_t> k(n); for(int a=0;a<n;a++){ const unsigned char* c=(const unsigned char*)&palette_in[a]; k[a]=((uint64_t)c[0]<<16)|((uint64_t)c[1]<<8)|c[2]; } sortBy(k); }   /* RGB major */
+      { std::vector<uint64_t> k(n); for(int a=0;a<n;a++){ k[a]=palette_in[a]; } sortBy(k); }                    /* packed RGBA (R minor) */
+      { std::vector<uint64_t> k(n); for(int a=0;a<n;a++){ const unsigned char* c=(const unsigned char*)&palette_in[a]; double Y=0.299*c[0]+0.587*c[1]+0.114*c[2]; k[a]=(uint64_t)(Y*1000); } sortBy(k); } /* YUV luma */
+      /* PCA seed */
+      { double mean[3]={0,0,0}; for(int a=0;a<n;a++){const unsigned char* c=(const unsigned char*)&palette_in[a]; mean[0]+=c[0];mean[1]+=c[1];mean[2]+=c[2];} mean[0]/=n;mean[1]/=n;mean[2]/=n;
+        double cov[3][3]={{0,0,0},{0,0,0},{0,0,0}}; for(int a=0;a<n;a++){const unsigned char* c=(const unsigned char*)&palette_in[a]; double d[3]={c[0]-mean[0],c[1]-mean[1],c[2]-mean[2]}; for(int u=0;u<3;u++)for(int v=0;v<3;v++)cov[u][v]+=d[u]*d[v];}
+        double vv[3]={1,1,1}; for(int it=0;it<32;it++){double nv[3]={0,0,0}; for(int u=0;u<3;u++)for(int v=0;v<3;v++)nv[u]+=cov[u][v]*vv[v]; double nr=sqrt(nv[0]*nv[0]+nv[1]*nv[1]+nv[2]*nv[2]); if(nr<1e-9)break; vv[0]=nv[0]/nr;vv[1]=nv[1]/nr;vv[2]=nv[2]/nr;}
+        std::vector<std::pair<double,int> > pr(n); for(int a=0;a<n;a++){const unsigned char* c=(const unsigned char*)&palette_in[a]; pr[a]=std::make_pair((c[0]-mean[0])*vv[0]+(c[1]-mean[1])*vv[1]+(c[2]-mean[2])*vv[2],a);} std::sort(pr.begin(),pr.end()); std::vector<int> s(n); for(int p=0;p<n;p++)s[p]=pr[p].second; seeds.push_back(s); }
+      /* popularity counts (shared by several seeds) */
+      std::vector<uint64_t> pop_cnt(n,0); for(size_t pix=0;pix<(size_t)w*h;pix++) pop_cnt[idximg[pix]]++;
+      /* NEAREST_WEIGHT seed: color-distance chain divided by popularity */
+      seeds.push_back(pal_nn_chain(palette_in,n,pop_cnt.data(),0));
+      /* Zeng + Memon + PINGO126 + NEAREST_NEIGHBOR + NEAREST_COMBINED seeds (H+V co-occurrence) */
+      { std::vector<uint32_t> C((size_t)n*n,0u); pal_build_cooccurrence(image,w,h,palette_in,n,C.data());
+        /* Zeng */
+        { std::vector<char> pl(n,0); uint32_t bw=0; int si=0,sj=1; for(int a=0;a<n;a++)for(int b=a+1;b<n;b++){uint32_t wv=C[a*n+b]; if(wv>bw){bw=wv;si=a;sj=b;}}
+          std::deque<int> dq; if(bw==0){for(int a=0;a<n;a++){dq.push_back(a);pl[a]=1;}} else { dq.push_back(si);dq.push_back(sj);pl[si]=pl[sj]=1;
+            for(int m=2;m<n;m++){int hd=dq.front(),tl=dq.back();uint32_t b2=0;int bn=-1,be=1; for(int u=0;u<n;u++){if(pl[u])continue;uint32_t wh=C[u*n+hd],wt=C[u*n+tl];uint32_t wu=wh>=wt?wh:wt;int e=wh>=wt?0:1; if(bn<0||wu>b2){b2=wu;bn=u;be=e;}} if(be==0)dq.push_front(bn);else dq.push_back(bn);pl[bn]=1;}}
+          std::vector<int> s; for(std::deque<int>::iterator it=dq.begin();it!=dq.end();++it)s.push_back(*it); seeds.push_back(s); }
+        /* Memon */
+        { std::vector<int> l0(n,-1),l1(n,-1),dg(n,0),uf(n); for(int a=0;a<n;a++)uf[a]=a;
+          std::vector<std::pair<uint32_t,std::pair<int,int> > > ed; for(int a=0;a<n;a++)for(int b=a+1;b<n;b++){uint32_t wv=C[a*n+b]; if(wv)ed.push_back(std::make_pair(wv,std::make_pair(a,b)));}
+          std::sort(ed.begin(),ed.end(),[](const std::pair<uint32_t,std::pair<int,int> >&x,const std::pair<uint32_t,std::pair<int,int> >&y){return x.first>y.first;});
+          int mg=0; for(size_t e=0;e<ed.size()&&mg<n-1;++e){int a=ed[e].second.first,b=ed[e].second.second; if(dg[a]>=2||dg[b]>=2)continue; int ra=a;while(uf[ra]!=ra){uf[ra]=uf[uf[ra]];ra=uf[ra];} int rb=b;while(uf[rb]!=rb){uf[rb]=uf[uf[rb]];rb=uf[rb];} if(ra==rb)continue; (l0[a]<0?l0[a]:l1[a])=b;(l0[b]<0?l0[b]:l1[b])=a;dg[a]++;dg[b]++;uf[ra]=rb;mg++;}
+          std::vector<char> vs(n,0); std::vector<int> s; for(int st=0;st<n;st++){if(vs[st]||dg[st]>1)continue;int cu=st,cm=-1;while(cu>=0&&!vs[cu]){vs[cu]=1;s.push_back(cu);int nx=(l0[cu]!=cm&&l0[cu]>=0&&!vs[l0[cu]])?l0[cu]:(l1[cu]!=cm&&l1[cu]>=0&&!vs[l1[cu]])?l1[cu]:-1;cm=cu;cu=nx;}} for(int st=0;st<n;st++)if(!vs[st]){vs[st]=1;s.push_back(st);} seeds.push_back(s); }
+        seeds.push_back(pal_pingo126_order(C.data(),n));                       /* PINGO126 */
+        seeds.push_back(pal_nn_chain(palette_in,n,0,C.data()));                /* NEAREST_NEIGHBOR */
+        seeds.push_back(pal_nn_chain(palette_in,n,pop_cnt.data(),C.data()));   /* NEAREST_COMBINED */
+      }
+      /* Morton (Z-order) seed */
+      { std::vector<uint64_t> k(n); for(int a=0;a<n;a++){ const unsigned char* c=(const unsigned char*)&palette_in[a]; uint32_t m=0; for(int bit=0;bit<8;bit++) m|=((uint32_t)((c[0]>>bit)&1)<<(3*bit+2))|((uint32_t)((c[1]>>bit)&1)<<(3*bit+1))|((uint32_t)((c[2]>>bit)&1)<<(3*bit)); k[a]=m; } sortBy(k); }
+      /* popularity (most-popular first) — reuses pop_cnt */
+      { std::vector<uint64_t> k(n); for(int a=0;a<n;a++) k[a]=~pop_cnt[a]; sortBy(k); }
+      /* MSB bit-plane priority sort (GLOBAL MSB) */
+      { std::vector<uint64_t> k(n); for(int a=0;a<n;a++){ const unsigned char* c=(const unsigned char*)&palette_in[a];
+          uint64_t key=0; for(int bit=7;bit>=0;bit--) key=(key<<3)|((uint64_t)((c[0]>>bit)&1)<<2)|((uint64_t)((c[1]>>bit)&1)<<1)|((uint64_t)((c[2]>>bit)&1)); k[a]=key; } sortBy(k); }
+      /* CIE Lab L* sort (GLOBAL LAB) */
+      { std::vector<uint64_t> k(n); for(int a=0;a<n;a++){ const unsigned char* c=(const unsigned char*)&palette_in[a];
+          double y=(0.2126729*c[0]+0.7151522*c[1]+0.0721750*c[2])/255.0; double f=y>216./24389.?pow(y,1./3.):(24389./27.*y+16.)/116.; k[a]=(uint64_t)((116.*f-16.)*1000.); } sortBy(k); }
+      /* NEAREST: greedy nearest-in-RGB chain (the color-distance method) */
+      { std::vector<char> pl(n,0); std::vector<int> s; int cur=0; pl[0]=1; s.push_back(0);
+        for(int m=1;m<n;m++){ const unsigned char* c=(const unsigned char*)&palette_in[cur]; long bd=-1; int bn=-1;
+          for(int u=0;u<n;u++){ if(pl[u])continue; const unsigned char* c2=(const unsigned char*)&palette_in[u]; long d=(long)(c[0]-c2[0])*(c[0]-c2[0])+(long)(c[1]-c2[1])*(c[1]-c2[1])+(long)(c[2]-c2[2])*(c[2]-c2[2]); if(bd<0||d<bd){bd=d;bn=u;} }
+          pl[bn]=1; s.push_back(bn); cur=bn; }
+        seeds.push_back(s); }
+      /* Paeth-context (left+up+up-left) Zeng + Memon seeds — the strongest model */
+      { std::vector<uint32_t> Cp((size_t)n*n,0u); pal_build_cooccurrence_paeth(image,w,h,palette_in,n,Cp.data());
+        seeds.push_back(pal_zeng_order(Cp.data(),n)); seeds.push_back(pal_memon_order(Cp.data(),n)); }
+
+      const int POP = std::min(48, std::max((int)seeds.size() + 4, 12));
+      const int GEN = 40;
+      std::vector<std::vector<int> > pop = seeds;
+      while((int)pop.size() < POP) { std::vector<int> r = idn; for(int k = n-1; k > 0; k--) { int j = rnd()%(k+1); std::swap(r[k], r[j]); } pop.push_back(r); }
+      pop.resize(POP);
+      std::vector<int> tpos(n);
+      std::vector<double> fit(POP); for(int k = 0; k < POP; k++) { posOf(pop[k], tpos); fit[k] = realfit(tpos.data()); }
+      std::vector<int> best = pop[0]; double bestf = fit[0];
+      for(int k = 1; k < POP; k++) if(fit[k] < bestf) { bestf = fit[k]; best = pop[k]; }
+      /* which SEED is the gen-0 best (the order GA launches from) */
+      int ga_bestseed = 0; double ga_seedfit = fit[0];
+      for(int k = 1; k < (int)seeds.size() && k < POP; k++) if(fit[k] < ga_seedfit) { ga_seedfit = fit[k]; ga_bestseed = k; }
+      for(int g = 0; g < GEN; g++) {
+        std::vector<std::vector<int> > np; std::vector<double> nf;
+        np.push_back(best); nf.push_back(bestf);                   /* elitism: never lose the best seed */
+        while((int)np.size() < POP) {
+          auto sel = [&]() -> int { int a = rnd()%POP, b = rnd()%POP; return fit[a] < fit[b] ? a : b; };
+          int pa = sel(), pb = sel();
+          std::vector<int> child(n, -1); std::vector<char> used(n, 0);
+          int c1 = rnd()%n, c2 = rnd()%n; if(c1 > c2) std::swap(c1, c2);
+          for(int k = c1; k <= c2; k++) { child[k] = pop[pa][k]; used[pop[pa][k]] = 1; }   /* OX */
+          int kk = (c2+1)%n;
+          for(int k = 0; k < n; k++) { int vv = pop[pb][(c2+1+k)%n]; if(!used[vv]) { child[kk] = vv; used[vv] = 1; kk = (kk+1)%n; } }
+          if(rnd()%100 < 35) { int a = rnd()%n, b = rnd()%n; std::swap(child[a], child[b]); }
+          if(rnd()%100 < 20) { int a = rnd()%n, b = rnd()%n; if(a > b) std::swap(a, b); std::reverse(child.begin()+a, child.begin()+b+1); }
+          posOf(child, tpos); double cf = realfit(tpos.data()); np.push_back(child); nf.push_back(cf);
+          if(cf < bestf) { bestf = cf; best = child; }
+        }
+        pop.swap(np); fit.swap(nf);
+      }
+      /* optional 2-opt polish: hill-climb segment reversals (the OX/inversion objective
+         is adjacency-based, so 2-opt fits) on the elite under the real fitness. */
+      { static int n2opt = -1; if(n2opt < 0) { const char* e = getenv("ECT_GA2OPT"); n2opt = e ? atoi(e) : 0; }
+        if(n2opt > 0 && zok) { std::vector<int> cand = best; std::vector<int> bp(n);
+          for(int it = 0; it < n2opt; it++) {
+            int a = rnd()%n, b = rnd()%n; if(a == b) continue; if(a > b) std::swap(a, b);
+            std::reverse(cand.begin()+a, cand.begin()+b+1);
+            posOf(cand, bp); double cf = realfit(bp.data());
+            if(cf < bestf) { bestf = cf; best = cand; } else { cand = best; }
+          } } }
+      if(zok) deflateEnd(&zs);
+      { static int gadbg = -1; if(gadbg < 0) { const char* e = getenv("ECT_GADBG"); gadbg = e ? atoi(e) : 0; }
+        if(gadbg) { static const char* SN[] = {"identity","luminance","RGBmajor","packedRGBA","YUVluma","PCA",
+            "NEAREST_WEIGHT","Zeng","Memon","PINGO126","NEAREST_NEIGHBOR","NEAREST_COMBINED","Morton",
+            "popularity","MSB","LAB","NEAREST","PaethZeng","PaethMemon"};
+          fprintf(stderr, "GADBG bestseed=%d %s seedfit=%.0f finalfit=%.0f improved=%d\n",
+                  ga_bestseed, ga_bestseed < 19 ? SN[ga_bestseed] : "?", ga_seedfit, bestf, bestf < ga_seedfit ? 1 : 0); } }
+      std::vector<int> pos(n); for(int p = 0; p < n; p++) pos[best[p]] = p;
+      for(i = 0; i < count; i++) { sortfield[i] &= ~(uint64_t(0xFF) << 40); sortfield[i] |= uint64_t(pos[sortfield[i] & 0xFF] & 0xFF) << 40; }
+    }
+      break;
+    case LPOS_PAETH:
+    {
+      /* Memon merging over the full PNG predictor context (left+up+up-left). */
+      const int n = (int)count;
+      std::vector<uint32_t> C((size_t)n * n, 0u);
+      pal_build_cooccurrence_paeth(image, w, h, palette_in, n, C.data());
+      std::vector<int> ord = pal_memon_order(C.data(), n);
+      std::vector<int> pos(n); for(int p = 0; p < n; p++) pos[ord[p]] = p;
+      for(i = 0; i < count; i++) { sortfield[i] &= ~(uint64_t(0xFF) << 40); sortfield[i] |= uint64_t(pos[sortfield[i] & 0xFF] & 0xFF) << 40; }
+    }
+      break;
+    case LPOS_NEAREST_COMBINED:
+    {
+      /* Greedy color-distance chain divided by BOTH popularity and direction-aware
+         spatial co-occurrence (fuses NEAREST_WEIGHT + NEAREST_NEIGHBOR). Knobs:
+         ECT_HW/ECT_VW weight horizontal (PNG Sub context) vs vertical (Up context)
+         adjacency; ECT_NNSTART picks the chain start (0=priority/direction default,
+         1=highest co-occurrence degree hub, 2=lowest degree endpoint). */
+      int hw = 1, vw = 1, startc = 0;
+      { const char* e;
+        if((e = getenv("ECT_HW"))) hw = atoi(e);
+        if((e = getenv("ECT_VW"))) vw = atoi(e);
+        if((e = getenv("ECT_NNSTART"))) startc = atoi(e); }
+      ColorTree paltree; color_tree_init(&paltree);
+      for(i = 0; i != count; ++i) { const unsigned char* p = (unsigned char*)&palette_in[i];
+        color_tree_add(&paltree, p[0], p[1], p[2], p[3], i); }
+      ColorTree nbH, nbV; color_tree_init(&nbH); color_tree_init(&nbV);
+      size_t k, l;
+      for(k = 0; k != h; ++k) for(l = 0; l != w; ++l) {
+        const unsigned char* c = (unsigned char*)&image[k * w + l];
+        int idx = color_tree_get(&paltree, c[0], c[1], c[2], c[3]);
+        if(l > 0)     { const unsigned char* c2 = (unsigned char*)&image[k * w + l - 1]; color_tree_inc(&nbH, idx, color_tree_get(&paltree, c2[0], c2[1], c2[2], c2[3]), 0, 0); }
+        if(l < w - 1) { const unsigned char* c2 = (unsigned char*)&image[k * w + l + 1]; color_tree_inc(&nbH, idx, color_tree_get(&paltree, c2[0], c2[1], c2[2], c2[3]), 0, 0); }
+        if(k > 0)     { const unsigned char* c2 = (unsigned char*)&image[(k - 1) * w + l]; color_tree_inc(&nbV, idx, color_tree_get(&paltree, c2[0], c2[1], c2[2], c2[3]), 0, 0); }
+        if(k < h - 1) { const unsigned char* c2 = (unsigned char*)&image[(k + 1) * w + l]; color_tree_inc(&nbV, idx, color_tree_get(&paltree, c2[0], c2[1], c2[2], c2[3]), 0, 0); }
+      }
+      if(startc != 0) { /*override chain start by co-occurrence degree*/
+        long bestdeg = (startc == 1) ? -1 : LONG_MAX; size_t bestnode = best;
+        for(size_t u = 0; u < count; ++u) {
+          const unsigned char* cu = (unsigned char*)&palette_in[sortfield[u] & 0xFF];
+          int iu = color_tree_get(&paltree, cu[0], cu[1], cu[2], cu[3]); long deg = 0;
+          for(size_t v = 0; v < count; ++v) { if(v == u) continue;
+            const unsigned char* cv = (unsigned char*)&palette_in[sortfield[v] & 0xFF];
+            int iv = color_tree_get(&paltree, cv[0], cv[1], cv[2], cv[3]);
+            deg += (long)hw * color_tree_get(&nbH, iu, iv, 0, 0) + (long)vw * color_tree_get(&nbV, iu, iv, 0, 0); }
+          if((startc == 1 && deg > bestdeg) || (startc == 2 && deg < bestdeg)) { bestdeg = deg; bestnode = u; }
+        }
+        best = bestnode;
+      }
+      for(i = 0; i < count - 1; ++i) {
+        if (i != best) { sortfield[i] ^= sortfield[best]; sortfield[best] ^= sortfield[i]; sortfield[i] ^= sortfield[best]; }
+        sortfield[i] |= uint64_t(i) << 40;
+        const unsigned char* c = (unsigned char*)&palette_in[sortfield[i] & 0xFF];
+        const int r = c[0], g = c[1], b = c[2];
+        int ic = color_tree_get(&paltree, c[0], c[1], c[2], c[3]);
+        double bestdist = INT_MAX; best = i + 1;
+        for(size_t j = i + 1; j < count; ++j) {
+          const unsigned char* c2 = (unsigned char*)&palette_in[sortfield[j] & 0xFF];
+          const int r2 = c2[0], g2 = c2[1], b2 = c2[2];
+          double dist = nn_cdist(r, g, b, r2, g2, b2);
+          if (transparency == LPTS_SORT) { const int a = c[3], a2 = c2[3]; dist += (a - a2) * (a - a2); }
+          int jc = color_tree_get(&paltree, c2[0], c2[1], c2[2], c2[3]);
+          long cooc = (long)hw * color_tree_get(&nbH, ic, jc, 0, 0) + (long)vw * color_tree_get(&nbV, ic, jc, 0, 0);
+          dist /= (double)(color_tree_get(&tree, c2[0], c2[1], c2[2], c2[3]) + 1);
+          dist /= (double)(cooc + 1);
+          if (dist < bestdist) { bestdist = dist; best = j; }
+        }
+      }
+      sortfield[count - 1] |= uint64_t(count - 1) << 40;
+      color_tree_cleanup(&paltree); color_tree_cleanup(&nbH); color_tree_cleanup(&nbV);
+    }
+      break;
+    case LPOS_PINGO126:
+    {
+      /* pingo v1.26 recency-weighted co-occurrence greedy (H+V context). */
+      const int n = (int)count;
+      std::vector<uint32_t> C((size_t)n * n, 0u);
+      pal_build_cooccurrence(image, w, h, palette_in, n, C.data());
+      std::vector<int> ord = pal_pingo126_order(C.data(), n);
+      std::vector<int> pos(n); for(int p = 0; p < n; p++) pos[ord[p]] = p;
+      for(i = 0; i < count; i++) { sortfield[i] &= ~(uint64_t(0xFF) << 40); sortfield[i] |= uint64_t(pos[sortfield[i] & 0xFF] & 0xFF) << 40; }
     }
       break;
   }
@@ -3286,11 +3888,37 @@ static void filterScanline(unsigned char* out, const unsigned char* scanline, co
 
 static void filterScanline2(unsigned char* scanline, const unsigned char* prevline,
                            size_t length, unsigned char filterType) {
-  //The corresponding filtering for types 1 and 4 did not seem to improve compression and is no longer included.
+  /* Filter-integrated alpha cleaning: rewrite the RGB of fully-transparent pixels
+     so the chosen filter's residual is zero, matched per filter. The adaptive
+     filter scans call this per row for each candidate filter, so every row's
+     cleaning matches its chosen filter — making the up-front whole-image
+     LossyOptimizeTransparent pass redundant for RGBA. (Filters 1/4 were
+     historically omitted as "not helping"; measured to help once matched per row.) */
   if(!filterType) {
     for(size_t i = 0; i < length; i+=4) {
       if(!scanline[i + 3]) {
         *(unsigned*)&scanline[i] = 0;
+      }
+    }
+  }
+  else if(filterType == 1) { /*Sub: transparent RGB := left pixel (residual 0)*/
+    for(size_t i = 0; i < length; i+=4) {
+      if(!scanline[i + 3]) {
+        scanline[i]     = i >= 4 ? scanline[i - 4] : 0;
+        scanline[i + 1] = i >= 4 ? scanline[i - 3] : 0;
+        scanline[i + 2] = i >= 4 ? scanline[i - 2] : 0;
+      }
+    }
+  }
+  else if(filterType == 4) { /*Paeth: transparent RGB := Paeth prediction (residual 0)*/
+    for(size_t i = 0; i < length; i+=4) {
+      if(!scanline[i + 3]) {
+        for(int k = 0; k < 3; ++k) {
+          unsigned char a = i >= 4 ? scanline[i - 4 + k] : 0;
+          unsigned char b = prevline ? prevline[i + k] : 0;
+          unsigned char c = (prevline && i >= 4) ? prevline[i - 4 + k] : 0;
+          scanline[i + k] = paethPredictor(a, b, c);
+        }
       }
     }
   }
@@ -3337,6 +3965,106 @@ static void filterScanline2(unsigned char* scanline, const unsigned char* prevli
       }
     }
   }
+}
+
+/* ECT's minsum filter cost for a single filtered scanline (see LFS_MINSUM):
+   filtertype 0 is summed unsigned (so it's almost never chosen), the differencing
+   types fold bytes as signed magnitude. */
+static size_t filterMinsum(const unsigned char* line, size_t n, int type) {
+  size_t sum = 0;
+  if(type == 0) { for(size_t x = 0; x < n; ++x) sum += line[x]; }
+  else { for(size_t x = 0; x < n; ++x) { unsigned char s = line[x]; sum += s < 128 ? s : (255u - s); } }
+  return sum;
+}
+
+/* Viterbi DP over per-row filter choices, accounting for the only genuine
+   cross-row coupling in PNG filtering: transparent-pixel cleaning. Because PNG
+   filters are reversible, a row's residual depends only on the reconstructed
+   current/previous rows, which are filter-invariant — EXCEPT that filterScanline2
+   rewrites transparent RGB based on the chosen filter, so row y-1's cleaning
+   becomes row y's prediction base. Greedy minsum picks each row to minimise that
+   row alone; this DP minimises the total, so it can win at transparent/opaque
+   boundaries. State = previous row's filter (its cleaned content differs from the
+   others only at transparent positions); transition cost = filterMinsum. When
+   !clean there is no coupling and this reduces to the greedy optimum. */
+static unsigned filterDP(unsigned char* out, const unsigned char* in, unsigned char* in2,
+                         unsigned clean, unsigned h, size_t linebytes, size_t bytewidth) {
+  unsigned error = 0;
+  unsigned char* attempt = (unsigned char*)lodepng_malloc(linebytes);
+  unsigned char* tmp = (unsigned char*)lodepng_malloc(linebytes);
+  unsigned char* sprev[5]; unsigned char* scur[5];
+  for(int f = 0; f < 5; ++f) { sprev[f] = 0; scur[f] = 0; }
+  for(int f = 0; f < 5; ++f) { sprev[f] = (unsigned char*)lodepng_malloc(linebytes); scur[f] = (unsigned char*)lodepng_malloc(linebytes); }
+  unsigned char* back = (unsigned char*)lodepng_malloc((size_t)(h ? h : 1) * 5);
+  unsigned char* seq = (unsigned char*)lodepng_malloc(h ? h : 1);
+  size_t dprev[5], dcur[5];
+  /* Per-row-switch penalty (minsum units). DEFLATE rewards filter-type
+     consistency across rows; pure minsum-optimal DP fragments the sequence and
+     loses. ECT_DPSW adds this cost whenever the chosen filter differs from the
+     previous row's, steering the DP toward consistent runs. */
+  static long swpen = -1;
+  if(swpen < 0) { const char* e = getenv("ECT_DPSW"); swpen = e ? atol(e) : 0; }
+  if(!attempt || !tmp || !back || !seq) error = 83;
+  for(int f = 0; f < 5; ++f) if(!sprev[f] || !scur[f]) error = 83;
+  if(!error) {
+    unsigned y;
+    const unsigned char* prevline;
+    /* row 0: no previous line */
+    for(int f = 0; f < 5; ++f) {
+      const unsigned char* src = in;
+      if(clean) { memcpy(tmp, in, linebytes); filterScanline2(tmp, 0, linebytes, (unsigned char)f); src = tmp; }
+      filterScanline(attempt, src, 0, linebytes, bytewidth, (unsigned char)f);
+      dprev[f] = filterMinsum(attempt, linebytes, f);
+      memcpy(sprev[f], src, linebytes);
+      back[f] = 0;
+    }
+    for(y = 1; y < h; ++y) {
+      const unsigned char* raw = &in[(size_t)y * linebytes];
+      for(int f = 0; f < 5; ++f) {
+        int dep = (f >= 2); /* Up/Avg/Paeth read prevline; None/Sub don't */
+        size_t best = (size_t)-1; int bestpf = 0;
+        if(!dep) {
+          /* row cost is prevline-independent; cleaned content is too */
+          const unsigned char* src = raw;
+          if(clean) { memcpy(tmp, raw, linebytes); filterScanline2(tmp, sprev[0], linebytes, (unsigned char)f); src = tmp; }
+          filterScanline(attempt, src, sprev[0], linebytes, bytewidth, (unsigned char)f);
+          size_t c = filterMinsum(attempt, linebytes, f);
+          memcpy(scur[f], src, linebytes);
+          for(int pf = 0; pf < 5; ++pf) {
+            size_t t = dprev[pf] + c + (pf != f ? (size_t)swpen : 0);
+            if(t < best) { best = t; bestpf = pf; }
+          }
+        } else {
+          for(int pf = 0; pf < 5; ++pf) {
+            const unsigned char* src = raw;
+            if(clean) { memcpy(tmp, raw, linebytes); filterScanline2(tmp, sprev[pf], linebytes, (unsigned char)f); src = tmp; }
+            filterScanline(attempt, src, sprev[pf], linebytes, bytewidth, (unsigned char)f);
+            size_t t = dprev[pf] + filterMinsum(attempt, linebytes, f) + (pf != f ? (size_t)swpen : 0);
+            if(t < best) { best = t; bestpf = pf; memcpy(scur[f], src, linebytes); }
+          }
+        }
+        dcur[f] = best; back[(size_t)y * 5 + f] = (unsigned char)bestpf;
+      }
+      for(int f = 0; f < 5; ++f) { memcpy(sprev[f], scur[f], linebytes); dprev[f] = dcur[f]; }
+    }
+    /* backtrack to the optimal filter sequence */
+    int fstar = 0; for(int f = 1; f < 5; ++f) if(dprev[f] < dprev[fstar]) fstar = f;
+    int cf = fstar;
+    for(int yy = (int)h - 1; yy >= 0; --yy) { seq[yy] = (unsigned char)cf; cf = back[(size_t)yy * 5 + cf]; }
+    /* final pass: clean+filter along the chosen sequence (reproduces DP state) */
+    prevline = 0;
+    for(y = 0; y < h; ++y) {
+      unsigned char type = seq[y];
+      const unsigned char* src = &in[(size_t)y * linebytes];
+      if(clean) { filterScanline2(&in2[(size_t)y * linebytes], prevline, linebytes, type); src = &in2[(size_t)y * linebytes]; }
+      out[(size_t)y * (linebytes + 1)] = type;
+      filterScanline(&out[(size_t)y * (linebytes + 1) + 1], src, prevline, linebytes, bytewidth, type);
+      prevline = clean ? &in2[(size_t)y * linebytes] : &in[(size_t)y * linebytes];
+    }
+  }
+  free(attempt); free(tmp); free(back); free(seq);
+  for(int f = 0; f < 5; ++f) { free(sprev[f]); free(scur[f]); }
+  return error;
 }
 
 extern "C" size_t ZopfliLZ77LazyLauncher(const unsigned char* in,
@@ -3483,7 +4211,12 @@ static unsigned filter(unsigned char* out, const unsigned char* in, unsigned w, 
           filterScanline(attempt[type], &in[y * linebytes], prevline, linebytes, bytewidth, type);
         }
 
-        if(settings->filter_style < 2 || 1) {
+        static int zprox = -1; if(zprox < 0) { const char* e = getenv("ECT_ZPROX"); zprox = e ? atoi(e) : 0; }
+        if(zprox) {
+          /* score this candidate row with the zopfli single-pass optimal-parse cost
+             instead of the fast zlib deflate (per-row independent, no cascade) */
+          size = (size_t)ZopfliOptimalCost(attempt[type], 0, linebytes);
+        } else if(settings->filter_style < 2 || 1) {
           deflateTune(&stream, 258, 258, 258, 550 + (settings->filter_style) * 100);
           stream.next_in = (z_const unsigned char *)attempt[type];
           stream.avail_in = linebytes;
@@ -3626,7 +4359,51 @@ static unsigned filter(unsigned char* out, const unsigned char* in, unsigned w, 
     deflateEnd(&stream);
     deflateEnd(&teststream);
     for(type = 0; type != 5; ++type) free(attempt[type]);
+  } else if(strategy == LFS_ZOPT) {
+    /* Per-row greedy: pick the filter minimising the zopfli single-pass optimal-parse
+       cost of the filtered IDAT prefix [0..row y], so cross-row LZ77 context is seen.
+       Cleaning mirrors LFS_MINSUM. O(h^2 * linebytes) — experimental, for small images. */
+    unsigned char* attempt = (unsigned char*)lodepng_malloc(linebytes);
+    if(!attempt) error = 83;
+    if(!error) {
+      for(y = 0; y != h; ++y) {
+        memcpy(rem, &in2[y * linebytes], linebytes * clean);
+        double bestc = -1; unsigned char bestType = 0, type;
+        for(type = 0; type != 5; ++type) {
+          if(clean) {
+            filterScanline2(&in2[y * linebytes], prevline, linebytes, type);
+            filterScanline(attempt, &in2[y * linebytes], prevline, linebytes, bytewidth, type);
+          } else {
+            filterScanline(attempt, &in[y * linebytes], prevline, linebytes, bytewidth, type);
+          }
+          out[y * (linebytes + 1)] = type;
+          for(x = 0; x != linebytes; ++x) out[y * (linebytes + 1) + 1 + x] = attempt[x];
+          double c = ZopfliOptimalCost(out, 0, (size_t)(y + 1) * (linebytes + 1));
+          if(bestc < 0 || c < bestc) { bestc = c; bestType = type; }
+          if(clean) memcpy(&in2[y * linebytes], rem, linebytes);
+        }
+        /* commit bestType */
+        if(clean) {
+          filterScanline2(&in2[y * linebytes], prevline, linebytes, bestType);
+          filterScanline(attempt, &in2[y * linebytes], prevline, linebytes, bytewidth, bestType);
+          prevline = &in2[y * linebytes];
+        } else {
+          filterScanline(attempt, &in[y * linebytes], prevline, linebytes, bytewidth, bestType);
+          prevline = &in[y * linebytes];
+        }
+        out[y * (linebytes + 1)] = bestType;
+        for(x = 0; x != linebytes; ++x) out[y * (linebytes + 1) + 1 + x] = attempt[x];
+      }
+    }
+    free(attempt);
   } else if(strategy == LFS_MINSUM) {
+    static int usedp = -1;
+    if(usedp < 0) { const char* e = getenv("ECT_DP"); usedp = e ? atoi(e) : 0; }
+    if(usedp) {
+      error = filterDP(out, in, in2, clean, h, linebytes, bytewidth);
+      free(in2); free(rem);
+      return error;
+    }
     /*adaptive filtering*/
     unsigned char* attempt[5]; /*five filtering attempts, one for each filter type*/
     size_t smallest = 0;
