@@ -1066,6 +1066,53 @@ static void AddLZ77Block(int btype, int final,
   }
 }
 
+/*
+Cost in bits of emitting this range as stored (btype 0) blocks: 8 bits per
+byte plus, per 65535-byte chunk, 3 header bits, up to 5 bits of byte
+alignment and 32 bits of LEN/NLEN.
+*/
+static double CalculateStoredBlockSize(size_t blocksize) {
+  size_t nchunks = blocksize ? (blocksize + 65534) / 65535 : 1;
+  return blocksize * 8.0 + nchunks * 40.0;
+}
+
+/*
+Emits the range [instart, inend) as stored (btype 0) blocks, chunking at the
+65535-byte LEN limit. Only the last chunk carries the final bit.
+*/
+static void AddNonCompressedBlock(int final, const unsigned char* in,
+                                  size_t instart, size_t inend,
+                                  unsigned char* bp,
+                                  unsigned char** out, size_t* outsize) {
+  size_t blocksize = inend - instart;
+  size_t nchunks = blocksize ? (blocksize + 65534) / 65535 : 1;
+  size_t needed = *outsize + blocksize + nchunks * 6 + 8;
+  (*out) = (unsigned char*)realloc(*out, needed);
+  if (!(*out)){
+    exit(1);
+  }
+  memset(&((*out)[*outsize]), 0, needed - *outsize);
+
+  size_t pos = instart;
+  do {
+    size_t rem = inend - pos;
+    unsigned blocklen = rem > 65535 ? 65535 : (unsigned)rem;
+    int currfinal = final && (pos + blocklen == inend);
+    AddBit(currfinal, bp, out, outsize);
+    AddBit(0, bp, out, outsize);
+    AddBit(0, bp, out, outsize);
+    /* Byte-align: the rest of the current byte is zero padding. */
+    *bp = 0;
+    (*out)[(*outsize)++] = blocklen & 0xFF;
+    (*out)[(*outsize)++] = (blocklen >> 8) & 0xFF;
+    (*out)[(*outsize)++] = (~blocklen) & 0xFF;
+    (*out)[(*outsize)++] = ((~blocklen) >> 8) & 0xFF;
+    memcpy(&((*out)[*outsize]), &in[pos], blocklen);
+    (*outsize) += blocklen;
+    pos += blocklen;
+  } while (pos < inend);
+}
+
 static void DeflateDynamicBlock(const ZopfliOptions* options, int final,
                                 const unsigned char* in,
                                 size_t instart, size_t inend,
@@ -1110,6 +1157,14 @@ static void DeflateDynamicBlock(const ZopfliOptions* options, int final,
     twiceStore->size = store.size;
   }
   else{
+    /* On incompressible data even the best Huffman block expands; a stored
+       block is then cheaper and restores the non-expansion guarantee. */
+    double chosencost = ZopfliCalculateBlockSize(store.litlens, store.dists, 0, store.size, btype, options->searchext, store.symbols);
+    if (CalculateStoredBlockSize(blocksize) < chosencost) {
+      AddNonCompressedBlock(final, in, instart, inend, bp, out, outsize);
+      ZopfliCleanLZ77Store(&store);
+      return;
+    }
     AddLZ77Block(btype, final,
                  store.litlens, store.dists, store.size,
                  blocksize, bp, out, outsize, options->searchext, in, instart, options->replaceCodes, options->advanced);
@@ -1239,6 +1294,12 @@ static void DeflateSplittingFirst2(
       size_t start = i == 0 ? 0 : splitpoints[i - 1];
       size_t end = i == npoints ? inend : splitpoints[i];
 
+      double chosencost = ZopfliCalculateBlockSize(d[i].store.litlens, d[i].store.dists, 0, d[i].store.size, d[i].btype, options->searchext, d[i].store.symbols);
+      if (CalculateStoredBlockSize(end - start) < chosencost) {
+        AddNonCompressedBlock(i == npoints && final, in, start, end, bp, out, outsize);
+        ZopfliCleanLZ77Store(&d[i].store);
+        continue;
+      }
       AddLZ77Block(d[i].btype, i == npoints && final,
                    d[i].store.litlens, d[i].store.dists, d[i].store.size,
                    end - start, bp, out, outsize, options->searchext, in, start, options->replaceCodes, options->advanced);
