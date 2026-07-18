@@ -418,9 +418,12 @@ unsigned zipHandler(std::vector<int> args, const char * argv[], int files, const
 
                 if(isDirectory(file_path)){
                     //Only add dir if it is empty to minimize filesize
-                    if (j + 1 < files) {
+                    if (j + 1 < paths.size()) {
+                        //recursive_directory_iterator descends immediately, so a
+                        //non-empty dir is followed by its first child ("dir/...")
                         std::string next = paths[j + 1].generic_string();
-                        if (next.compare(0, file_string.size(), file_string) == 0) {
+                        std::string prefix = file_string + "/";
+                        if (next.compare(0, prefix.size(), prefix) == 0) {
                             continue;
                         }
                     }
