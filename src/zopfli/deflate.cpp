@@ -332,6 +332,86 @@ static size_t EncodeTree(const unsigned* ll_lengths,
 }
 
 /*
+Size-only twin of EncodeTree that consumes a precomputed run-length view of
+the concatenated ll/dist code length sequence, so the (hq) combo search scans
+the lengths once instead of once per combo. Must replicate EncodeTree's
+size-only accounting exactly.
+*/
+typedef struct { unsigned short sym; unsigned short cnt; } TreeRun;
+
+static size_t EncodeTreeSizeFromRuns(const TreeRun* runs, unsigned nruns,
+                                     int use_16, int use_17, int use_18,
+                                     int fuse_8, int fuse_7) {
+  size_t clcounts[19] = {0};
+  unsigned clcl[19];
+  static const unsigned order[19] = {
+    16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15
+  };
+  for (unsigned r = 0; r < nruns; r++) {
+    unsigned symbol = runs[r].sym;
+    unsigned count = runs[r].cnt;
+    if (!(use_16 || (symbol == 0 && (use_17 || use_18)))) {
+      /* Original processes such elements one at a time with count 1; the
+         rep branches can never trigger there, so it degenerates to this. */
+      clcounts[symbol] += count;
+      continue;
+    }
+    /* Repetitions of zeroes */
+    if (symbol == 0 && count >= 3) {
+      if (use_18) {
+        while (count >= 11) {
+          unsigned count2 = count > 138 ? 138 : count;
+          clcounts[18]++;
+          count -= count2;
+        }
+      }
+      if (use_17) {
+        while (count >= 3) {
+          unsigned count2 = count > 10 ? 10 : count;
+          clcounts[17]++;
+          count -= count2;
+        }
+      }
+    }
+    /* Repetitions of any symbol */
+    if (use_16 && count >= 4) {
+      count--;  /* Since the first one is hardcoded. */
+      clcounts[symbol]++;
+      while (count >= 3) {
+        if (fuse_8 && count == 8) {
+          clcounts[16] += 2;
+          count = 0;
+        } else if (fuse_7 && count == 7) {
+          clcounts[16] += 2;
+          count = 0;
+        } else {
+          unsigned count2 = count > 6 ? 6 : count;
+          clcounts[16]++;
+          count -= count2;
+        }
+      }
+    }
+    /* No or insufficient repetition */
+    clcounts[symbol] += count;
+  }
+  ZopfliLengthLimitedCodeLengths(clcounts, 19, 7, clcl);
+
+  unsigned hclen = 15;
+  while (hclen && clcounts[order[hclen + 4 - 1]] == 0) hclen--;
+
+  size_t result_size = 14;  /* hlit, hdist, hclen bits */
+  result_size += (hclen + 4) * 3;  /* clcl bits */
+  for (unsigned i = 0; i < 19; i++) {
+    result_size += clcl[i] * clcounts[i];
+  }
+  /* Extra bits. */
+  result_size += clcounts[16] * 2;
+  result_size += clcounts[17] * 3;
+  result_size += clcounts[18] * 7;
+  return result_size;
+}
+
+/*
 Gives the exact size of the tree, in bits, as it will be encoded in DEFLATE.
 */
 size_t CalculateTreeSize(const unsigned* ll_lengths,
@@ -339,13 +419,40 @@ size_t CalculateTreeSize(const unsigned* ll_lengths,
   PatchDistanceCodesForBuggyDecoders(d_lengths);
   size_t result = 0;
   if (hq){
+    /* One scan of the code length sequence shared by all combos. */
+    unsigned hlit = 29;
+    unsigned hdist = 29;
+    while (hlit && ll_lengths[257 + hlit - 1] == 0) hlit--;
+    while (hdist && d_lengths[hdist] == 0) hdist--;
+    unsigned hlit2 = hlit + 257;
+    unsigned lld_total = hlit2 + hdist + 1;
+    TreeRun runs[318];
+    unsigned nruns = 0;
+    for (unsigned i = 0; i < lld_total; ) {
+      unsigned symbol = i < hlit2 ? ll_lengths[i] : d_lengths[i - hlit2];
+      unsigned j = i + 1;
+      while (j < lld_total && symbol == (j < hlit2 ? ll_lengths[j] : d_lengths[j - hlit2])) j++;
+      runs[nruns].sym = symbol;
+      runs[nruns].cnt = j - i;
+      nruns++;
+      i = j;
+    }
+
     for(unsigned i = 0; i < (hq == 2 ? 32 : 10); i++) {
       if (!(i & 1) && (i & 8 || i & 16)){
         continue;
       }
-      size_t size = EncodeTree(ll_lengths, d_lengths,
-                               i & 1, i & 2, i & 4, i & 8, i & 16 || (hq == 1 && i == 9),
-                               0, 0, 0);
+      size_t size = EncodeTreeSizeFromRuns(runs, nruns,
+                               i & 1, i & 2, i & 4, i & 8, i & 16 || (hq == 1 && i == 9));
+#ifdef ECT_TREESIZE_VERIFY
+      size_t ref = EncodeTree(ll_lengths, d_lengths,
+                              i & 1, i & 2, i & 4, i & 8, i & 16 || (hq == 1 && i == 9),
+                              0, 0, 0);
+      if (size != ref) {
+        fprintf(stderr, "TreeSize mismatch combo %u: %zu != %zu\n", i, size, ref);
+        abort();
+      }
+#endif
       if (result == 0 || size < result){
         result = size;
         *best = i;
