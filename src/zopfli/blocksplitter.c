@@ -310,8 +310,14 @@ void ZopfliBlockSplit(const ZopfliOptions* options,
 
   /* Blocksplitting likely won't improve compression on small files */
   if (inend - instart < options->noblocksplit){
-    *stats = (SymbolStats*)malloc(sizeof(SymbolStats));
-    GetStatistics(&store, *stats);
+    /* Must preserve stats accumulated by prior calls (ZopfliDeflateMulti calls
+       this once per master block): this range becomes one block at index
+       prevpoints, so grow the array instead of replacing it. */
+    *stats = (SymbolStats*)realloc(*stats, (prevpoints + 1) * sizeof(SymbolStats));
+    if (!(*stats)){
+      exit(1);
+    }
+    GetStatistics(&store, &((*stats)[prevpoints]));
     ZopfliCleanLZ77Store(&store);
     return;
   }
