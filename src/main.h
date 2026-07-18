@@ -19,32 +19,32 @@
 #include <filesystem>
 
 struct ECTOptions{
-  unsigned Mode;
-  unsigned palette_sort;
-  bool strip;
-  bool Progressive;
-  unsigned Autorotate;
-  bool JPEG_ACTIVE;
-  bool PNG_ACTIVE;
-  bool SavingsCounter;
-  bool Strict;
-  bool Arithmetic;
-  bool Gzip;
-  bool Zip;
-  bool Reuse;
-  bool Allfilters;
-  bool Allfiltersbrute;
-  bool Allfilterscheap;
-  bool Genetic;
+  unsigned Mode = 3;
+  unsigned palette_sort = 0;
+  bool strip = false;
+  bool Progressive = false;
+  unsigned Autorotate = 0;
+  bool JPEG_ACTIVE = true;
+  bool PNG_ACTIVE = true;
+  bool SavingsCounter = true;
+  bool Strict = false;
+  bool Arithmetic = false;
+  bool Gzip = false;
+  bool Zip = false;
+  bool Reuse = false;
+  bool Allfilters = false;
+  bool Allfiltersbrute = false;
+  bool Allfilterscheap = false;
+  bool Genetic = false;
 #ifdef FS_SUPPORTED
-  bool Recurse;
+  bool Recurse = false;
 #endif
-  unsigned DeflateMultithreading;
-  unsigned FileMultithreading;
-  bool keep;
-  unsigned Iterations;
-  unsigned Stagnations;
-  unsigned Ultra;
+  unsigned DeflateMultithreading = 0;
+  unsigned FileMultithreading = 0;
+  bool keep = false;
+  unsigned Iterations = UINT_MAX;
+  unsigned Stagnations = 0;
+  unsigned Ultra = UINT_MAX;
 };
 
 int Optipng(unsigned level, const char * Infile, bool force_no_palette, unsigned clean_alpha);

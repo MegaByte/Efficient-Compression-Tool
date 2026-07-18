@@ -556,6 +556,8 @@ int main(int argc, const char * argv[]) {
     Options.keep = false;
     Options.Iterations = UINT_MAX;
     Options.Stagnations = 0;
+    Options.Genetic = false;
+    Options.Ultra = UINT_MAX;
     std::vector<int> args;
     int files = 0;
     if (argc >= 2){
