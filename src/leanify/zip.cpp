@@ -263,6 +263,20 @@ size_t Zip::Leanify(const ECTOptions& Options, size_t* files, int* hard_error) {
     }
   }
 
+  // Cross-check local headers against the central directory BEFORE any
+  // rewriting starts: once the copy loop has begun moving data around, a
+  // bad entry could only abort mid-rewrite. (When bit 3 of the flag is set
+  // the local sizes are legitimately zero and the CD is authoritative.)
+  for (const CDHeader& cd_header : cd_headers) {
+    const LocalHeader* local_header =
+        reinterpret_cast<const LocalHeader*>(fp_ + base_offset + cd_header.local_header_offset);
+    if (!(local_header->flag & 8) && local_header->compressed_size != cd_header.compressed_size) {
+      cerr << "Local header/central directory compressed size mismatch, keeping file unchanged." << endl;
+      *hard_error = 1;
+      return size_;
+    }
+  }
+
   uint8_t* fp_w = fp_;
   uint8_t* fp_w_base = fp_w + base_offset;
   memmove(fp_w, fp_, zip_offset);
@@ -302,8 +316,16 @@ size_t Zip::Leanify(const ECTOptions& Options, size_t* files, int* hard_error) {
     p_write += header_size;
 
     if (p_read + local_header->compressed_size > p_end) {
-      cerr << "Compressed size too large: " << local_header->compressed_size << endl;
-      break;
+      // Abort the whole rewrite: earlier entries have already been moved and
+      // their offsets rewritten, so continuing (or breaking into the central
+      // directory writer, as this used to do) would emit a CD referencing
+      // data that was never copied. Returning size_ keeps the original file:
+      // the in-memory buffer is a private (copy-on-write) mapping and the
+      // caller only writes it out when the returned size shrank.
+      cerr << "Compressed size too large: " << local_header->compressed_size
+           << ", keeping file unchanged." << endl;
+      *hard_error = 1;
+      return size_;
     }
 
     // If the method is store, just Leanify the embedded file
