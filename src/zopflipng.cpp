@@ -547,7 +547,10 @@ int Zopflipng(bool strip, const char * Infile, bool strict, unsigned Mode, int f
   png_options.Mode = Mode;
   png_options.multithreading = multithreading;
   png_options.quiet = quiet;
-  unsigned palette_filter = (filter & 0xFF00) >> 8;
+  /* All bits above the low byte carry the palette-trial budget (main.cpp packs
+     palette_sort << 8). Masking with 0xFF00 silently truncated budgets > 255 --
+     --pal_sort=300 became 44 trials, fewer than --pal_sort=120. */
+  unsigned palette_filter = ((unsigned)filter) >> 8;
   filter &= 0xFF;
   png_options.lossy_transparent = !strict && filter != 6;
   png_options.strip = strip;
