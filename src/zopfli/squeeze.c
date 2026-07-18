@@ -1092,10 +1092,14 @@ static void ZopfliLZ77Optimal(const ZopfliOptions* options,
       CopyStats(&beststats, &st);
       stinit = 1;
     }
-    if (lastrandomstep) {
-      /* This makes it converge slower but better. Do it only once the
-      randomness kicks in so that if the user does few iterations, it gives a
-      better result sooner. */
+    if (options->isPNG || lastrandomstep != -1) {
+      /* This makes it converge slower but better. The original intent (and
+      upstream zopfli behavior) is to do it only once the randomness kicks in,
+      but the truthiness test on the -1 sentinel made it run from iteration 1.
+      Measured: gating on != -1 is a clear win on gzip corpora (-165 B at -9,
+      -68 B at --iterations=20) but consistently hurts photographic-alpha PNGs
+      (+77/+168 B across two -9 sets, palette/flat slightly improved), so PNG
+      keeps the always-on smoothing. */
       AddWeightedStatFreqs(&stats, 1.0, &laststats, .5, &stats);
       CalculateStatistics(&stats);
     }
