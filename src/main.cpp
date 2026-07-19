@@ -235,8 +235,15 @@ static unsigned char OptimizePNG(const char * Infile, const ECTOptions& Options)
             static const unsigned char all_strategies[] = {6, 0, 5, 1, 2, 3, 4, 7, 8, 11, 12, 13, 9, 10};
             unsigned n_trials = Options.Allfiltersbrute ? 14 : 12;
 #ifndef NOMULTI
-            unsigned pool = Options.FileMultithreading ? Options.FileMultithreading : std::thread::hardware_concurrency();
+            //Trial threads are nested inside --mt-file's per-file threads, so
+            //split the machine between the two levels rather than giving each
+            //file a full-width pool (4 files x 4 trials would be 16 threads on
+            //12 cores). Without --mt-file the batch gets the whole machine.
+            unsigned cores = std::thread::hardware_concurrency();
+            if (!cores) cores = 1;
+            unsigned pool = Options.FileMultithreading ? cores / Options.FileMultithreading : cores;
             if (pool > n_trials) pool = n_trials;
+            if (pool < 1) pool = 1;
             if (pool > 1) {
                 //Parallel batch: every trial decodes the same in-memory input
                 //(instead of chaining through the on-disk file) and the file
