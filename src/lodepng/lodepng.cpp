@@ -4374,21 +4374,28 @@ static unsigned filter(unsigned char* out, const unsigned char* in, unsigned w, 
     memcpy(population, settings->predefined_filters, h * population_size);
     /* for very small images, try every combination instead of genetic algorithm */
     if(strategy == LFS_GENETIC && h * flog2(5) < flog2(population_size * settings->ga.number_of_stagnations)) {
-      i = h;
+      /*The enumeration counter/candidate lives in population[h..2h), the best
+      genome found so far in population[0..h) (materialized by the final choice
+      below through ranking[0] = 0).*/
       for(i = 0; i < h; ++i) population[h + i] = 0;
+      i = 0;
       while(i + 1 > 0 && signaled.load() <= 0) {
+        /*apply the candidate's per-row filters to out, like the GA evaluation*/
         prevline = 0;
-        if(clean) {
-          memcpy(linebuf, &in[y * linebytes], linebytes);
-          filterScanline2(linebuf, prevline, linebytes, type);
-          filterScanline(&out[y * (linebytes + 1) + 1], linebuf, prevline, linebytes, bytewidth, type);
-          memcpy(prevlinebuf, linebuf, linebytes);
-          prevline = prevlinebuf;
-        } else {
-          filterScanline(&out[y * (linebytes + 1) + 1], &in[y * linebytes], prevline, linebytes, bytewidth, type);
-          prevline = &in[y * linebytes];
+        for(y = 0; y < h; ++y) {
+          type = population[h + y];
+          out[y * (linebytes + 1)] = type;
+          if(clean) {
+            memcpy(linebuf, &in[y * linebytes], linebytes);
+            filterScanline2(linebuf, prevline, linebytes, type);
+            filterScanline(&out[y * (linebytes + 1) + 1], linebuf, prevline, linebytes, bytewidth, type);
+            memcpy(prevlinebuf, linebuf, linebytes);
+            prevline = prevlinebuf;
+          } else {
+            filterScanline(&out[y * (linebytes + 1) + 1], &in[y * linebytes], prevline, linebytes, bytewidth, type);
+            prevline = &in[y * linebytes];
+          }
         }
-        size[0] = 0;
         TUNE
         stream.next_in = (z_const unsigned char *)out;
         stream.avail_in = h * (linebytes + 1);
@@ -4400,9 +4407,10 @@ static unsigned filter(unsigned char* out, const unsigned char* in, unsigned w, 
         size[0] = stream.total_out;
         deflateReset(&stream);
         if(size[0] < best_size) {
-          memcpy(&population[h], population, h);
+          memcpy(population, &population[h], h);
           best_size = size[0];
         }
+        /*advance to the next of the 5^h combinations; i wraps around when done*/
         for(i = h - 1 ; i + 1 > 0 ; --i) {
           if(++population[h + i] < 5) break;
           else population[h + i] = 0;
