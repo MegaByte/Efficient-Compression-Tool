@@ -303,7 +303,7 @@ static int LZ4HC_InsertAndFindBestMatch3 (LZ3HC_Data_Structure* hc4,   /* Index 
 }
 
 static void GetBestLengths2(const unsigned char* in, size_t instart, size_t inend,
-                           SymbolStats* costcontext, unsigned* length_array, LZCache* c) {
+                           SymbolStats* costcontext, unsigned* length_array, LZCache* c, unsigned char exact_run) {
   size_t i;
 
   /*TODO: Put this in separate function*/
@@ -403,8 +403,6 @@ static void GetBestLengths2(const unsigned char* in, size_t instart, size_t inen
     c->pointer += numPairs + 1;
 
     if (numPairs){
-      const unsigned short * mend = matches + numPairs;
-
       if (matches[0] == ZOPFLI_MAX_MATCH) {
         unsigned dist = matches[1];
         if (dist == 1) {match_type = ML_RLE;}
@@ -412,25 +410,46 @@ static void GetBestLengths2(const unsigned char* in, size_t instart, size_t inen
         costs[j + ZOPFLI_MAX_MATCH] = costs[j] + disttable[dist] + litlentable[ZOPFLI_MAX_MATCH];
         length_array[j + ZOPFLI_MAX_MATCH] = ZOPFLI_MAX_MATCH + (dist << 9);
 
+        /* The first BT candidate has the smallest delta of any match, so this
+           dist is minimal for every sublength; sweep them too on exact runs. */
+        if (exact_run) {
+          RelaxRange(costs + j, length_array + j, litlentable, ZOPFLI_MIN_MATCH,
+                     ZOPFLI_MAX_MATCH - 1, costs[j] + disttable[dist], dist << 9);
+        }
       }
-#if 0 //More speed, less compression.
-      else if (*(mend - 2) == ZOPFLI_MAX_MATCH){
-        unsigned dist = matches[numPairs - 1];
-        costs[j + ZOPFLI_MAX_MATCH] = costs[j] + disttable[dist] + litlentable[ZOPFLI_MAX_MATCH];
-        length_array[j + ZOPFLI_MAX_MATCH] = ZOPFLI_MAX_MATCH + (dist << 9);
-      }
-#endif
       else{
         float price = costs[j];
-        unsigned short* mp = matches;
+        const int npairs = numPairs >> 1;
+
+        /* Dist-symbol suffix-min: a match of length L at distance D implies all
+           sublengths at D are valid matches, so the relax range of each pair may
+           use the cheapest dist among pairs of >= length (disttable already
+           prices symbol + extra bits). Strict < keeps the later pair's dist on
+           price ties so same-symbol runs share one dist. */
+        float sufprice[256];
+        unsigned sufdist[256];
+        if (exact_run) {
+          float bp = 1e30f;
+          unsigned bd = 0;
+          for (int k = npairs - 1; k >= 0; k--) {
+            unsigned d = matches[2 * k + 1];
+            float dp = disttable[d];
+            if (dp < bp) { bp = dp; bd = d; }
+            sufprice[k] = bp; sufdist[k] = bd;
+          }
+        }
+        else {
+          for (int k = 0; k < npairs; k++) {
+            unsigned d = matches[2 * k + 1];
+            sufprice[k] = disttable[d]; sufdist[k] = d;
+          }
+        }
 
         unsigned curr = ZOPFLI_MIN_MATCH;
-        while (mp < mend){
-          unsigned len = *mp++;
-          unsigned dist = *mp++;
-          float price2 = price + disttable[dist];
-          dist <<=9;
-          RelaxRange(costs + j, length_array + j, litlentable, curr, len, price2, dist);
+        for (int k = 0; k < npairs; k++) {
+          unsigned len = matches[2 * k];
+          float price2 = price + sufprice[k];
+          RelaxRange(costs + j, length_array + j, litlentable, curr, len, price2, sufdist[k] << 9);
           if (len >= curr) curr = len + 1;
         }
       }
@@ -665,6 +684,12 @@ static void GetBestLengths(const ZopfliOptions* options, const unsigned char* in
         unsigned dist = matches[1];
         costs[j + ZOPFLI_MAX_MATCH] = costs[j] + disttable[dist] + litlentable[ZOPFLI_MAX_MATCH];
         length_array[j + ZOPFLI_MAX_MATCH] = ZOPFLI_MAX_MATCH + (dist << 9);
+        /* The first BT candidate has the smallest delta of any match, so this
+           dist is minimal for every sublength; sweep them too on exact runs. */
+        if (exact_run) {
+          RelaxRange(costs + j, length_array + j, litlentable, ZOPFLI_MIN_MATCH,
+                     ZOPFLI_MAX_MATCH - 1, costs[j] + disttable[dist], dist << 9);
+        }
       }
 #if 0 //More speed, less compression.
       else if (*(mend - 2) == ZOPFLI_MAX_MATCH){
@@ -677,14 +702,36 @@ static void GetBestLengths(const ZopfliOptions* options, const unsigned char* in
         if (*(mend - 2) == ZOPFLI_MAX_MATCH && i + ZOPFLI_MAX_MATCH < inend && in[i + ZOPFLI_MAX_MATCH] == in[i + ZOPFLI_MAX_MATCH - *(mend - 1)]){match_type = ML_MATCH; dist_258 = *(mend - 1);}
         else if (matches[1] == 1 && matches[0] > 3 && i + ZOPFLI_MAX_MATCH < inend) {match_type = RLE;}
         float price = costs[j];
-        unsigned short* mp = matches;
+        const int npairs = numPairs >> 1;
+
+        /* Dist-symbol suffix-min: a match of length L at distance D implies all
+           sublengths at D are valid matches, so the relax range of each pair may
+           use the cheapest dist among pairs of >= length (disttable already
+           prices symbol + extra bits). Strict < keeps the later pair's dist on
+           price ties so same-symbol runs share one dist. */
+        float sufprice[256];
+        unsigned sufdist[256];
+        if (exact_run) {
+          float bp = 1e30f;
+          unsigned bd = 0;
+          for (int k = npairs - 1; k >= 0; k--) {
+            unsigned d = matches[2 * k + 1];
+            float dp = disttable[d];
+            if (dp < bp) { bp = dp; bd = d; }
+            sufprice[k] = bp; sufdist[k] = bd;
+          }
+        }
+        else {
+          for (int k = 0; k < npairs; k++) {
+            unsigned d = matches[2 * k + 1];
+            sufprice[k] = disttable[d]; sufdist[k] = d;
+          }
+        }
 
         unsigned curr = ZOPFLI_MIN_MATCH;
-        while (mp < mend) {
-          unsigned len = *mp++;
-          unsigned dist = *mp++;
-          float price2 = price + disttable[dist];
-          dist <<=9;
+        for (int k = 0; k < npairs; k++) {
+          unsigned len = matches[2 * k];
+          float price2 = price + sufprice[k];
 
           /* Speed hack to not consider matches that do not seem promising. While
            * this may degrade compression by a tiny amount, this is acceptable as
@@ -697,7 +744,7 @@ static void GetBestLengths(const ZopfliOptions* options, const unsigned char* in
             curr = len + 1;
             continue;
           }
-          RelaxRange(costs + j, length_array + j, litlentable, curr, len, price2, dist);
+          RelaxRange(costs + j, length_array + j, litlentable, curr, len, price2, sufdist[k] << 9);
           if (len >= curr) curr = len + 1;
         }
       }
@@ -943,7 +990,7 @@ static void LZ77OptimalRun(const ZopfliOptions* options, const unsigned char* in
   }
   else{
     if(storeincache == 2){
-      GetBestLengths2(in, instart, inend, costcontext, length_array, c);
+      GetBestLengths2(in, instart, inend, costcontext, length_array, c, exact_run);
     }
     else{
         GetBestLengths(options, in, instart, inend, costcontext, length_array, storeincache, c, mfinexport, exact_run);
