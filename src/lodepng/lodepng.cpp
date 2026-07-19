@@ -1140,6 +1140,21 @@ static int color_tree_inc(ColorTree* tree,
   return ++(tree->index);
 }
 
+/*Caller-owned palette-order dedup set (see LodePNGPaletteSettings.dedup).
+Owned by the encode trial loop instead of a file-scope static so that
+concurrent encodes cannot race and cleanup is unconditional.*/
+void* lodepng_palette_dedup_new(void) {
+  ColorTree* tree = (ColorTree*)lodepng_malloc(sizeof(ColorTree));
+  if(tree) color_tree_init(tree);
+  return tree;
+}
+
+void lodepng_palette_dedup_free(void* dedup) {
+  if(!dedup) return;
+  color_tree_cleanup((ColorTree*)dedup);
+  free(dedup);
+}
+
 #ifdef LODEPNG_COMPILE_ENCODER
 static int color_tree_has(ColorTree* tree, unsigned char r, unsigned char g, unsigned char b, unsigned char a) {
   return color_tree_get(tree, r, g, b, a) >= 0;
@@ -4201,14 +4216,19 @@ static unsigned filter(unsigned char* out, const unsigned char* in, unsigned w, 
     unsigned char* attempt[5]; /*five filtering attempts, one for each filter type*/
     size_t smallest;
     unsigned type, bestType = 0;
-    unsigned char count[65536];
+    /*Generation-counter array: a slot is "seen" iff it holds the current
+    generation id, so no per-attempt 64KB memset or 64K scan is needed.*/
+    uint32_t* count = (uint32_t*)lodepng_malloc(65536 * sizeof(uint32_t));
+    uint32_t gen = 0;
+    if(!count) error = 83; /*alloc fail*/
+    else memset(count, 0, 65536 * sizeof(uint32_t));
 
     for(type = 0; type != 5; ++type) {
       attempt[type] = (unsigned char*)lodepng_malloc(linebytes);
       if(!attempt[type]) error = 83; /*alloc fail*/
     }
 
-    for(y = 0; y != h; ++y) {
+    for(y = 0; y != h && !error; ++y) {
       memcpy(rem, &in2[y * linebytes], linebytes * clean);
       /*try the 5 filter types*/
       for(type = 0; type != 5; ++type) {
@@ -4219,11 +4239,21 @@ static unsigned filter(unsigned char* out, const unsigned char* in, unsigned w, 
         } else {
           filterScanline(attempt[type], &in[y * linebytes], prevline, linebytes, bytewidth, type);
         }
-        memset(count, 0, 65536);
-        for(x = 1; x != linebytes; ++x) count[(attempt[type][x - 1] << 8) + attempt[type][x]] = 1;
-        count[type] = 1; /*the filter type itself is part of the scanline*/
-        for(x = 0; x != 65536; ++x) {
-          if(count[x] != 0) ++sum;
+        if(++gen == 0) { /*generation id wrapped: reset the slots once*/
+          memset(count, 0, 65536 * sizeof(uint32_t));
+          gen = 1;
+        }
+        for(x = 1; x != linebytes; ++x) {
+          uint32_t idx = (attempt[type][x - 1] << 8) + attempt[type][x];
+          if(count[idx] != gen) {
+            count[idx] = gen;
+            ++sum;
+          }
+        }
+        /*the filter type itself is part of the scanline*/
+        if(count[type] != gen) {
+          count[type] = gen;
+          ++sum;
         }
         /*check if this is smallest sum (or if type == 0 it's the first case so always store the values)*/
         if(type == 0 || sum < smallest) {
@@ -4247,6 +4277,7 @@ static unsigned filter(unsigned char* out, const unsigned char* in, unsigned w, 
     }
 
     for(type = 0; type != 5; ++type) free(attempt[type]);
+    free(count);
   } else if(strategy == LFS_ENTROPY) {
     unsigned char* attempt[5]; /*five filtering attempts, one for each filter type*/
     float smallest = 0;
@@ -4343,21 +4374,28 @@ static unsigned filter(unsigned char* out, const unsigned char* in, unsigned w, 
     memcpy(population, settings->predefined_filters, h * population_size);
     /* for very small images, try every combination instead of genetic algorithm */
     if(strategy == LFS_GENETIC && h * flog2(5) < flog2(population_size * settings->ga.number_of_stagnations)) {
-      i = h;
+      /*The enumeration counter/candidate lives in population[h..2h), the best
+      genome found so far in population[0..h) (materialized by the final choice
+      below through ranking[0] = 0).*/
       for(i = 0; i < h; ++i) population[h + i] = 0;
+      i = 0;
       while(i + 1 > 0 && signaled.load() <= 0) {
+        /*apply the candidate's per-row filters to out, like the GA evaluation*/
         prevline = 0;
-        if(clean) {
-          memcpy(linebuf, &in[y * linebytes], linebytes);
-          filterScanline2(linebuf, prevline, linebytes, type);
-          filterScanline(&out[y * (linebytes + 1) + 1], linebuf, prevline, linebytes, bytewidth, type);
-          memcpy(prevlinebuf, linebuf, linebytes);
-          prevline = prevlinebuf;
-        } else {
-          filterScanline(&out[y * (linebytes + 1) + 1], &in[y * linebytes], prevline, linebytes, bytewidth, type);
-          prevline = &in[y * linebytes];
+        for(y = 0; y < h; ++y) {
+          type = population[h + y];
+          out[y * (linebytes + 1)] = type;
+          if(clean) {
+            memcpy(linebuf, &in[y * linebytes], linebytes);
+            filterScanline2(linebuf, prevline, linebytes, type);
+            filterScanline(&out[y * (linebytes + 1) + 1], linebuf, prevline, linebytes, bytewidth, type);
+            memcpy(prevlinebuf, linebuf, linebytes);
+            prevline = prevlinebuf;
+          } else {
+            filterScanline(&out[y * (linebytes + 1) + 1], &in[y * linebytes], prevline, linebytes, bytewidth, type);
+            prevline = &in[y * linebytes];
+          }
         }
-        size[0] = 0;
         TUNE
         stream.next_in = (z_const unsigned char *)out;
         stream.avail_in = h * (linebytes + 1);
@@ -4369,9 +4407,10 @@ static unsigned filter(unsigned char* out, const unsigned char* in, unsigned w, 
         size[0] = stream.total_out;
         deflateReset(&stream);
         if(size[0] < best_size) {
-          memcpy(&population[h], population, h);
+          memcpy(population, &population[h], h);
           best_size = size[0];
         }
+        /*advance to the next of the 5^h combinations; i wraps around when done*/
         for(i = h - 1 ; i + 1 > 0 ; --i) {
           if(++population[h + i] < 5) break;
           else population[h + i] = 0;
@@ -4696,7 +4735,6 @@ static unsigned addUnknownChunks(ucvector* out, unsigned char* data, size_t data
 }
 #endif /*LODEPNG_COMPILE_ANCILLARY_CHUNKS*/
 
-static ColorTree ct;
 static unsigned lodepng_encode(unsigned char** out, size_t* outsize,
                                const unsigned char* image, unsigned w, unsigned h,
                                LodePNGState* state, LodePNGPaletteSettings palset) {
@@ -4741,19 +4779,15 @@ static unsigned lodepng_encode(unsigned char** out, size_t* outsize,
     state->error = auto_choose_color(&info.color, &stats, state->div);
     if(state->error) goto cleanup;
     if(info.color.colortype == LCT_PALETTE && palset.order != LPOS_NONE) {
-      if(palset._first & 1) {
-        color_tree_init(&ct);
-      }
       optimize_palette(&info.color, (uint32_t*)image, w, h, palset.priority, palset.direction,
                        palset.trans, palset.order);
 
-      unsigned crc = crc32(0, info.color.palette, info.color.palettesize);
-      /* error is set to 96 if color_tree_inc returns true, otherwise proceed */
-      if(color_tree_inc(&ct, crc & 0xFF, crc & 0xFF00, crc & 0xFF0000, crc & 0xFF000000)) {
-        state->error = 96; goto cleanup;
-      }
-      if(palset._first & 2) {
-        color_tree_cleanup(&ct);
+      if(palset.dedup) {
+        unsigned crc = crc32(0, info.color.palette, info.color.palettesize);
+        /* error is set to 96 if this palette order was already tried */
+        if(color_tree_inc((ColorTree*)palset.dedup, crc & 0xFF, crc & 0xFF00, crc & 0xFF0000, crc & 0xFF000000)) {
+          state->error = 96; goto cleanup;
+        }
       }
     }
     lodepng_color_mode_init(&state->out_mode);

@@ -31,6 +31,8 @@
 #include "zopfli/deflate.h"
 #include "main.h"
 #include "lodepng/lodepng.h"
+#include "support.h"
+#include "zlib/zlib.h"
 
 struct ZopfliPNGOptions {
   ZopfliPNGOptions();
@@ -45,6 +47,10 @@ struct ZopfliPNGOptions {
 
   // remove PNG chunks
   bool strip;
+
+  // Keep the exact color mode (type, depth, palette order) of the input.
+  // Required for APNG: fdAT frames are raw scanlines in the original mode.
+  bool keep_color;
 
   //Use per block multithreading
   unsigned multithreading;
@@ -65,6 +71,7 @@ ZopfliPNGOptions::ZopfliPNGOptions()
 : lossy_transparent(true)
 , lossy_8bit(false)
 , strip(false)
+, keep_color(false)
 {
 }
 
@@ -391,23 +398,50 @@ static unsigned TryOptimize(unsigned char* image, size_t imagesize, unsigned w, 
   } else if (best_filter == 14) {
     state.encoder.predefined_filters = &filters[0];
   }
+  if (png_options->keep_color && best_filter != 6) {
+    // APNG: fdAT frames are raw scanlines in the original color mode, so the
+    // IHDR color type/bit depth and palette order must not change.
+    state.encoder.auto_convert = 0;
+    lodepng_color_mode_copy(&state.info_png.color, &inputstate.info_png.color);
+  }
 
   LodePNGPaletteSettings p;
   p.order = LPOS_NONE;
+  p.dedup = 0;
   state.div = png_options->Mode == 2 ? 6 : png_options->Mode < 8 ? 3 : 2;
   unsigned error = lodepng::encode(*out, image, imagesize, w, h, state, p);
   LodePNGColorMode ref_color;
 
   // No need for palette sort or compressing without palette when reusing color.
-  if (best_filter == 6 || error){
+  if (best_filter == 6 || png_options->keep_color || error){
     return error;
   }
   lodepng_color_mode_init(&ref_color);
   lodepng_color_mode_copy(&ref_color, &state.out_mode);
 
+  // Default path (no --pal_sort): for palette images with transparency, try one
+  // extra encode with the transparent-first sorted palette; it frequently beats
+  // the unsorted order (see the TODO below) at the cost of a single encode.
+  if (!palette_filter && state.out_mode.colortype == LCT_PALETTE && state.out_mode.palettesize > 1
+      && lodepng_has_palette_alpha(&state.out_mode)) {
+    std::vector<unsigned char> out2;
+    p.order = (LodePNGPaletteOrderStrategy)3;
+    p.priority = (LodePNGPalettePriorityStrategy)0;
+    p.trans = (LodePNGPaletteTransparencyStrategy)0;
+    p.direction = (LodePNGPaletteDirectionStrategy)1;
+    lodepng_color_mode_cleanup(&state.out_mode);
+    lodepng::encode(out2, image, imagesize, w, h, state, p);
+    if (out2.size() < out->size() && !state.note){
+      out->swap(out2);
+    }
+  }
+
   // Try different ways to sort palette
   if (!error && state.out_mode.colortype == LCT_PALETTE && palette_filter && state.out_mode.palettesize > 1) {
-    p._first = 1;
+    /* Trial-local palette-order dedup set; freed unconditionally at loop exit
+       (the old file-static leaked on duplicate-detected or truncated loops and
+       raced under concurrent --mt-file encodes). */
+    p.dedup = lodepng_palette_dedup_new();
     std::vector<unsigned char> out2;
     unsigned tries = 0;
 
@@ -429,9 +463,7 @@ static unsigned TryOptimize(unsigned char* image, size_t imagesize, unsigned w, 
             p.direction = (LodePNGPaletteDirectionStrategy)k1;
 
             lodepng_color_mode_cleanup(&state.out_mode);
-            p._first += ((tries + 1) == palette_filter) << 1;
             lodepng::encode(out2, image, imagesize, w, h, state, p);
-            p._first = 0;
 
             if (out2.size() < out->size() && !state.note){
               out->swap(out2);
@@ -444,6 +476,8 @@ static unsigned TryOptimize(unsigned char* image, size_t imagesize, unsigned w, 
         }
       }
     }
+    lodepng_palette_dedup_free(p.dedup);
+    p.dedup = 0;
   }
 
   // For very small output, also try without palette, it may be smaller thanks
@@ -489,6 +523,162 @@ static unsigned TryOptimize(unsigned char* image, size_t imagesize, unsigned w, 
     lodepng_color_mode_cleanup(&state.out_mode);
   }
   return error;
+}
+
+// Returns true if the PNG stream contains a chunk of the given type.
+static bool HasChunk(const std::vector<unsigned char>& png, const char* name) {
+  if (png.size() < 8) return false;
+  const unsigned char* chunk = &png[8];
+  const unsigned char* end = &png[0] + png.size();
+  while (chunk < end && end - chunk >= 8) {
+    if (lodepng_chunk_type_equals(chunk, name)) return true;
+    if (lodepng_chunk_type_equals(chunk, "IEND")) break;
+    chunk = lodepng_chunk_next_const(chunk, end);
+  }
+  return false;
+}
+
+// ---- Embedded-stream recompression (iCCP / zTXt / iTXt / tEXt) ----
+
+// Compress with zopfli and wrap in a zlib container (header + adler32).
+static void ZopfliZlib(const ZopfliPNGOptions* png_options, const unsigned char* in, size_t insize, std::vector<unsigned char>& out) {
+  unsigned char* deflated = 0;
+  size_t deflatesize = 0;
+  unsigned char bp = 0;
+  ZopfliOptions options;
+  ZopfliInitOptions(&options, png_options->Mode, 0, 0, png_options->iterations, png_options->stagnations, png_options->ultra);
+  ZopfliDeflate(&options, 1, in, insize, &bp, &deflated, &deflatesize);
+
+  out.clear();
+  out.reserve(deflatesize + 6);
+  unsigned CMFFLG = 256 * 120 + 64 * 3; /*CM 8, CINFO 7, FLEVEL 3, FDICT 0*/
+  CMFFLG += 31 - CMFFLG % 31;
+  out.push_back(CMFFLG >> 8);
+  out.push_back(CMFFLG & 255);
+  out.insert(out.end(), deflated, deflated + deflatesize);
+  unsigned ADLER = adler32(1, in, (unsigned)insize);
+  out.push_back((ADLER >> 24) & 255);
+  out.push_back((ADLER >> 16) & 255);
+  out.push_back((ADLER >> 8) & 255);
+  out.push_back(ADLER & 255);
+  free(deflated);
+}
+
+// Inflate a zlib stream, verifying the header and adler32 checksum.
+// Returns 0 on success.
+static unsigned InflateZlib(const unsigned char* in, size_t insize, std::vector<unsigned char>& out) {
+  if (insize < 6) return 1;
+  if ((in[0] * 256 + in[1]) % 31 != 0) return 1;      /*FCHECK*/
+  if ((in[0] & 15) != 8 || ((in[0] >> 4) & 15) > 7) return 1; /*CM/CINFO*/
+  if ((in[1] >> 5) & 1) return 1;                     /*FDICT*/
+  unsigned char* buf = 0;
+  size_t bufsize = 0;
+  if (lodepng_inflate(&buf, &bufsize, in + 2, insize - 2)) {
+    free(buf);
+    return 1;
+  }
+  unsigned ADLER = (in[insize - 4] << 24) | (in[insize - 3] << 16) | (in[insize - 2] << 8) | in[insize - 1];
+  if (adler32(1, buf, (unsigned)bufsize) != ADLER) {
+    free(buf);
+    return 1;
+  }
+  out.assign(buf, buf + bufsize);
+  free(buf);
+  return 0;
+}
+
+// Assemble a full chunk (length + type + data + CRC).
+static void BuildChunk(std::vector<unsigned char>& chunk, const char* type, const std::vector<unsigned char>& data) {
+  size_t len = data.size();
+  chunk.clear();
+  chunk.reserve(len + 12);
+  chunk.push_back((len >> 24) & 255);
+  chunk.push_back((len >> 16) & 255);
+  chunk.push_back((len >> 8) & 255);
+  chunk.push_back(len & 255);
+  chunk.insert(chunk.end(), type, type + 4);
+  chunk.insert(chunk.end(), data.begin(), data.end());
+  unsigned c = crc32(0, &chunk[4], (unsigned)(len + 4));
+  chunk.push_back((c >> 24) & 255);
+  chunk.push_back((c >> 16) & 255);
+  chunk.push_back((c >> 8) & 255);
+  chunk.push_back(c & 255);
+}
+
+// Recompress the zlib stream at data[zlib_off..datasize) of a chunk. The bytes
+// before zlib_off (keyword etc.) are kept as-is. Replaces the chunk only if the
+// recompressed version round-trips exactly and the chunk gets smaller.
+static void RecompressChunkTail(std::vector<unsigned char>& chunk, const char* type, const unsigned char* data, size_t datasize, size_t zlib_off, const ZopfliPNGOptions* png_options) {
+  std::vector<unsigned char> raw;
+  if (InflateZlib(data + zlib_off, datasize - zlib_off, raw)) return;
+  std::vector<unsigned char> newzlib;
+  ZopfliZlib(png_options, raw.empty() ? (const unsigned char*)"" : &raw[0], raw.size(), newzlib);
+  if (newzlib.size() >= datasize - zlib_off) return;
+  // Round-trip verification: the new stream must decompress to the same bytes.
+  std::vector<unsigned char> check;
+  if (InflateZlib(&newzlib[0], newzlib.size(), check) || check != raw) return;
+  std::vector<unsigned char> newdata(data, data + zlib_off);
+  newdata.insert(newdata.end(), newzlib.begin(), newzlib.end());
+  BuildChunk(chunk, type, newdata);
+}
+
+// Rewrites compressed ancillary chunks (iCCP, zTXt, iTXt) with zopfli and
+// converts large tEXt chunks to zTXt, whenever that makes the file smaller.
+static void RecompressChunks(std::vector<std::vector<unsigned char> > chunks[3], const ZopfliPNGOptions* png_options) {
+  for (int loc = 0; loc < 3; loc++) {
+    for (size_t i = 0; i < chunks[loc].size(); i++) {
+      std::vector<unsigned char>& chunk = chunks[loc][i];
+      if (chunk.size() < 12 || lodepng_chunk_length(&chunk[0]) + 12 != chunk.size()) continue;
+      const unsigned char* data = &chunk[8];
+      size_t datasize = chunk.size() - 12;
+
+      if (lodepng_chunk_type_equals(&chunk[0], "iCCP") || lodepng_chunk_type_equals(&chunk[0], "zTXt")) {
+        // layout: keyword, NUL, compression method (0), zlib stream
+        size_t nul = 0;
+        while (nul < datasize && data[nul]) nul++;
+        if (!nul || nul > 79 || nul + 2 >= datasize || data[nul + 1] != 0) continue;
+        char type[5];
+        lodepng_chunk_type(type, &chunk[0]);
+        RecompressChunkTail(chunk, type, data, datasize, nul + 2, png_options);
+      } else if (lodepng_chunk_type_equals(&chunk[0], "iTXt")) {
+        // layout: keyword NUL compflag compmethod language NUL translated NUL text
+        size_t nul = 0;
+        while (nul < datasize && data[nul]) nul++;
+        if (!nul || nul > 79 || nul + 3 >= datasize) continue;
+        if (data[nul + 1] != 1 || data[nul + 2] != 0) continue; /*only compressed iTXt*/
+        size_t p = nul + 3;
+        while (p < datasize && data[p]) p++; /*language tag*/
+        if (p >= datasize) continue;
+        p++;
+        while (p < datasize && data[p]) p++; /*translated keyword*/
+        if (p >= datasize) continue;
+        p++;
+        if (p >= datasize) continue;
+        RecompressChunkTail(chunk, "iTXt", data, datasize, p, png_options);
+      } else if (lodepng_chunk_type_equals(&chunk[0], "tEXt")) {
+        // layout: keyword, NUL, text. Convert to zTXt when smaller.
+        size_t nul = 0;
+        while (nul < datasize && data[nul]) nul++;
+        if (!nul || nul > 79 || nul >= datasize) continue;
+        size_t textlen = datasize - nul - 1;
+        if (textlen <= 100) continue;
+        std::vector<unsigned char> zlibdata;
+        ZopfliZlib(png_options, data + nul + 1, textlen, zlibdata);
+        // zTXt data = keyword + NUL + method byte + zlib stream (one byte more
+        // of header than tEXt), so it must beat the raw text by 2+ bytes.
+        if (nul + 2 + zlibdata.size() >= datasize) continue;
+        std::vector<unsigned char> check;
+        if (InflateZlib(&zlibdata[0], zlibdata.size(), check)) continue;
+        if (check.size() != textlen || memcmp(check.empty() ? (const unsigned char*)"" : &check[0], data + nul + 1, textlen)) continue;
+        std::vector<unsigned char> newdata(data, data + nul + 1);
+        newdata.push_back(0); /*compression method*/
+        newdata.insert(newdata.end(), zlibdata.begin(), zlibdata.end());
+        std::vector<unsigned char> newchunk;
+        BuildChunk(newchunk, "zTXt", newdata);
+        if (newchunk.size() < chunk.size()) chunk.swap(newchunk);
+      }
+    }
+  }
 }
 
 static unsigned ZopfliPNGOptimize(const char * Infile, const std::vector<unsigned char>& origpng, const ZopfliPNGOptions& png_options, std::vector<unsigned char>* resultpng, int best_filter,
@@ -537,6 +727,7 @@ static unsigned ZopfliPNGOptimize(const char * Infile, const std::vector<unsigne
     std::vector<std::string> names[3];
     std::vector<std::vector<unsigned char> > chunks[3];
     lodepng::getChunks(names, chunks, origpng);
+    RecompressChunks(chunks, &png_options);
     lodepng::insertChunks(*resultpng, chunks);
   }
   return 0;
@@ -565,6 +756,16 @@ int Zopflipng(bool strip, const char * Infile, bool strict, unsigned Mode, int f
     fprintf(stderr, "Could not load PNG %s\n", Infile);
     return -1;
   }
+  /* APNG: fdAT frames are raw filtered scanlines in the ORIGINAL color mode and
+     may composite over frame 0, so the color type/bit depth/palette must not be
+     converted and fully transparent pixels of the default image must not be
+     altered. When stripping, acTL/fcTL/fdAT are removed entirely (getChunks
+     output is only reinserted when not stripping), so the result is a plain
+     still PNG and needs no protection. */
+  if (!strip && HasChunk(origpng, "acTL")) {
+    png_options.keep_color = true;
+    png_options.lossy_transparent = false;
+  }
   if (filter == 6 || filter == 14) {
     lodepng::getFilterTypes(filters, origpng);
     if(!filters.size()){
@@ -587,9 +788,14 @@ int Zopflipng(bool strip, const char * Infile, bool strict, unsigned Mode, int f
   std::vector<unsigned char> resultpng;
   if (ZopfliPNGOptimize(Infile, origpng, png_options, &resultpng, filter, filters, palette_filter, filter_bank, filter_index)) {return -1;}
   if (resultpng.size() >= origpng.size()) {return 1;}
-  if (lodepng::save_file(resultpng, Infile) != 0) {
-    fprintf(stderr, "Failed to write to file %s\n", Infile);
+  /* Write to a temp file and rename over the input (as the gzip path does) so
+     an interrupted write cannot destroy the original. */
+  std::string tmpname = std::string(Infile) + ".tmp";
+  if (lodepng::save_file(resultpng, tmpname.c_str()) != 0) {
+    fprintf(stderr, "Failed to write to file %s\n", tmpname.c_str());
+    remove(tmpname.c_str());
     return -1;
   }
+  RenameAndReplace(tmpname.c_str(), Infile);
   return 0;
 }
