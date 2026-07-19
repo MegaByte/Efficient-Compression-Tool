@@ -26,6 +26,10 @@
 #include <unordered_set>
 #include <vector>
 #include <string>
+#ifndef NOMULTI
+#include <atomic>
+#include <thread>
+#endif
 
 #include "lodepng/lodepng_util.h"
 #include "zopfli/deflate.h"
@@ -681,8 +685,13 @@ static void RecompressChunks(std::vector<std::vector<unsigned char> > chunks[3],
   }
 }
 
-static unsigned ZopfliPNGOptimize(const char * Infile, const std::vector<unsigned char>& origpng, const ZopfliPNGOptions& png_options, std::vector<unsigned char>* resultpng, int best_filter,
-                                  const std::vector<unsigned char>& filters, unsigned palette_filter, std::vector<unsigned char>& filter_bank, int filter_index) {
+/* Decode + encode one strategy trial from in-memory PNG bytes. Pure with
+   respect to shared state: fills *new_filters with the encode's per-row filter
+   types and *out_h with the image height, but touches neither the filter bank
+   nor the ancillary chunks, so concurrent calls only share the (const) input
+   buffer. */
+static unsigned ZopfliPNGOptimizeCore(const char * Infile, const std::vector<unsigned char>& origpng, const ZopfliPNGOptions& png_options, std::vector<unsigned char>* resultpng, int best_filter,
+                                      const std::vector<unsigned char>& filters, unsigned palette_filter, std::vector<unsigned char>* new_filters, unsigned* out_h) {
   unsigned char* image = 0;
   size_t imagesize = 0;
   unsigned w, h;
@@ -715,13 +724,23 @@ static unsigned ZopfliPNGOptimize(const char * Infile, const std::vector<unsigne
     return error;
   }
 
+  lodepng::getFilterTypes(*new_filters, temp);
+  *out_h = h;
+  (*resultpng).swap(temp);  // Store best result so far in the output.
+  return 0;
+}
+
+static unsigned ZopfliPNGOptimize(const char * Infile, const std::vector<unsigned char>& origpng, const ZopfliPNGOptions& png_options, std::vector<unsigned char>* resultpng, int best_filter,
+                                  const std::vector<unsigned char>& filters, unsigned palette_filter, std::vector<unsigned char>& filter_bank, int filter_index) {
   std::vector<unsigned char> new_filters;
-  lodepng::getFilterTypes(new_filters, temp);
+  unsigned h;
+  unsigned error = ZopfliPNGOptimizeCore(Infile, origpng, png_options, resultpng, best_filter, filters, palette_filter, &new_filters, &h);
+  if (error) return error;
+
   if (filter_bank.size() < (filter_index + 1) * h) filter_bank.resize((filter_index + 1) * h);
   if (new_filters.size() == h) {
     std::copy(new_filters.begin(), new_filters.end(), filter_bank.begin() + filter_index * h);
   }
-  (*resultpng).swap(temp);  // Store best result so far in the output.
 
   if (!png_options.strip) {
     std::vector<std::string> names[3];
@@ -799,3 +818,143 @@ int Zopflipng(bool strip, const char * Infile, bool strict, unsigned Mode, int f
   RenameAndReplace(tmpname.c_str(), Infile);
   return 0;
 }
+
+#ifndef NOMULTI
+/* Run a batch of --allfilters strategy trials concurrently. Unlike the
+   sequential ladder (one Zopflipng() call per strategy, each reloading and
+   possibly rewriting the file), every trial here decodes the same in-memory
+   copy of the input, the smallest result wins (ties: earliest strategy in
+   trial_filters order), and the file is written at most once at the end.
+   filter_bank slot first_filter_index + i always receives trial i's filter
+   vector, regardless of completion order. Returns -1 on error (input unusable
+   or the first trial failed, matching the sequential ladder which only checks
+   the first call), 0 if the file was replaced, 1 if no trial beat the input. */
+int ZopflipngBatch(bool strip, const char * Infile, bool strict, unsigned Mode, const int* trial_filters, unsigned n_trials, unsigned threads, unsigned multithreading, unsigned quiet,
+                   unsigned iterations, unsigned stagnations, unsigned ultra, std::vector<unsigned char>& filter_bank, int first_filter_index) {
+  std::vector<unsigned char> origpng;
+  if (lodepng::load_file(origpng, Infile)) {
+    fprintf(stderr, "Could not load PNG %s\n", Infile);
+    return -1;
+  }
+  bool apng = !strip && HasChunk(origpng, "acTL");
+  const std::vector<unsigned char> no_filters;
+  std::vector<unsigned char> disk_filters;
+  bool need_disk_filters = false;
+  for (unsigned i = 0; i < n_trials; i++) {
+    if ((((unsigned)trial_filters[i]) & 0xFF) == 6) need_disk_filters = true;
+  }
+  if (need_disk_filters) {
+    lodepng::getFilterTypes(disk_filters, origpng);
+    if (!disk_filters.size()) {
+      fprintf(stderr, "%s: Could not load PNG filters\n", Infile);
+      return -1;
+    }
+  }
+
+  struct Trial {
+    std::vector<unsigned char> result;
+    std::vector<unsigned char> new_filters;
+    unsigned h = 0;
+    unsigned error = 1;
+  };
+  std::vector<Trial> trials(n_trials);
+
+  /* Schedule the brute-force strategies (9, 10) first: they dominate wall
+     time, so starting them last would serialize the tail. The result and the
+     bank layout are indexed by canonical position i, so the schedule order
+     never affects the output. */
+  std::vector<unsigned> order;
+  order.reserve(n_trials);
+  for (unsigned i = 0; i < n_trials; i++) {
+    unsigned f = ((unsigned)trial_filters[i]) & 0xFF;
+    if (f == 9 || f == 10) order.push_back(i);
+  }
+  for (unsigned i = 0; i < n_trials; i++) {
+    unsigned f = ((unsigned)trial_filters[i]) & 0xFF;
+    if (f != 9 && f != 10) order.push_back(i);
+  }
+
+  if (threads > n_trials) threads = n_trials;
+  /* Trials are already one-per-thread; composing --mt-deflate's per-block
+     threads on top would oversubscribe. Only honor it with a 1-thread pool. */
+  unsigned trial_mt = threads > 1 ? 0 : multithreading;
+  std::atomic<unsigned> next(0);
+  auto worker = [&]() {
+    for (;;) {
+      unsigned k = next.fetch_add(1);
+      if (k >= n_trials) break;
+      unsigned i = order[k];
+      unsigned palette_filter = ((unsigned)trial_filters[i]) >> 8;
+      int filter = trial_filters[i] & 0xFF;
+      ZopfliPNGOptions png_options;
+      png_options.Mode = Mode;
+      png_options.multithreading = trial_mt;
+      png_options.quiet = quiet;
+      png_options.lossy_transparent = !strict && filter != 6 && !apng;
+      png_options.strip = strip;
+      png_options.iterations = iterations;
+      png_options.stagnations = stagnations;
+      png_options.ultra = ultra;
+      if (apng) png_options.keep_color = true;
+      trials[i].error = ZopfliPNGOptimizeCore(Infile, origpng, png_options, &trials[i].result, filter,
+                                              filter == 6 ? disk_filters : no_filters, palette_filter, &trials[i].new_filters, &trials[i].h);
+    }
+  };
+  if (threads > 1) {
+    std::vector<std::thread> pool;
+    for (unsigned t = 0; t < threads; t++) pool.emplace_back(worker);
+    for (auto& t : pool) t.join();
+  } else {
+    worker();
+  }
+
+  /* The sequential ladder only propagates an error from its first call. */
+  if (trials[0].error) return -1;
+
+  unsigned h = trials[0].h;
+  if (filter_bank.size() < (first_filter_index + n_trials) * h) filter_bank.resize((first_filter_index + n_trials) * h);
+  for (unsigned i = 0; i < n_trials; i++) {
+    if (!trials[i].error && trials[i].new_filters.size() == h) {
+      std::copy(trials[i].new_filters.begin(), trials[i].new_filters.end(), filter_bank.begin() + (first_filter_index + i) * h);
+    }
+  }
+
+  unsigned best = 0;
+  for (unsigned i = 1; i < n_trials; i++) {
+    if (!trials[i].error && trials[i].result.size() < trials[best].result.size()) best = i;
+  }
+  std::vector<unsigned char> resultpng;
+  resultpng.swap(trials[best].result);
+
+  /* The recompressed ancillary chunks are identical for every trial (they only
+     depend on the input and the effort settings), so unlike the sequential
+     ladder they are computed once, after the IDAT winner is known. Since every
+     trial gets the same constant added, the best-of choice is unaffected. */
+  if (!strip) {
+    ZopfliPNGOptions png_options;
+    png_options.Mode = Mode;
+    /* Runs on the main thread after the pool has been joined, so the original
+       --mt-deflate setting applies, as in the sequential ladder. */
+    png_options.multithreading = multithreading;
+    png_options.quiet = quiet;
+    png_options.iterations = iterations;
+    png_options.stagnations = stagnations;
+    png_options.ultra = ultra;
+    std::vector<std::string> names[3];
+    std::vector<std::vector<unsigned char> > chunks[3];
+    lodepng::getChunks(names, chunks, origpng);
+    RecompressChunks(chunks, &png_options);
+    lodepng::insertChunks(resultpng, chunks);
+  }
+
+  if (resultpng.size() >= origpng.size()) return 1;
+  std::string tmpname = std::string(Infile) + ".tmp";
+  if (lodepng::save_file(resultpng, tmpname.c_str()) != 0) {
+    fprintf(stderr, "Failed to write to file %s\n", tmpname.c_str());
+    remove(tmpname.c_str());
+    return -1;
+  }
+  RenameAndReplace(tmpname.c_str(), Infile);
+  return 0;
+}
+#endif

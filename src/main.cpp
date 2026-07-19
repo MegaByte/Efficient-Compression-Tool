@@ -228,6 +228,41 @@ static unsigned char OptimizePNG(const char * Infile, const ECTOptions& Options)
     }
     if (mode != 1){
         if (Options.Allfilters){
+            //Canonical strategy order of the --allfilters ladder; 9 and 10
+            //(brute force) only run for --allfilters-b. The GA (14) is not a
+            //batch trial: it must run last, seeded with the populated
+            //filter_bank and the intermediate best already on disk.
+            static const unsigned char all_strategies[] = {6, 0, 5, 1, 2, 3, 4, 7, 8, 11, 12, 13, 9, 10};
+            unsigned n_trials = Options.Allfiltersbrute ? 14 : 12;
+#ifndef NOMULTI
+            unsigned pool = Options.FileMultithreading ? Options.FileMultithreading : std::thread::hardware_concurrency();
+            if (pool > n_trials) pool = n_trials;
+            if (pool > 1) {
+                //Parallel batch: every trial decodes the same in-memory input
+                //(instead of chaining through the on-disk file) and the file
+                //is written once with the smallest result. Trial deflate runs
+                //single-threaded; --mt-deflate only applies when the pool
+                //collapses to one thread (then the sequential ladder below
+                //preserves today's behavior exactly).
+                int packed[sizeof(all_strategies)];
+                for (unsigned k = 0; k < n_trials; k++){
+                    packed[k] = all_strategies[k] + Options.palette_sort;
+                }
+                x = ZopflipngBatch(Options.strip, Infile, Options.Strict, _mode, packed, n_trials, pool, Options.DeflateMultithreading, quiet, Options.Iterations, Options.Stagnations, Options.Ultra, filter_bank, attempt + 1);
+                if(x < 0){
+                    return 1;
+                }
+                attempt += n_trials;
+                if (Options.Allfiltersbrute || Options.Genetic){
+                    Zopflipng(Options.strip, Infile, Options.Strict, _mode, 14 + Options.palette_sort, Options.DeflateMultithreading, quiet, Options.Iterations, Options.Stagnations, Options.Ultra, filter_bank, ++attempt);
+                }
+                if(Options.strip && x){
+                    Optipng(0, Infile, false, 0);
+                }
+                return 0;
+            }
+#endif
+            (void)all_strategies; (void)n_trials;
             x = Zopflipng(Options.strip, Infile, Options.Strict, _mode, 6 + Options.palette_sort, Options.DeflateMultithreading, quiet, Options.Iterations, Options.Stagnations, Options.Ultra, filter_bank, ++attempt);
             if(x < 0){
                 return 1;
