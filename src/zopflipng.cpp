@@ -580,24 +580,50 @@ static void ZopfliZlib(const ZopfliPNGOptions* png_options, const unsigned char*
 
 // Inflate a zlib stream, verifying the header and adler32 checksum.
 // Returns 0 on success.
+/* Ancillary chunks come from untrusted files, so cap the expansion: an iCCP
+   that inflates to gigabytes would otherwise be decompressed in full just to
+   decide whether it is worth recompressing. */
+static const size_t kMaxChunkInflate = 64u << 20;
+
+/* Streaming zlib inflate that stops as soon as the output would exceed the
+   cap, so a hostile chunk cannot force a large allocation before we notice.
+   (Inflating first and checking the size afterwards still let a 500KB iCCP
+   drive peak RSS past 500MB.) */
 static unsigned InflateZlib(const unsigned char* in, size_t insize, std::vector<unsigned char>& out) {
   if (insize < 6) return 1;
   if ((in[0] * 256 + in[1]) % 31 != 0) return 1;      /*FCHECK*/
   if ((in[0] & 15) != 8 || ((in[0] >> 4) & 15) > 7) return 1; /*CM/CINFO*/
   if ((in[1] >> 5) & 1) return 1;                     /*FDICT*/
-  unsigned char* buf = 0;
-  size_t bufsize = 0;
-  if (lodepng_inflate(&buf, &bufsize, in + 2, insize - 2)) {
-    free(buf);
-    return 1;
+
+  z_stream s;
+  s.zalloc = 0; s.zfree = 0; s.opaque = 0;
+  s.next_in = (z_const unsigned char*)in;
+  s.avail_in = 0;
+  if (inflateInit(&s) != Z_OK) return 1;
+
+  out.clear();
+  unsigned char buf[65536];
+  size_t consumed = 0;
+  int ret = Z_OK;
+  while (ret != Z_STREAM_END) {
+    if (!s.avail_in) {
+      if (consumed >= insize) { inflateEnd(&s); return 1; }
+      size_t take = insize - consumed > (1u << 24) ? (1u << 24) : insize - consumed;
+      s.next_in = (z_const unsigned char*)(in + consumed);
+      s.avail_in = (unsigned)take;
+      consumed += take;
+    }
+    s.next_out = buf;
+    s.avail_out = sizeof(buf);
+    ret = inflate(&s, Z_NO_FLUSH);
+    if (ret != Z_OK && ret != Z_STREAM_END && ret != Z_BUF_ERROR) { inflateEnd(&s); return 1; }
+    size_t got = sizeof(buf) - s.avail_out;
+    if (out.size() + got > kMaxChunkInflate) { inflateEnd(&s); return 1; }
+    out.insert(out.end(), buf, buf + got);
+    if (ret == Z_BUF_ERROR && !got && !s.avail_in && consumed >= insize) { inflateEnd(&s); return 1; }
   }
-  unsigned ADLER = (in[insize - 4] << 24) | (in[insize - 3] << 16) | (in[insize - 2] << 8) | in[insize - 1];
-  if (adler32(1, buf, (unsigned)bufsize) != ADLER) {
-    free(buf);
-    return 1;
-  }
-  out.assign(buf, buf + bufsize);
-  free(buf);
+  inflateEnd(&s);
+  /* inflate() with the zlib wrapper has already validated the adler32. */
   return 0;
 }
 

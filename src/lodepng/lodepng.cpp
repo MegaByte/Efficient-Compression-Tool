@@ -3954,7 +3954,7 @@ static unsigned filter(unsigned char* out, const unsigned char* in, unsigned w, 
       if(!attempt[type]) error = 83; /*alloc fail*/
     }
 
-    for(y = 0; y != h; ++y) { /*try the 5 filter types*/
+    for(y = 0; y != h && !error; ++y) { /*try the 5 filter types*/
       memcpy(rem, &in2[y * linebytes], linebytes * clean);
       for(type = 0; type != 5; ++type) {
         size_t size = 0;
@@ -4042,7 +4042,7 @@ static unsigned filter(unsigned char* out, const unsigned char* in, unsigned w, 
       if(!attempt[type]) error = 83; /*alloc fail*/
     }
 
-    for(y = 0; y != h; ++y) { /*try the 5 filter types*/
+    for(y = 0; y != h && !error; ++y) { /*try the 5 filter types*/
       for(type = 4; type + 1 != 0; --type) { /*type 0 is most likely, so end with that to reduce copying*/
         size_t size = 0;
         if(clean) {
@@ -4179,7 +4179,7 @@ static unsigned filter(unsigned char* out, const unsigned char* in, unsigned w, 
       if(!attempt[type]) error = 83; /*alloc fail*/
     }
 
-    for(y = 0; y != h; ++y) {
+    for(y = 0; y != h && !error; ++y) {
       memcpy(rem, &in2[y * linebytes], linebytes * clean);
       /*try the 5 filter types*/
       for(type = 0; type != 5; ++type) {
@@ -4295,7 +4295,7 @@ static unsigned filter(unsigned char* out, const unsigned char* in, unsigned w, 
       if(!attempt[type]) error = 83; /*alloc fail*/
     }
 
-    for(y = 0; y != h; ++y) {
+    for(y = 0; y != h && !error; ++y) {
       memcpy(rem, &in2[y * linebytes], linebytes * clean);
       /*try the 5 filter types*/
       for(type = 0; type != 5; ++type) {

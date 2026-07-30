@@ -276,6 +276,17 @@ static void LoadGzip(const char* filename, unsigned char** out, long long* outsi
         }
         continue;
       }
+      /* gzip(1) ignores trailing NUL padding (block-aligned pipelines produce
+         it routinely), so treat an all-zero tail as end of data rather than
+         refusing the file. */
+      {
+        unsigned z = 0;
+        while (z < stream.avail_in && stream.next_in[z] == 0) z++;
+        if (z == stream.avail_in) {
+          result = (long long)out_size;
+          break;
+        }
+      }
       fprintf(stderr, "%s: warning: trailing data after end of gzip stream, file will not be optimized\n", filename);
       result = -2;
       break;

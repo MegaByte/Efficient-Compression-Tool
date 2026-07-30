@@ -433,7 +433,7 @@ size_t Zip::Leanify(const ECTOptions& Options, size_t* files, int* hard_error, u
     p_write += local_header->compressed_size;
 
     free(decompress_buf);
-    delete[] compress_buf;
+    free(compress_buf);  /* ZopfliBuffer allocates with realloc */
   }
 
   // central directory offset
