@@ -1330,7 +1330,15 @@ void ZopfliLZ77Optimal2(const ZopfliOptions* options,
   /* Dist to get to here with smallest cost. */
   unsigned* length_array = (unsigned*)malloc(sizeof(unsigned) * (inend - instart + 1));
   if (!length_array) exit(1); /* Allocation failed. */
-  LZ77OptimalRun(options, in, instart, inend, length_array, options->reuse_costmodel ? &st : &stats, store, 0, 0, mfinexport, 0, 1);
+  /* Must match the branch above: when costmodelnotinited is set (the first
+     block on this thread) the block-splitter statistics were copied into
+     `stats`, while `st` is still zero-initialized -- passing `st` there meant
+     the first block of every stream was parsed with an all-zero cost model,
+     making its output depend on how many files the process had already
+     compressed. */
+  LZ77OptimalRun(options, in, instart, inend, length_array,
+                 (costmodelnotinited || !options->reuse_costmodel) ? &stats : &st,
+                 store, 0, 0, mfinexport, 0, 1);
   free(length_array);
 
   if (!options->multithreading){
