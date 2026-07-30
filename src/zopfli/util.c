@@ -215,7 +215,13 @@ unsigned ZopfliGetLengthSymbol(unsigned l) {
 static const ZopfliOptionsMin opt[8] =
 {
   { 1, 0, 0, 2000,    0, 180,  800}, /* 2 */
-  { 1, 1, 0, 2000,    0, 180,  512}, /* 3 */
+  /* Mode 3 is the default. A single iteration parses only with the initial
+     block-splitter cost model, which is catastrophic on some inputs (a
+     134 KB periodic file compressed to 78 KB where gzip -9 gets 476 B, and
+     ~17% worse than gzip -9 on ordinary source). A second iteration re-parses
+     with statistics from the first and fixes it: -2.2% on the gzip corpus and
+     -0.2% on PNG for ~8%/24% more time. */
+  { 2, 1, 0, 2000,    0, 180,  512}, /* 3 */
   { 2, 1, 0, 2000,    0, 180,  512}, /* 4 */
   { 3, 1, 1, 2000,    0, 180,  200}, /* 5 */
   { 8, 1, 1, 1300,  800,  80,  200}, /* 6 */
