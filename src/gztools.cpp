@@ -33,8 +33,12 @@ int IsGzip(const char * Infile, char** gzip_name){
     //header is at least 10 bytes long
     unsigned char buf [10];
     if (fread(&buf, 1, 10, stream) != 10){
+      //A file too short to hold a gzip header simply is not one; only a real
+      //read error is an error. (Returning 2 here made every input under 10
+      //bytes fail to compress at all.)
+      int failed = ferror(stream);
       fclose(stream);
-      return 2;
+      return failed ? 2 : 0;
     }
     if (buf[0] == 31 && buf[1] == 139 && buf[2] == 8){
       // FHCRC is stripped
