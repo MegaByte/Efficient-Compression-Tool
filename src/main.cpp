@@ -184,6 +184,12 @@ static unsigned char OptimizePNG(const char * Infile, const ECTOptions& Options)
     unsigned mode = (Options.Mode % 10000) > 9 ? 9 : (Options.Mode % 10000);
     if (mode == 1 && Options.Reuse){
         mode++;
+        /* _mode is what reaches ZopfliInitOptions (as png_options.Mode). If
+           only the local copy is bumped, the zopfli side still sees mode 1,
+           takes its "zlib is used instead" early return, and then runs
+           ZopfliDeflate on a mostly-uninitialized ZopfliOptions -- a
+           reproducible crash on `ect -1 --reuse`. */
+        _mode = _mode - (_mode % 10000) + mode;
     }
     std::vector<unsigned char> filter_bank;
     int attempt = -1;
