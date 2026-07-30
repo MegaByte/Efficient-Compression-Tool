@@ -532,14 +532,24 @@ static unsigned TryOptimize(unsigned char* image, size_t imagesize, unsigned w, 
 // Returns true if the PNG stream contains a chunk of the given type.
 static bool HasChunk(const std::vector<unsigned char>& png, const char* name) {
   if (png.size() < 8) return false;
-  const unsigned char* chunk = &png[8];
-  const unsigned char* end = &png[0] + png.size();
+  const unsigned char* chunk = png.data() + 8;
+  const unsigned char* end = png.data() + png.size();
   while (chunk < end && end - chunk >= 8) {
     if (lodepng_chunk_type_equals(chunk, name)) return true;
     if (lodepng_chunk_type_equals(chunk, "IEND")) break;
     chunk = lodepng_chunk_next_const(chunk, end);
   }
   return false;
+}
+
+/* APNG detection. Any of the three animation chunks means the file carries
+   frame data in the IHDR colour mode: fdAT frames are raw filtered scanlines
+   in that mode, so converting colour type/bit depth/palette would corrupt
+   them. Checking only acTL missed files whose acTL is absent or damaged but
+   which still carry fcTL/fdAT (those decode as garbage once a repair tool or
+   a lenient decoder reads the frames). */
+static bool IsAPNG(const std::vector<unsigned char>& png) {
+  return HasChunk(png, "acTL") || HasChunk(png, "fcTL") || HasChunk(png, "fdAT");
 }
 
 // ---- Embedded-stream recompression (iCCP / zTXt / iTXt / tEXt) ----
@@ -781,7 +791,7 @@ int Zopflipng(bool strip, const char * Infile, bool strict, unsigned Mode, int f
      altered. When stripping, acTL/fcTL/fdAT are removed entirely (getChunks
      output is only reinserted when not stripping), so the result is a plain
      still PNG and needs no protection. */
-  if (!strip && HasChunk(origpng, "acTL")) {
+  if (!strip && IsAPNG(origpng)) {
     png_options.keep_color = true;
     png_options.lossy_transparent = false;
   }
@@ -815,7 +825,10 @@ int Zopflipng(bool strip, const char * Infile, bool strict, unsigned Mode, int f
     remove(tmpname.c_str());
     return -1;
   }
-  RenameAndReplace(tmpname.c_str(), Infile);
+  if (RenameAndReplace(tmpname.c_str(), Infile)) {
+    remove(tmpname.c_str());
+    return -1;
+  }
   return 0;
 }
 
@@ -836,7 +849,7 @@ int ZopflipngBatch(bool strip, const char * Infile, bool strict, unsigned Mode, 
     fprintf(stderr, "Could not load PNG %s\n", Infile);
     return -1;
   }
-  bool apng = !strip && HasChunk(origpng, "acTL");
+  bool apng = !strip && IsAPNG(origpng);
   const std::vector<unsigned char> no_filters;
   std::vector<unsigned char> disk_filters;
   bool need_disk_filters = false;
@@ -954,7 +967,10 @@ int ZopflipngBatch(bool strip, const char * Infile, bool strict, unsigned Mode, 
     remove(tmpname.c_str());
     return -1;
   }
-  RenameAndReplace(tmpname.c_str(), Infile);
+  if (RenameAndReplace(tmpname.c_str(), Infile)) {
+    remove(tmpname.c_str());
+    return -1;
+  }
   return 0;
 }
 #endif

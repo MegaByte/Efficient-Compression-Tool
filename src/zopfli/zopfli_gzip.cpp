@@ -382,16 +382,25 @@ static int VerifyCompressedStream(const unsigned char* comp, size_t compsize,
 /*
  Saves a file from a memory array, overwriting the file if it existed.
  */
-static void SaveFile(const char* filename,
-                     const unsigned char* in, size_t insize) {
+/* Returns 0 on success. A short write must be reported: the caller renames
+   this file over the original, so a silent truncation is data loss. */
+static int SaveFile(const char* filename,
+                    const unsigned char* in, size_t insize) {
   FILE* file = fopen(filename, "wb");
   if (!file){
     fprintf(stderr, "Can't write to file %s\n", filename);
+    return 1;
   }
-  else {
-    fwrite((char*)in, 1, insize, file);
+  if (fwrite((char*)in, 1, insize, file) != insize){
+    fprintf(stderr, "Can't write to file %s\n", filename);
     fclose(file);
+    return 1;
   }
+  if (fclose(file)){
+    fprintf(stderr, "Can't write to file %s\n", filename);
+    return 1;
+  }
+  return 0;
 }
 
 /*
@@ -450,7 +459,11 @@ int ZopfliGzip(const char* infilename, const char* outfilename, unsigned mode, u
     return EXIT_FAILURE;
   }
 
-  SaveFile(outfilename, out, outsize);
+  if (SaveFile(outfilename, out, outsize)) {
+    free(out);
+    remove(outfilename);
+    return EXIT_FAILURE;
+  }
 
   free(out);
   return EXIT_SUCCESS;

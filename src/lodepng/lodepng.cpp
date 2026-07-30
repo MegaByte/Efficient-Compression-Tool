@@ -285,8 +285,14 @@ static unsigned lodepng_save_file(const unsigned char* buffer, size_t buffersize
   FILE* file;
   file = fopen(filename, "wb");
   if(!file) return 79;
-  fwrite(buffer, 1, buffersize, file);
-  fclose(file);
+  /* A short write (ENOSPC/EDQUOT) must be reported: callers write to a temp
+     file and rename it over the original, so silently returning success here
+     replaces the user's file with a truncated one. */
+  if(fwrite(buffer, 1, buffersize, file) != buffersize) {
+    fclose(file);
+    return 79;
+  }
+  if(fclose(file)) return 79;
   return 0;
 }
 
@@ -4785,7 +4791,11 @@ static unsigned lodepng_encode(unsigned char** out, size_t* outsize,
       if(palset.dedup) {
         unsigned crc = crc32(0, info.color.palette, info.color.palettesize);
         /* error is set to 96 if this palette order was already tried */
-        if(color_tree_inc((ColorTree*)palset.dedup, crc & 0xFF, crc & 0xFF00, crc & 0xFF0000, crc & 0xFF000000)) {
+        /* color_tree_inc takes unsigned char per channel: the masked-but-not-
+           shifted forms all truncated to 0, so the key was only the low 8 bits
+           of the CRC and ~1 in 256 distinct palette orders collided and was
+           silently skipped as a duplicate. */
+        if(color_tree_inc((ColorTree*)palset.dedup, crc & 0xFF, (crc >> 8) & 0xFF, (crc >> 16) & 0xFF, (crc >> 24) & 0xFF)) {
           state->error = 96; goto cleanup;
         }
       }
