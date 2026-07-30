@@ -227,8 +227,8 @@ size_t Zip::Leanify(const ECTOptions& Options, size_t* files, int* hard_error, u
   // The offset of the first local header, we should keep everything before this offset.
   size_t zip_offset = first_local_header - fp_;
   if (zip_offset == size_) {
-    cerr << "ZIP header magic not found!" << endl;
-    *hard_error = 1;
+    /* No local header at all: an archive with no entries is valid and simply
+       has nothing to optimize, so this is not an error. */
     return size_;
   }
   // The offset that all the offsets in the zip file based on (relative to).
@@ -276,6 +276,13 @@ size_t Zip::Leanify(const ECTOptions& Options, size_t* files, int* hard_error, u
   for (const CDHeader& cd_header : cd_headers) {
     const LocalHeader* local_header =
         reinterpret_cast<const LocalHeader*>(fp_ + base_offset + cd_header.local_header_offset);
+    /* 0xFFFFFFFF is the zip64 "see the extra field" sentinel, not a real size,
+       so it legitimately differs from the central directory. We do not parse
+       zip64 extra fields, so leave such archives alone rather than failing
+       them. */
+    if (local_header->compressed_size == 0xFFFFFFFFu || cd_header.compressed_size == 0xFFFFFFFFu) {
+      return size_;
+    }
     if (!(local_header->flag & 8) && local_header->compressed_size != cd_header.compressed_size) {
       cerr << "Local header/central directory compressed size mismatch, keeping file unchanged." << endl;
       *hard_error = 1;

@@ -116,11 +116,11 @@ void File::Write(size_t new_size, const char* filepath) {
 // return new size
 static size_t LeanifyFile(void* file_pointer, size_t file_size, const ECTOptions& Options, size_t* files,
                           int* hard_error, unsigned depth) {
-  if (memcmp(file_pointer, Zip::header_magic, sizeof(Zip::header_magic)) != 0) {
-    *hard_error = 1;
-    return file_size;
-  }
-
+  /* The zip data does not have to start at offset 0: self-extracting archives
+     carry an executable stub, and Zip::Leanify locates the first local header
+     itself (and rebases every offset). Rejecting anything that does not begin
+     with the local-header magic also failed valid empty archives, which begin
+     with the end-of-central-directory record. */
   Zip* f = new Zip(file_pointer, file_size);
   size_t r = f->Leanify(Options, files, hard_error, depth);
   delete f;

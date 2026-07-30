@@ -568,13 +568,22 @@ unsigned zipHandler(std::vector<int> args, const char * argv[], int files, const
     }
     size_t localProcessedFiles = 0;
     error |= ReZipFile(zipfilename.c_str(), Options, &localProcessedFiles, depth);
-    processedfiles.fetch_add(localProcessedFiles);
     if(t >= 0){
         set_file_time(zipfilename.c_str(), t);
     }
 
-    bytes.fetch_add(local_bytes);
-    savings.fetch_add(local_bytes - filesize(zipfilename.c_str()));
+    /* Only the top-level archive contributes to the totals. Nested archives
+       re-enter here through Zip::RecompressFile, and counting them too made
+       the report add every layer's bytes on top of the outer file's (an 8-level
+       nest of a 39KB archive reported 193KB processed over 5 "files"). */
+    if(!depth){
+        long long newsize = filesize(zipfilename.c_str());
+        processedfiles.fetch_add(localProcessedFiles);
+        bytes.fetch_add(local_bytes);
+        if(newsize >= 0){
+            savings.fetch_add(local_bytes - newsize);
+        }
+    }
     return error;
 }
 
