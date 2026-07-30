@@ -173,7 +173,7 @@ static unsigned short * GetMatches2(UInt32 lenLimit, UInt32 curMatch, UInt32 pos
     len0 = rle_len;
   }
   unsigned char ref_byte = *cur;
-  unsigned starter = *(unsigned*)(cur - 1);
+  unsigned starter = ZopfliLoadU32(cur - 1);
   uint64_t starter_full = (uint64_t)starter + (((uint64_t)starter) << 32);
 
   const unsigned char* min = pos > 65535 ? cur - 32767 : cur - (pos - 32768);
@@ -229,7 +229,7 @@ static unsigned short * GetMatches2(UInt32 lenLimit, UInt32 curMatch, UInt32 pos
     const unsigned char* _min = min;
     unsigned cnt = 0;
     if (_min < pb - (rle_len - len)) {_min = pb - (rle_len - len);}
-    while (rle_pos > _min && *(uint64_t*)(rle_pos - 8) == starter_full) {rle_pos-=8; cnt+=8;}
+    while (rle_pos > _min && ZopfliLoadU64(rle_pos - 8) == starter_full) {rle_pos-=8; cnt+=8;}
     if (cnt) {
       if (cnt + len > rle_len - 1) {cnt = rle_len - 1 - len;}
       curMatch_rle -= cnt;

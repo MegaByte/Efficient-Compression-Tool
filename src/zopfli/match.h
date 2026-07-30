@@ -16,6 +16,7 @@
  safe_end is a few (8) bytes before end, for comparing multiple bytes at once.
  */
 #include <stdint.h>
+#include "unaligned.h"
 
 #if defined(__GNUC__) || defined(__clang__)
   #define _RESTRICT __restrict__
@@ -42,8 +43,8 @@ static inline const unsigned char* GetMatch(const unsigned char* _RESTRICT scan,
    * end of the data whenever ZopfliDeflate is called.
    */
   do {
-    uint64_t sv = *(uint64_t*)(void*)scan;
-    uint64_t mv = *(uint64_t*)(void*)match;
+    uint64_t sv = ZopfliLoadU64(scan);
+    uint64_t mv = ZopfliLoadU64(match);
     uint64_t xor = sv ^ mv;
     if (xor) {
       scan += (__builtin_ctzll(xor) >> 3);
@@ -51,8 +52,8 @@ static inline const unsigned char* GetMatch(const unsigned char* _RESTRICT scan,
     }
     scan += 8;
     match += 8;
-    sv = *(uint64_t*)(void*)scan;
-    mv = *(uint64_t*)(void*)match;
+    sv = ZopfliLoadU64(scan);
+    mv = ZopfliLoadU64(match);
     xor = sv ^ mv;
     if (xor) {
       scan += (__builtin_ctzll(xor) >> 3);

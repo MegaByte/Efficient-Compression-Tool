@@ -24,6 +24,7 @@ Author: jyrki.alakuijala@gmail.com (Jyrki Alakuijala)
 #include "blocksplitter.h"
 #include "lz77.h"
 #include "squeeze.h"
+#include "unaligned.h"
 #include "katajainen.h"
 
 #include <assert.h>
@@ -61,7 +62,10 @@ static void AddBits(unsigned symbol, unsigned length,
 //As this code is not that much faster it should be ok to only enable it on x86 with MSVC, GCC and clang
 #if defined(__i386__) || defined(_M_IX86) || defined(__x86_64__) || defined(_M_X64)
   //Length must be nonzero.
-    *(unsigned*)(&(out[*outsize - (!!(*bp))])) |= (symbol << (*bp));
+    {
+      unsigned char* dst = &out[*outsize - (!!(*bp))];
+      ZopfliStoreU32(dst, ZopfliLoadU32(dst) | (symbol << (*bp)));
+    }
     (*outsize) += ((*bp) + length - 1) / 8 + (!(*bp));
     *bp = (((*bp) + length) & 7);
 }
@@ -72,7 +76,10 @@ static void AddBits2(unsigned symbol, unsigned length,
   //Length may be zero.
   unsigned pos = (*bits) >> 3;
   unsigned char bitties = ((*bits) & 7);
-  *(unsigned*)(&(out[pos])) |= (symbol << bitties);
+  {
+    unsigned char* dst = &out[pos];
+    ZopfliStoreU32(dst, ZopfliLoadU32(dst) | (symbol << bitties));
+  }
   (*bits) += length;
 
 #else
@@ -1317,8 +1324,13 @@ static void DeflateSplittingFirst(const ZopfliOptions* options,
     size_t start = i == 0 ? instart : splitpoints[i - 1];
     size_t end = i == npoints ? inend : splitpoints[i];
     unsigned x = npoints == 0 ? 0 : i == 0 ? 2 : i == npoints ? 1 : 3;
+    // `stores` is only allocated when twiceMode & 1, and it is only read under
+    // the same condition. Forming `stores + i` unconditionally is undefined
+    // pointer arithmetic on a null pointer for every i > 0 (it is exactly what
+    // UBSan flags here), so keep the null null instead of offsetting it.
     DeflateDynamicBlock(options, i == npoints && final, in, start, end,
-                        bp, out, outsize, costmodelnotinited, &(statsp[i]), twiceMode, stores + i, x);
+                        bp, out, outsize, costmodelnotinited, &(statsp[i]), twiceMode,
+                        stores ? stores + i : 0, x);
   }
   if (twiceMode & 1){
     ZopfliInitLZ77Store(twiceStore);
