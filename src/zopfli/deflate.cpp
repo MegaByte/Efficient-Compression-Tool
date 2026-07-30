@@ -1544,6 +1544,14 @@ void ZopfliDeflate(const ZopfliOptions* options, int final,
                    unsigned char* bp, unsigned char** out, size_t* outsize) {
   if (!insize){
     (*out) = (unsigned char*)realloc(*out, *outsize + 10);
+    if (!(*out)){
+      exit(1);
+    }
+    /* AddBit/AddBits OR into these bytes (and the fast AddBits writes 3 bytes
+       past), so they must start zeroed -- otherwise the end-of-block code
+       carries whatever the allocator left behind. Reachable from the new
+       ancillary-chunk path when a chunk decompresses to zero bytes. */
+    memset(&((*out)[*outsize]), 0, 10);
     AddBit(final, bp, out, outsize);
     AddBits(1, 2, bp, *out, outsize);  // btype 01
     AddBits(0, 7, bp, *out, outsize);
