@@ -32,6 +32,10 @@ Rename this file to lodepng.cpp to use it for C++, or to lodepng.c to use it for
 
 #include "lodepng.h"
 #include "../zlib/zlib.h"
+#include "../libdeflate/libdeflate.h"
+
+/* defined below, used by both genetic algorithms */
+static size_t GADeflateSize(const unsigned char* in, size_t insize, int level);
 
 #include <math.h>
 
@@ -2419,13 +2423,7 @@ static void optimize_palette(LodePNGColorMode* mode_out, const uint32_t* image,
           for(size_t x = 0; x < w; x++) filt[o++] = tmp[x];
           prv.swap(cur);
         }
-        deflateReset(&zs);
-        zs.next_in = (z_const unsigned char*)&filt[0]; zs.avail_in = (uInt)o;
-        zs.avail_out = UINT_MAX; zs.next_out = (unsigned char*)1;
-        deflate_nooutput(&zs, Z_FINISH);
-        double sz = (double)zs.total_out;
-        deflateReset(&zs);
-        return sz;
+        return (double)GADeflateSize(&filt[0], o, 6);
       };
 
       uint64_t rs = 0x9e3779b97f4a7c15ULL;
@@ -3883,6 +3881,26 @@ static char windowbits(unsigned long len) {
   return -result;
 }
 
+
+/* Compressed-size probe for the genetic algorithms' fitness function.
+   Both GAs deflate the ENTIRE filtered image once per candidate (the palette GA
+   ~900 times per image, the filter GA ~2500) purely to compare sizes, so the
+   compressed bytes are produced and immediately discarded.
+   libdeflate_deflate_compress_size() runs the identical parse and Huffman
+   construction but stops before emitting symbols, which is what makes it beat
+   zlib's size-only deflate_nooutput here -- plain libdeflate compression, which
+   must write the bytes, measured SLOWER than zlib at this task. */
+static size_t GADeflateSize(const unsigned char* in, size_t insize, int level) {
+  static thread_local struct libdeflate_compressor* c6 = 0;
+  static thread_local struct libdeflate_compressor* c3 = 0;
+  struct libdeflate_compressor** slot = (level >= 6) ? &c6 : &c3;
+  if (!*slot) {
+    *slot = libdeflate_alloc_compressor(level >= 6 ? 6 : 3);
+    if (!*slot) return (size_t)-1;
+  }
+  return libdeflate_deflate_compress_size(*slot, in, insize);
+}
+
 static unsigned filter(unsigned char* out, const unsigned char* in, unsigned w, unsigned h,
                        const LodePNGColorMode* color, LodePNGEncoderSettings* settings) {
   /*
@@ -4402,16 +4420,7 @@ static unsigned filter(unsigned char* out, const unsigned char* in, unsigned w, 
             prevline = &in[y * linebytes];
           }
         }
-        TUNE
-        stream.next_in = (z_const unsigned char *)out;
-        stream.avail_in = h * (linebytes + 1);
-        stream.avail_out = UINT_MAX;
-        stream.next_out = dummy;
-
-        deflate_nooutput(&stream, Z_FINISH);
-
-        size[0] = stream.total_out;
-        deflateReset(&stream);
+        size[0] = GADeflateSize(out, h * (linebytes + 1), 3);
         if(size[0] < best_size) {
           memcpy(population, &population[h], h);
           best_size = size[0];
