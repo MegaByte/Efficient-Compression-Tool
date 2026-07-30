@@ -466,6 +466,15 @@ static unsigned TryOptimize(unsigned char* image, size_t imagesize, unsigned w, 
 
           for (int k1 = 0; k1 < 2; k1++){
             p.direction = (LodePNGPaletteDirectionStrategy)k1;
+            /* Orders 4+ (ZENG/MEMON/PCA/MORTON/GA) rank every entry outright,
+               so priority and direction do not affect the result -- only trans
+               does. Enumerating them anyway re-ran the whole ordering for an
+               identical palette (for LPOS_GA that is a ~900-encode genetic
+               search, up to 30 times per image) and the duplicate was only
+               discarded afterwards, having already consumed a trial from the
+               --pal_sort budget. Skip them so the budget buys distinct
+               palettes instead. */
+            if (k4 >= 4) { k1 = 1; k3 = 4; }
 
             lodepng_color_mode_cleanup(&state.out_mode);
             lodepng::encode(out2, image, imagesize, w, h, state, p);
