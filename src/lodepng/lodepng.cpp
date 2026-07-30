@@ -3984,11 +3984,11 @@ static unsigned filter(unsigned char* out, const unsigned char* in, unsigned w, 
         }
 
         if(settings->filter_style < 2 || 1) {
-          /* NB: libdeflate's size-only probe was measured here and is 21%
-             SLOWER despite winning a synthetic row-sized benchmark: zlib's
-             deflateReset reuses the whole compressor state across rows and
-             windowbits(linebytes) shrinks its tables to the row, neither of
-             which a whole-buffer API can do. Output was identical. */
+          /* Measured twice: libdeflate's size-only probe is FASTER here once
+             its matchfinder tables are size-dispatched (-10.5% on
+             -3 --allfilters, identical output there), but it changes which
+             filter wins on the DEFAULT path and costs +25KB over a 196-file
+             corpus (+0.064%). Ratio wins, so the scorer stays on zlib. */
           deflateTune(&stream, 258, 258, 258, 550 + (settings->filter_style) * 100);
           stream.next_in = (z_const unsigned char *)attempt[type];
           stream.avail_in = linebytes;
