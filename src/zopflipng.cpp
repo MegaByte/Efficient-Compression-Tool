@@ -37,6 +37,7 @@
 #include "lodepng/lodepng.h"
 #include "support.h"
 #include "zlib/zlib.h"
+#include "libdeflate/libdeflate.h"
 
 struct ZopfliPNGOptions {
   ZopfliPNGOptions();
@@ -585,6 +586,17 @@ static void ZopfliZlib(const ZopfliPNGOptions* png_options, const unsigned char*
    decide whether it is worth recompressing. */
 static const size_t kMaxChunkInflate = 64u << 20;
 
+/* Reused per thread: --allfilters runs trials concurrently and each may
+   recompress ancillary chunks. */
+static struct libdeflate_decompressor* GetChunkDecompressor() {
+  static thread_local struct libdeflate_decompressor* d = nullptr;
+  if (!d) {
+    d = libdeflate_alloc_decompressor();
+    if (!d) exit(1);
+  }
+  return d;
+}
+
 /* Streaming zlib inflate that stops as soon as the output would exceed the
    cap, so a hostile chunk cannot force a large allocation before we notice.
    (Inflating first and checking the size afterwards still let a 500KB iCCP
@@ -595,36 +607,27 @@ static unsigned InflateZlib(const unsigned char* in, size_t insize, std::vector<
   if ((in[0] & 15) != 8 || ((in[0] >> 4) & 15) > 7) return 1; /*CM/CINFO*/
   if ((in[1] >> 5) & 1) return 1;                     /*FDICT*/
 
-  z_stream s;
-  s.zalloc = 0; s.zfree = 0; s.opaque = 0;
-  s.next_in = (z_const unsigned char*)in;
-  s.avail_in = 0;
-  if (inflateInit(&s) != Z_OK) return 1;
-
-  out.clear();
-  unsigned char buf[65536];
-  size_t consumed = 0;
-  int ret = Z_OK;
-  while (ret != Z_STREAM_END) {
-    if (!s.avail_in) {
-      if (consumed >= insize) { inflateEnd(&s); return 1; }
-      size_t take = insize - consumed > (1u << 24) ? (1u << 24) : insize - consumed;
-      s.next_in = (z_const unsigned char*)(in + consumed);
-      s.avail_in = (unsigned)take;
-      consumed += take;
+  /* libdeflate is whole-buffer only, so the output size has to be guessed.
+     Grow geometrically from a generous first guess (real ICC profiles and text
+     chunks land on the first try) and stop at the cap, which keeps the
+     decompression-bomb bound while being markedly faster than streaming. */
+  size_t guess = insize * 8 + 4096;
+  if (guess > kMaxChunkInflate) guess = kMaxChunkInflate;
+  for (;;) {
+    out.resize(guess);
+    size_t actual = 0;
+    enum libdeflate_result r = libdeflate_zlib_decompress(GetChunkDecompressor(), in, insize,
+                                                          out.data(), guess, &actual);
+    if (r == LIBDEFLATE_SUCCESS) {
+      out.resize(actual);
+      return 0;                 /* the zlib wrapper's adler32 is checked by libdeflate */
     }
-    s.next_out = buf;
-    s.avail_out = sizeof(buf);
-    ret = inflate(&s, Z_NO_FLUSH);
-    if (ret != Z_OK && ret != Z_STREAM_END && ret != Z_BUF_ERROR) { inflateEnd(&s); return 1; }
-    size_t got = sizeof(buf) - s.avail_out;
-    if (out.size() + got > kMaxChunkInflate) { inflateEnd(&s); return 1; }
-    out.insert(out.end(), buf, buf + got);
-    if (ret == Z_BUF_ERROR && !got && !s.avail_in && consumed >= insize) { inflateEnd(&s); return 1; }
+    if (r != LIBDEFLATE_INSUFFICIENT_SPACE || guess >= kMaxChunkInflate) {
+      out.clear();
+      return 1;
+    }
+    guess = guess > kMaxChunkInflate / 4 ? kMaxChunkInflate : guess * 4;
   }
-  inflateEnd(&s);
-  /* inflate() with the zlib wrapper has already validated the adler32. */
-  return 0;
 }
 
 // Assemble a full chunk (length + type + data + CRC).
@@ -638,7 +641,7 @@ static void BuildChunk(std::vector<unsigned char>& chunk, const char* type, cons
   chunk.push_back(len & 255);
   chunk.insert(chunk.end(), type, type + 4);
   chunk.insert(chunk.end(), data.begin(), data.end());
-  unsigned c = crc32(0, &chunk[4], (unsigned)(len + 4));
+  unsigned c = libdeflate_crc32(0, &chunk[4], len + 4);
   chunk.push_back((c >> 24) & 255);
   chunk.push_back((c >> 16) & 255);
   chunk.push_back((c >> 8) & 255);

@@ -145,6 +145,16 @@ add_subdirectory(leanify EXCLUDE_FROM_ALL)
 add_subdirectory(lodepng EXCLUDE_FROM_ALL)
 add_subdirectory(miniz EXCLUDE_FROM_ALL)
 add_subdirectory(zlib EXCLUDE_FROM_ALL)
+
+# libdeflate: whole-buffer DEFLATE/zlib/gzip plus CRC-32 and Adler-32, all
+# substantially faster than the bundled zlib fork. It has no streaming API, so
+# zlib stays for the incremental size-only scorer (deflate_nooutput) that PNG
+# filter selection depends on.
+set(LIBDEFLATE_BUILD_SHARED_LIB OFF CACHE BOOL "" FORCE)
+set(LIBDEFLATE_BUILD_STATIC_LIB ON CACHE BOOL "" FORCE)
+set(LIBDEFLATE_BUILD_GZIP OFF CACHE BOOL "" FORCE)
+set(LIBDEFLATE_BUILD_TESTS OFF CACHE BOOL "" FORCE)
+add_subdirectory(libdeflate EXCLUDE_FROM_ALL)
 add_subdirectory(zopfli EXCLUDE_FROM_ALL)
 file(COPY ${CMAKE_SOURCE_DIR}/pngusr.h DESTINATION ${CMAKE_SOURCE_DIR}/libpng/)
 add_subdirectory(optipng EXCLUDE_FROM_ALL)
@@ -159,6 +169,7 @@ target_link_libraries(ect
   optipng::optipng
   zopfli::zopfli
   zlib::zlib
+  libdeflate::libdeflate_static
   jpeg-static
 )
 
