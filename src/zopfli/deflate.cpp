@@ -1247,7 +1247,11 @@ static void DeflateDynamicBlock(const ZopfliOptions* options, int final,
     ZopfliInitLZ77Store(&fixedstore);
     ZopfliLZ77OptimalFixed(options, in, instart, inend, &fixedstore, 0);
     double dyncost = ZopfliCalculateBlockSize(store.litlens, store.dists, 0, store.size, 2, options->searchext, store.symbols);
-    double fixedcost = ZopfliCalculateBlockSize(fixedstore.litlens, fixedstore.dists, 0, fixedstore.size, 1, options->searchext, store.symbols);
+    /* Must describe fixedstore, not store (the MT twin below gets this right).
+       Inert today because both are 0 on the optimal-parse path, but a wrong
+       symbols flag here would misprice the fixed block and pick the wrong
+       btype. */
+    double fixedcost = ZopfliCalculateBlockSize(fixedstore.litlens, fixedstore.dists, 0, fixedstore.size, 1, options->searchext, fixedstore.symbols);
     if (fixedcost <= dyncost) {
       btype = 1;
       ZopfliCleanLZ77Store(&store);

@@ -71,7 +71,7 @@ static void Usage() {
             " --allfilters      Try all PNG filter modes\n"
             " --allfilters-b    Try all PNG filter modes, including brute force strategies\n"
             " --genetic         Try genetic algorithm filter finder\n"
-            " --pal_sort=i      Try i different PNG palette filtering strategies (up to 120)\n"
+            " --pal_sort=i      Try i different PNG palette filtering strategies (up to 300)\n"
             " --ultra=i         Ultra level (0-3)\n"
 #ifndef NOMULTI
             " --mt-deflate      Use per block multithreading in Deflate\n"
