@@ -1266,6 +1266,7 @@ static void DeflateDynamicBlock(const ZopfliOptions* options, int final,
     twiceStore->dists = store.dists;
     twiceStore->litlens = store.litlens;
     twiceStore->size = store.size;
+    twiceStore->symbols = store.symbols;
   }
   else{
     /* On incompressible data even the best Huffman block expands; a stored
@@ -1339,6 +1340,108 @@ static void DeflateDynamicBlock2(const ZopfliOptions* options, const unsigned ch
       }
     }
   }
+}
+
+
+/*
+Re-evaluates block boundaries after the optimal parse and emits the result.
+
+ZopfliBlockSplit chooses split points from a cheap LAZY parse, before the
+optimal parser runs. The tokens that actually get encoded are therefore not the
+ones the boundaries were chosen for, so a split that paid for itself on the
+lazy stream can be a net loss on the optimal one -- each block costs a full
+Huffman header, and two adjacent blocks whose statistics turned out similar are
+cheaper as one.
+
+Merging is always lossless: the token sequence is unchanged, only the Huffman
+coding of it differs, so this cannot alter the decoded bytes.
+
+Greedy to a fixed point, using the same exact cost function used to pick the
+block type (tree included). Blocks are merged only on a strict improvement.
+*/
+static void MergeAndEmitBlocks(const ZopfliOptions* options, int final,
+                               const unsigned char* in, size_t inend,
+                               size_t* bstart, ZopfliLZ77Store* stores,
+                               size_t nblocks, int* btypes,
+                               unsigned char* bp, unsigned char** out, size_t* outsize) {
+  double* cost = (double*)malloc(nblocks * sizeof(double));
+  if (!cost){
+    exit(1);
+  }
+  for (size_t i = 0; i < nblocks; i++){
+    double dyn = ZopfliCalculateBlockSize(stores[i].litlens, stores[i].dists, 0, stores[i].size,
+                                          2, options->searchext, stores[i].symbols);
+    double fix = ZopfliCalculateBlockSize(stores[i].litlens, stores[i].dists, 0, stores[i].size,
+                                          1, options->searchext, stores[i].symbols);
+    btypes[i] = fix <= dyn ? 1 : 2;
+    cost[i] = fix <= dyn ? fix : dyn;
+  }
+
+  unsigned char merged = 1;
+  while (merged && nblocks > 1){
+    merged = 0;
+    for (size_t i = 0; i + 1 < nblocks; ){
+      /* Concatenating the two token runs is what the merged block would encode. */
+      size_t n = stores[i].size + stores[i + 1].size;
+      unsigned short* ll = (unsigned short*)malloc(n * sizeof(unsigned short));
+      unsigned short* dd = (unsigned short*)malloc(n * sizeof(unsigned short));
+      if (!ll || !dd){
+        exit(1);
+      }
+      memcpy(ll, stores[i].litlens, stores[i].size * sizeof(unsigned short));
+      memcpy(dd, stores[i].dists, stores[i].size * sizeof(unsigned short));
+      memcpy(ll + stores[i].size, stores[i + 1].litlens, stores[i + 1].size * sizeof(unsigned short));
+      memcpy(dd + stores[i].size, stores[i + 1].dists, stores[i + 1].size * sizeof(unsigned short));
+
+      double dyn = ZopfliCalculateBlockSize(ll, dd, 0, n, 2, options->searchext, stores[i].symbols);
+      double fix = ZopfliCalculateBlockSize(ll, dd, 0, n, 1, options->searchext, stores[i].symbols);
+      int mtype = fix <= dyn ? 1 : 2;
+      double mcost = fix <= dyn ? fix : dyn;
+
+      if (mcost + 1e-9 < cost[i] + cost[i + 1] && stores[i].symbols == stores[i + 1].symbols){
+        free(stores[i].litlens);
+        free(stores[i].dists);
+        free(stores[i + 1].litlens);
+        free(stores[i + 1].dists);
+        stores[i].litlens = ll;
+        stores[i].dists = dd;
+        stores[i].size = n;
+        btypes[i] = mtype;
+        cost[i] = mcost;
+        for (size_t j = i + 1; j + 1 < nblocks; j++){
+          stores[j] = stores[j + 1];
+          btypes[j] = btypes[j + 1];
+          cost[j] = cost[j + 1];
+          bstart[j] = bstart[j + 1];
+        }
+        nblocks--;
+        merged = 1;
+      }
+      else{
+        free(ll);
+        free(dd);
+        i++;
+      }
+    }
+  }
+
+  for (size_t i = 0; i < nblocks; i++){
+    size_t start = bstart[i];
+    size_t end = i + 1 < nblocks ? bstart[i + 1] : inend;
+    int islast = (i + 1 == nblocks) && final;
+    if (CalculateStoredBlockSize(end - start) < cost[i]) {
+      AddNonCompressedBlock(islast, in, start, end, bp, out, outsize);
+      ZopfliCleanLZ77Store(&stores[i]);
+      continue;
+    }
+    AddLZ77Block(btypes[i], islast, stores[i].litlens, stores[i].dists, stores[i].size,
+                 end - start, bp, out, outsize, options->searchext, in, start,
+                 options->replaceCodes, options->advanced);
+    if (!options->replaceCodes){
+      ZopfliCleanLZ77Store(&stores[i]);
+    }
+  }
+  free(cost);
 }
 
 static void DeflateSplittingFirst2(
@@ -1490,18 +1593,49 @@ static void DeflateSplittingFirst(const ZopfliOptions* options,
   ZopfliBlockSplit(options, in, instart, inend, &splitpoints, &npoints, &statsp, twiceMode, *twiceStore);
 
   ZopfliLZ77Store* stores = 0;
-  if (twiceMode & 1){
+  /* Collect every block's optimal-parse tokens before emitting anything, so the
+     boundaries can be re-checked against the tokens that will actually be
+     encoded (see MergeAndEmitBlocks). DeflateDynamicBlock already supports
+     collect-instead-of-emit for the "twice" mode; reuse it. */
+  unsigned char collect = !(twiceMode & 1) && npoints > 0;
+  size_t* bstart = 0;
+  int* btypes = 0;
+  if ((twiceMode & 1) || collect){
     stores = (ZopfliLZ77Store*)malloc((npoints + 1) * sizeof(ZopfliLZ77Store));
     if(!stores){
       exit(1);
+    }
+  }
+  if (collect){
+    bstart = (size_t*)malloc((npoints + 1) * sizeof(size_t));
+    btypes = (int*)malloc((npoints + 1) * sizeof(int));
+    if(!bstart || !btypes){
+      exit(1);
+    }
+    for (size_t i = 0; i <= npoints; i++){
+      btypes[i] = 2;   /* refined from the collected tokens in MergeAndEmitBlocks */
     }
   }
   for (size_t i = 0; i <= npoints; i++) {
     size_t start = i == 0 ? instart : splitpoints[i - 1];
     size_t end = i == npoints ? inend : splitpoints[i];
     unsigned x = npoints == 0 ? 0 : i == 0 ? 2 : i == npoints ? 1 : 3;
+    if (collect){
+      bstart[i] = start;
+    }
     DeflateDynamicBlock(options, i == npoints && final, in, start, end,
-                        bp, out, outsize, costmodelnotinited, &(statsp[i]), twiceMode, stores + i, x);
+                        bp, out, outsize, costmodelnotinited, &(statsp[i]),
+                        collect ? (twiceMode | 1) : twiceMode, stores + i, x);
+  }
+  if (collect){
+    MergeAndEmitBlocks(options, final, in, inend, bstart, stores, npoints + 1, btypes,
+                       bp, out, outsize);
+    free(bstart);
+    free(btypes);
+    free(stores);
+    free(splitpoints);
+    free(statsp);
+    return;
   }
   if (twiceMode & 1){
     ZopfliInitLZ77Store(twiceStore);
