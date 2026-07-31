@@ -1503,6 +1503,22 @@ static void DeflateSplittingFirst2(
       twiceStore++;
     }
   }
+  else if (numblocks > 1){
+    /* Every block's tokens are already in hand here, exactly as on the serial
+       path, so the boundaries get the same post-parse re-check. Merging is a
+       pure re-encoding of an unchanged token sequence, so it needs no
+       coordination with the threads that produced them. */
+    std::vector<ZopfliLZ77Store> stores (numblocks);
+    std::vector<size_t> bstart (numblocks);
+    std::vector<int> btypes (numblocks);
+    for (i = 0; i < numblocks; i++) {
+      stores[i] = d[i].store;
+      bstart[i] = d[i].start;
+      btypes[i] = d[i].btype;
+    }
+    MergeAndEmitBlocks(options, final, in, inend, &bstart[0], &stores[0], numblocks, &btypes[0],
+                       bp, out, outsize);
+  }
   else{
     for (i = 0; i < numblocks; i++) {
       size_t start = i == 0 ? 0 : splitpoints[i - 1];
