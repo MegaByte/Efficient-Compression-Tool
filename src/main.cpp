@@ -747,11 +747,25 @@ int main(int argc, const char * argv[]) {
 #endif
             }
 #ifndef NOMULTI
-            if (Options.FileMultithreading) {
+            /* Per-file threading is byte-identical to serial and scales nearly
+               linearly, so use it by default for multi-file runs. It must be
+               clamped to the file count: OptimizePNG sizes the --allfilters
+               trial pool as cores/FileMultithreading, so an unclamped default
+               would collapse that pool to one thread on a single-file run. */
+            ECTOptions RunOptions = Options;
+            if (!RunOptions.FileMultithreading && fileList.size() > 1) {
+                unsigned cores = std::thread::hardware_concurrency();
+                if (!cores) cores = 1;
+                RunOptions.FileMultithreading = cores;
+            }
+            if (RunOptions.FileMultithreading > fileList.size()) {
+                RunOptions.FileMultithreading = fileList.size();
+            }
+            if (RunOptions.FileMultithreading > 1) {
                 std::vector<std::thread> threads;
                 std::atomic<size_t> pos(0);
-                for (unsigned i = 0; i < Options.FileMultithreading; i++) {
-                    threads.emplace_back(multithreadFileLoop, fileList, &pos, Options, &error);
+                for (unsigned i = 0; i < RunOptions.FileMultithreading; i++) {
+                    threads.emplace_back(multithreadFileLoop, fileList, &pos, RunOptions, &error);
                 }
                 for (auto &thread : threads) {
                     thread.join();
