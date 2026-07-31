@@ -2076,7 +2076,7 @@ static void DeflateSplittingFirst(const ZopfliOptions* options,
      boundaries can be re-checked against the tokens that will actually be
      encoded (see MergeAndEmitBlocks). DeflateDynamicBlock already supports
      collect-instead-of-emit for the "twice" mode; reuse it. */
-  unsigned char collect = !(twiceMode & 1) && npoints > 0;
+  unsigned char collect = !(twiceMode & 1);
   size_t* bstart = 0;
   int* btypes = 0;
   if ((twiceMode & 1) || collect){
