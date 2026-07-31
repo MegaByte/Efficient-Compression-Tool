@@ -1004,7 +1004,7 @@ static void LZ77OptimalRun(const ZopfliOptions* options, const unsigned char* in
   free(path);
 }
 
-/*TODO: Replace this w/ proper implementation. This performs bad on files w/ changing redundancy */
+/* Cost model carried over from the previous block; see reuse_costmodel. */
 static thread_local SymbolStats st;
 
 static void ZopfliLZ77Optimal(const ZopfliOptions* options,

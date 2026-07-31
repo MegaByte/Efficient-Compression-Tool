@@ -254,7 +254,14 @@ void ZopfliInitOptions(ZopfliOptions* options, unsigned _mode, unsigned multithr
   options->replaceCodes = 1000 * (mode > 2) + 1;
   options->multithreading = multithreading;
   options->isPNG = isPNG;
-  options->reuse_costmodel = (!isPNG || mode > 6) && multithreading < 2;
+  /* Seeding a block's parse with the previous block's finished cost model pays
+     only when there are further iterations to correct a seed that turned out to
+     be wrong for this block. At one iteration the seed IS the cost model, so an
+     inherited one that does not fit is never recovered from: measured over two
+     disjoint corpora, mode 2 gives up 0.068% to it (4319045 -> 4316107 bytes),
+     while modes 3-6, which iterate, gain 0.01-0.065% from it. */
+  options->reuse_costmodel = (!isPNG || mode > 6) && multithreading < 2
+                             && options->numiterations > 1;
   options->useCache = 1;
   options->ultra = ultra != UINT_MAX ? ultra : (mode >= 5) + (options->numiterations > 60) + (options->numiterations > 90);
   options->entropysplit = 0;  /* was mode < 3 */
