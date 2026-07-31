@@ -3854,6 +3854,9 @@ static double randomDecimal(uint64_t* s) {
 
 #include <signal.h>
 #include <atomic>
+#ifndef NOMULTI
+#include <thread>
+#endif
 static std::atomic<int> signaled(0);
 static void sig_handler(int signo) {
   if(signo == SIGINT) {
@@ -3899,6 +3902,47 @@ static size_t GADeflateSize(const unsigned char* in, size_t insize, int level) {
     if (!*slot) return (size_t)-1;
   }
   return libdeflate_deflate_compress_size(*slot, in, insize);
+}
+
+/* Filter a whole image with one genetic-algorithm genome: genome[y] is the
+   filter type for scanline y. dst must hold h * (linebytes + 1) bytes.
+   With alpha cleaning on, each row is first rewritten in place by
+   filterScanline2, so the caller passes two linebytes-sized scratch rows rather
+   than the routine owning any state. That is what makes it reentrant, and hence
+   what lets the GA score several candidates at once. */
+static void applyGenome(unsigned char* dst, const unsigned char* in, const unsigned char* genome,
+                        unsigned h, size_t linebytes, size_t bytewidth, int clean,
+                        unsigned char* linebuf, unsigned char* prevlinebuf) {
+  const unsigned char* prevline = 0;
+  for(unsigned y = 0; y < h; ++y) {
+    unsigned char type = genome[y];
+    dst[y * (linebytes + 1)] = type;
+    if(clean) {
+      memcpy(linebuf, &in[y * linebytes], linebytes);
+      filterScanline2(linebuf, prevline, linebytes, type);
+      filterScanline(&dst[y * (linebytes + 1) + 1], linebuf, prevline, linebytes, bytewidth, type);
+      memcpy(prevlinebuf, linebuf, linebytes);
+      prevline = prevlinebuf;
+    } else {
+      filterScanline(&dst[y * (linebytes + 1) + 1], &in[y * linebytes], prevline, linebytes, bytewidth, type);
+      prevline = &in[y * linebytes];
+    }
+  }
+}
+
+/* GA fitness: the compressed size of a filtered image. Only the size is wanted,
+   so this uses zlib's size-only entry point; one z_stream per caller keeps it
+   reentrant. */
+static size_t gaScore(z_stream* stream, const unsigned char* data, size_t size) {
+  deflateTune(stream, 16, 258, 258, 200);
+  stream->next_in = (z_const unsigned char*)data;
+  stream->avail_in = size;
+  stream->avail_out = UINT_MAX;
+  stream->next_out = (unsigned char*)1;
+  deflate_nooutput(stream, Z_FINISH);
+  size_t result = stream->total_out;
+  deflateReset(stream);
+  return result;
 }
 
 static unsigned filter(unsigned char* out, const unsigned char* in, unsigned w, unsigned h,
@@ -4368,7 +4412,7 @@ static unsigned filter(unsigned char* out, const unsigned char* in, unsigned w, 
       signaled.store(-settings->quiet);
     }
     unsigned char* prevlinebuf = 0;
-    unsigned char* linebuf;
+    unsigned char* linebuf = 0;
     if(clean) {
       prevlinebuf = (unsigned char*)lodepng_malloc(linebytes);
       linebuf = (unsigned char*)lodepng_malloc(linebytes);
@@ -4384,19 +4428,95 @@ static unsigned filter(unsigned char* out, const unsigned char* in, unsigned w, 
     unsigned char* population = (unsigned char*)lodepng_malloc(h * population_size);
     size_t* size = (size_t*)lodepng_malloc(population_size * sizeof(size_t));
     unsigned* ranking = (unsigned*)lodepng_malloc(population_size * sizeof(int));
+    /*population slots making up one scoring batch, and their pre-batch sizes*/
+    unsigned* batch = (unsigned*)lodepng_malloc(population_size * sizeof(unsigned));
+    size_t* oldsize = (size_t*)lodepng_malloc(population_size * sizeof(size_t));
+    if(!population || !size || !ranking || !batch || !oldsize) return 83;
     unsigned e, i, g, type;
     unsigned best_size = UINT_MAX;
     unsigned total_size = 0;
     unsigned e_since_best = 0;
 
-    z_stream stream;
-    stream.zalloc = 0;
-    stream.zfree = 0;
-    stream.opaque = 0;
-#define TUNE deflateTune(&stream, 16, 258, 258, 200);
-    int err = deflateInit2(&stream, 3, Z_DEFLATED, windowbits(h * (linebytes + 1)), 8, Z_FILTERED);
-    if(err != Z_OK) return 83;
-    unsigned char* dummy = (unsigned char *)1;
+    const size_t outsize = h * (linebytes + 1);
+
+    /* Scoring one candidate is essentially all of the GA's run time, and the
+       candidates inside a batch are independent of each other, so batches are
+       spread over a pool of workers. A worker owns everything scoring touches --
+       a filtered-image buffer, the two alpha-cleaning rows, and a z_stream --
+       which is what makes concurrent scoring safe. Worker 0 borrows the caller's
+       `out` and the row buffers allocated above, so a single-threaded run
+       allocates nothing extra. zlib's internal state holds a back-pointer to its
+       z_stream, so the vector is sized once and the streams inited in place. */
+    struct GAWorker {
+      unsigned char* buf;
+      unsigned char* linebuf;
+      unsigned char* prevlinebuf;
+      z_stream stream;
+    };
+    unsigned nthreads = 1;
+#ifndef NOMULTI
+    /* Offspring are bred one generation at a time, so that count is the ceiling
+       on useful width; the initial population is larger but is evaluated once. */
+    if(strategy == LFS_GENETIC && settings->threads > 1) {
+      nthreads = settings->ga.number_of_offspring < 2 ? 2 : settings->ga.number_of_offspring;
+      if(nthreads > settings->threads) nthreads = settings->threads;
+    }
+#endif
+    std::vector<GAWorker> workers(nthreads);
+    workers[0].buf = out;
+    workers[0].linebuf = linebuf;
+    workers[0].prevlinebuf = prevlinebuf;
+    for(unsigned t = 0; t < nthreads; ++t) {
+      GAWorker& wk = workers[t];
+      if(t) {
+        wk.buf = (unsigned char*)lodepng_malloc(outsize);
+        wk.linebuf = clean ? (unsigned char*)lodepng_malloc(linebytes) : 0;
+        wk.prevlinebuf = clean ? (unsigned char*)lodepng_malloc(linebytes) : 0;
+      }
+      wk.stream.zalloc = 0;
+      wk.stream.zfree = 0;
+      wk.stream.opaque = 0;
+      int err = (t && (!wk.buf || (clean && (!wk.linebuf || !wk.prevlinebuf))))
+                ? Z_MEM_ERROR
+                : deflateInit2(&wk.stream, 3, Z_DEFLATED, windowbits(outsize), 8, Z_FILTERED);
+      if(err != Z_OK) {
+        if(!t) return 83;
+        /*out of memory: carry on with however many workers did come up*/
+        free(wk.buf); free(wk.linebuf); free(wk.prevlinebuf);
+        wk.buf = wk.linebuf = wk.prevlinebuf = 0;
+        nthreads = t;
+        break;
+      }
+    }
+
+    /* Score the genomes in population slots slot[0..n), leaving each result in
+       size[slot[k]]. The slots in one batch are always distinct, so no two
+       workers write the same destination. */
+    std::atomic<unsigned> next_job(0);
+    auto run_batch = [&](const unsigned* slot, unsigned n) {
+      next_job.store(0);
+      auto body = [&](unsigned t) {
+        GAWorker& wk = workers[t];
+        for(unsigned k = next_job.fetch_add(1); k < n; k = next_job.fetch_add(1)) {
+          applyGenome(wk.buf, in, &population[slot[k] * h], h, linebytes, bytewidth, clean,
+                      wk.linebuf, wk.prevlinebuf);
+          size[slot[k]] = gaScore(&wk.stream, wk.buf, outsize);
+        }
+      };
+#ifndef NOMULTI
+      unsigned nw = nthreads < n ? nthreads : n;
+      if(nw > 1) {
+        std::vector<std::thread> pool;
+        pool.reserve(nw - 1);
+        for(unsigned t = 1; t < nw; ++t) pool.emplace_back(body, t);
+        body(0);
+        for(size_t t = 0; t < pool.size(); ++t) pool[t].join();
+        return;
+      }
+#endif
+      body(0);
+    };
+
     size_t popcnt = 0;
     signal(SIGINT, sig_handler);
     /*evaluate initial population*/
@@ -4410,22 +4530,8 @@ static unsigned filter(unsigned char* out, const unsigned char* in, unsigned w, 
       i = 0;
       while(i + 1 > 0 && signaled.load() <= 0) {
         /*apply the candidate's per-row filters to out, like the GA evaluation*/
-        prevline = 0;
-        for(y = 0; y < h; ++y) {
-          type = population[h + y];
-          out[y * (linebytes + 1)] = type;
-          if(clean) {
-            memcpy(linebuf, &in[y * linebytes], linebytes);
-            filterScanline2(linebuf, prevline, linebytes, type);
-            filterScanline(&out[y * (linebytes + 1) + 1], linebuf, prevline, linebytes, bytewidth, type);
-            memcpy(prevlinebuf, linebuf, linebytes);
-            prevline = prevlinebuf;
-          } else {
-            filterScanline(&out[y * (linebytes + 1) + 1], &in[y * linebytes], prevline, linebytes, bytewidth, type);
-            prevline = &in[y * linebytes];
-          }
-        }
-        size[0] = GADeflateSize(out, h * (linebytes + 1), 3);
+        applyGenome(out, in, &population[h], h, linebytes, bytewidth, clean, linebuf, prevlinebuf);
+        size[0] = GADeflateSize(out, outsize, 3);
         if(size[0] < best_size) {
           memcpy(population, &population[h], h);
           best_size = size[0];
@@ -4440,42 +4546,27 @@ static unsigned filter(unsigned char* out, const unsigned char* in, unsigned w, 
       signaled.store(1);
     }
 
-    for(g = 0; g <= last && signaled.load() <= 0; ++g) {
-      if(strategy == LFS_ALL_CHEAP) {
+    /* Evaluate the initial population. LFS_ALL_CHEAP derives each genome by
+       recursing into filter(), which is not reentrant, so it stays serial. The
+       GA's genomes all come from predefined_filters and are known up front, so
+       they go through the batch scorer. */
+    if(strategy == LFS_ALL_CHEAP) {
+      for(g = 0; g <= last && signaled.load() <= 0; ++g) {
         settings->filter_strategy = (LodePNGFilterStrategy)(g + 11);
         filter(out, in, w, h, color, settings);
         settings->filter_strategy = LFS_ALL_CHEAP;
-        for(size_t k = 0; k < h * (linebytes + 1); k += (linebytes + 1)) {
+        for(size_t k = 0; k < outsize; k += (linebytes + 1)) {
           population[popcnt++] = out[k];
         }
+        applyGenome(out, in, &population[g * h], h, linebytes, bytewidth, clean, linebuf, prevlinebuf);
+        size[g] = gaScore(&workers[0].stream, out, outsize);
+        total_size += size[g];
+        ranking[g] = g;
       }
-      prevline = 0;
-      for(y = 0; y < h; ++y) {
-        type = population[g * h + y];
-        out[y * (linebytes + 1)] = type;
-        if(clean) {
-          memcpy(linebuf, &in[y * linebytes], linebytes);
-          filterScanline2(linebuf, prevline, linebytes, type);
-          filterScanline(&out[y * (linebytes + 1) + 1], linebuf, prevline, linebytes, bytewidth, type);
-          memcpy(prevlinebuf, linebuf, linebytes);
-          prevline = prevlinebuf;
-        } else {
-          filterScanline(&out[y * (linebytes + 1) + 1], &in[y * linebytes], prevline, linebytes, bytewidth, type);
-          prevline = &in[y * linebytes];
-        }
-      }
-      TUNE
-      stream.next_in = (z_const unsigned char *)out;
-      stream.avail_in = h * (linebytes + 1);
-      stream.avail_out = UINT_MAX;
-      stream.next_out = dummy;
-
-      deflate_nooutput(&stream, Z_FINISH);
-
-      size[g] = stream.total_out;
-      deflateReset(&stream);
-      total_size += size[g];
-      ranking[g] = g;
+    } else if(signaled.load() <= 0) {
+      for(g = 0; g <= last; ++g) { batch[g] = g; ranking[g] = g; }
+      run_batch(batch, population_size);
+      for(g = 0; g <= last; ++g) total_size += size[g];
     }
     for(i = 0; strategy == LFS_ALL_CHEAP && i < population_size; i++) {
       if(size[i] < best_size) {
@@ -4484,7 +4575,10 @@ static unsigned filter(unsigned char* out, const unsigned char* in, unsigned w, 
       }
     }
     //ctrl-c signals last iteration
-    for(e = 0; strategy == LFS_GENETIC && e < settings->ga.number_of_generations && e_since_best < settings->ga.number_of_stagnations && signaled.load() <= 0; ++e) {
+    /*children always replace the worst individuals, so at least the best survives*/
+    unsigned nchild = settings->ga.number_of_offspring;
+    if(nchild > last) nchild = last;
+    for(e = 0; strategy == LFS_GENETIC && nchild && e < settings->ga.number_of_generations && e_since_best < settings->ga.number_of_stagnations && signaled.load() <= 0; ++e) {
       /*resort rankings*/
       unsigned c, j, t;
       for(i = 1; i < population_size; ++i) {
@@ -4501,7 +4595,15 @@ static unsigned filter(unsigned char* out, const unsigned char* in, unsigned w, 
         }
       } else ++e_since_best;
       /*generate offspring*/
-      for(c = 0; c < settings->ga.number_of_offspring; ++c) {
+      /* Breeding stays strictly sequential: it draws from the RNG in a fixed
+         order, and a child bred early in a generation can be selected as a
+         parent later in the same generation. Scoring does not have to be, and it
+         is where all the time goes -- every genome of the generation is settled
+         before any of them is compressed -- so the whole generation is scored in
+         one batch. The one behavioural change is that tournament selection now
+         weighs individuals by the sizes they had at the start of the generation
+         instead of seeing each child's size the moment it is produced. */
+      for(c = 0; c < nchild; ++c) {
         /*tournament selection*/
         /*parent 1*/
         unsigned selection_size = UINT_MAX;
@@ -4537,57 +4639,28 @@ static unsigned filter(unsigned char* out, const unsigned char* in, unsigned w, 
         for(y = 0; y < h; ++y) {
           if(randomDecimal(r) < settings->ga.mutation_probability) child[y] = randomUInt64(r) % 5;
         }
-        /*evaluate new genome*/
-        total_size -= size[ranking[last - c]];
-        prevline = 0;
-        for(y = 0; y < h; ++y) {
-          type = child[y];
-          out[y * (linebytes + 1)] = type;
-          if(clean) {
-            memcpy(linebuf, &in[y * linebytes], linebytes);
-            filterScanline2(linebuf, prevline, linebytes, type);
-            filterScanline(&out[y * (linebytes + 1) + 1], linebuf, prevline, linebytes, bytewidth, type);
-            memcpy(prevlinebuf, linebuf, linebytes);
-            prevline = prevlinebuf;
-          } else {
-            filterScanline(&out[y * (linebytes + 1) + 1], &in[y * linebytes], prevline, linebytes, bytewidth, type);
-            prevline = &in[y * linebytes];
-          }
-        }
-        TUNE
-
-        stream.next_in = (z_const unsigned char *)out;
-        stream.avail_in = h * (linebytes + 1);
-        stream.avail_out = UINT_MAX;
-        stream.next_out = dummy;
-
-        deflate_nooutput(&stream, Z_FINISH);
-
-        size[ranking[last - c]] = stream.total_out;
-        deflateReset(&stream);
-        total_size += size[ranking[last - c]];
+        /*queue the new genome for scoring*/
+        batch[c] = ranking[last - c];
+        oldsize[c] = size[batch[c]];
       }
+      run_batch(batch, nchild);
+      for(c = 0; c < nchild; ++c) total_size += size[batch[c]] - oldsize[c];
     }
     /*final choice*/
-    prevline = 0;
-    for(y = 0; y < h; ++y) {
-      type = population[ranking[0] * h + y];
-      out[y * (linebytes + 1)] = type;
-      if(clean) {
-        memcpy(linebuf, &in[y * linebytes], linebytes);
-        filterScanline2(linebuf, prevline, linebytes, type);
-        filterScanline(&out[y * (linebytes + 1) + 1], linebuf, prevline, linebytes, bytewidth, type);
-        memcpy(prevlinebuf, linebuf, linebytes);
-        prevline = prevlinebuf;
-      } else {
-        filterScanline(&out[y * (linebytes + 1) + 1], &in[y * linebytes], prevline, linebytes, bytewidth, type);
-        prevline = &in[y * linebytes];
+    applyGenome(out, in, &population[ranking[0] * h], h, linebytes, bytewidth, clean, linebuf, prevlinebuf);
+    for(unsigned t = 0; t < nthreads; ++t) {
+      deflateEnd(&workers[t].stream);
+      if(t) {
+        free(workers[t].buf);
+        free(workers[t].linebuf);
+        free(workers[t].prevlinebuf);
       }
     }
-    deflateEnd(&stream);
     free(population);
     free(size);
     free(ranking);
+    free(batch);
+    free(oldsize);
     if(clean) {
       free(prevlinebuf);
       free(linebuf);
@@ -4950,6 +5023,7 @@ void lodepng_encoder_settings_init(LodePNGEncoderSettings* settings) {
 #ifdef LODEPNG_COMPILE_ANCILLARY_CHUNKS
   settings->text_compression = 1;
 #endif /*LODEPNG_COMPILE_ANCILLARY_CHUNKS*/
+  settings->threads = 1;
   settings->ga.crossover_probability = 0.9;
   settings->ga.mutation_probability = 0.01;
   settings->ga.number_of_generations = UINT_MAX;

@@ -559,6 +559,11 @@ typedef struct LodePNGEncoderSettings {
 
   unsigned quiet;
 
+  /*How many threads the genetic filter finder may use to score candidates in
+  parallel. 0 or 1 keeps it single threaded. The caller owns the machine-wide
+  budget, so this must already account for any outer level of threading.*/
+  unsigned threads;
+
   GeneticAlgorithmSettings ga;
 } LodePNGEncoderSettings;
 

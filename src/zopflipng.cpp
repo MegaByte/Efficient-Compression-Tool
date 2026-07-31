@@ -70,6 +70,10 @@ struct ZopfliPNGOptions {
 
   // Ultra level
   unsigned ultra;
+
+  // Thread budget for the genetic filter search. Set by the caller, which owns
+  // the machine-wide split across --mt-file and the --allfilters trial batch.
+  unsigned threads;
 };
 
 ZopfliPNGOptions::ZopfliPNGOptions()
@@ -77,6 +81,7 @@ ZopfliPNGOptions::ZopfliPNGOptions()
 , lossy_8bit(false)
 , strip(false)
 , keep_color(false)
+, threads(1)
 {
 }
 
@@ -383,6 +388,7 @@ static unsigned TryOptimize(unsigned char* image, size_t imagesize, unsigned w, 
   state.encoder.zlibsettings.custom_context = png_options;
   state.encoder.clean_alpha = png_options->lossy_transparent;
   state.encoder.quiet = png_options->quiet;
+  state.encoder.threads = png_options->threads;
   state.encoder.ga.number_of_generations = png_options->iterations;
   if (png_options->stagnations > 0) state.encoder.ga.number_of_stagnations = png_options->stagnations;
 
@@ -825,9 +831,10 @@ static unsigned ZopfliPNGOptimize(const char * Infile, const std::vector<unsigne
   return 0;
 }
 
-int Zopflipng(bool strip, const char * Infile, bool strict, unsigned Mode, int filter, unsigned multithreading, unsigned quiet, unsigned iterations, unsigned stagnations, unsigned ultra, std::vector<unsigned char>& filter_bank, int filter_index) {
+int Zopflipng(bool strip, const char * Infile, bool strict, unsigned Mode, int filter, unsigned multithreading, unsigned quiet, unsigned iterations, unsigned stagnations, unsigned ultra, std::vector<unsigned char>& filter_bank, int filter_index, unsigned threads) {
   ZopfliPNGOptions png_options;
   png_options.Mode = Mode;
+  png_options.threads = threads;
   png_options.multithreading = multithreading;
   png_options.quiet = quiet;
   /* All bits above the low byte carry the palette-trial budget (main.cpp packs

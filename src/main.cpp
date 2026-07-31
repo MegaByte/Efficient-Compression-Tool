@@ -195,6 +195,19 @@ static unsigned char OptimizePNG(const char * Infile, const ECTOptions& Options)
     int attempt = -1;
     unsigned quiet = !Options.SavingsCounter;
 
+    //Thread budget shared by the two pools nested inside a single file's
+    //optimization: the --allfilters trial batch and the genetic filter
+    //search. Both sit inside --mt-file's per-file threads, so the machine is
+    //split between the levels rather than each file claiming a full-width pool
+    //(4 files x 4 trials would be 16 threads on 12 cores).
+    unsigned pool = 1;
+#ifndef NOMULTI
+    unsigned cores = std::thread::hardware_concurrency();
+    if (!cores) cores = 1;
+    pool = Options.FileMultithreading ? cores / Options.FileMultithreading : cores;
+    if (pool < 1) pool = 1;
+#endif
+
     int x = 1;
     long long size = filesize(Infile);
     if(size < 0){
@@ -240,16 +253,8 @@ static unsigned char OptimizePNG(const char * Infile, const ECTOptions& Options)
             static const unsigned char all_strategies[] = {6, 0, 5, 1, 2, 3, 4, 7, 8, 11, 12, 13, 9, 10};
             unsigned n_trials = Options.Allfiltersbrute ? 14 : 12;
 #ifndef NOMULTI
-            //Trial threads are nested inside --mt-file's per-file threads, so
-            //split the machine between the two levels rather than giving each
-            //file a full-width pool (4 files x 4 trials would be 16 threads on
-            //12 cores). Without --mt-file the batch gets the whole machine.
-            unsigned cores = std::thread::hardware_concurrency();
-            if (!cores) cores = 1;
-            unsigned pool = Options.FileMultithreading ? cores / Options.FileMultithreading : cores;
-            if (pool > n_trials) pool = n_trials;
-            if (pool < 1) pool = 1;
-            if (pool > 1) {
+            unsigned trial_pool = pool > n_trials ? n_trials : pool;
+            if (trial_pool > 1) {
                 //Parallel batch: every trial decodes the same in-memory input
                 //(instead of chaining through the on-disk file) and the file
                 //is written once with the smallest result. Trial deflate runs
@@ -260,13 +265,13 @@ static unsigned char OptimizePNG(const char * Infile, const ECTOptions& Options)
                 for (unsigned k = 0; k < n_trials; k++){
                     packed[k] = all_strategies[k] + Options.palette_sort;
                 }
-                x = ZopflipngBatch(Options.strip, Infile, Options.Strict, _mode, packed, n_trials, pool, Options.DeflateMultithreading, quiet, Options.Iterations, Options.Stagnations, Options.Ultra, filter_bank, attempt + 1);
+                x = ZopflipngBatch(Options.strip, Infile, Options.Strict, _mode, packed, n_trials, trial_pool, Options.DeflateMultithreading, quiet, Options.Iterations, Options.Stagnations, Options.Ultra, filter_bank, attempt + 1);
                 if(x < 0){
                     return 1;
                 }
                 attempt += n_trials;
                 if (Options.Allfiltersbrute || Options.Genetic){
-                    Zopflipng(Options.strip, Infile, Options.Strict, _mode, 14 + Options.palette_sort, Options.DeflateMultithreading, quiet, Options.Iterations, Options.Stagnations, Options.Ultra, filter_bank, ++attempt);
+                    Zopflipng(Options.strip, Infile, Options.Strict, _mode, 14 + Options.palette_sort, Options.DeflateMultithreading, quiet, Options.Iterations, Options.Stagnations, Options.Ultra, filter_bank, ++attempt, pool);
                 }
                 if(Options.strip && x){
                     Optipng(0, Infile, false, 0);
@@ -293,16 +298,16 @@ static unsigned char OptimizePNG(const char * Infile, const ECTOptions& Options)
             if (Options.Allfiltersbrute){
                 Zopflipng(Options.strip, Infile, Options.Strict, _mode, 9 + Options.palette_sort, Options.DeflateMultithreading, quiet, Options.Iterations, Options.Stagnations, Options.Ultra, filter_bank, ++attempt);
                 Zopflipng(Options.strip, Infile, Options.Strict, _mode, 10 + Options.palette_sort, Options.DeflateMultithreading, quiet, Options.Iterations, Options.Stagnations, Options.Ultra, filter_bank, ++attempt);
-                Zopflipng(Options.strip, Infile, Options.Strict, _mode, 14 + Options.palette_sort, Options.DeflateMultithreading, quiet, Options.Iterations, Options.Stagnations, Options.Ultra, filter_bank, ++attempt);
+                Zopflipng(Options.strip, Infile, Options.Strict, _mode, 14 + Options.palette_sort, Options.DeflateMultithreading, quiet, Options.Iterations, Options.Stagnations, Options.Ultra, filter_bank, ++attempt, pool);
             } else if (Options.Genetic) {
-                Zopflipng(Options.strip, Infile, Options.Strict, _mode, 14 + Options.palette_sort, Options.DeflateMultithreading, quiet, Options.Iterations, Options.Stagnations, Options.Ultra, filter_bank, ++attempt);
+                Zopflipng(Options.strip, Infile, Options.Strict, _mode, 14 + Options.palette_sort, Options.DeflateMultithreading, quiet, Options.Iterations, Options.Stagnations, Options.Ultra, filter_bank, ++attempt, pool);
             }
         }
         else if (mode == 9){
-            Zopflipng(Options.strip, Infile, Options.Strict, _mode, filter + Options.palette_sort, Options.DeflateMultithreading, quiet, Options.Iterations, Options.Stagnations, Options.Ultra, filter_bank, ++attempt);
+            Zopflipng(Options.strip, Infile, Options.Strict, _mode, filter + Options.palette_sort, Options.DeflateMultithreading, quiet, Options.Iterations, Options.Stagnations, Options.Ultra, filter_bank, ++attempt, pool);
         }
         else {
-            x = Zopflipng(Options.strip, Infile, Options.Strict, _mode, filter + Options.palette_sort, Options.DeflateMultithreading, quiet, Options.Iterations, Options.Stagnations, Options.Ultra, filter_bank, ++attempt);
+            x = Zopflipng(Options.strip, Infile, Options.Strict, _mode, filter + Options.palette_sort, Options.DeflateMultithreading, quiet, Options.Iterations, Options.Stagnations, Options.Ultra, filter_bank, ++attempt, pool);
             if(x < 0){
                 return 1;
             }
