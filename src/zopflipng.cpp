@@ -494,6 +494,31 @@ static unsigned TryOptimize(unsigned char* image, size_t imagesize, unsigned w, 
     p.dedup = 0;
   }
 
+  // The palette bit depth is chosen as the theoretical minimum for the colour
+  // count (1/2/4/8 bits) and never checked against a real encode. Sub-byte
+  // packing saves raw bytes but destroys byte alignment, so the PNG filters
+  // and LZ77 both work on interleaved samples -- for many images the 8-bit
+  // form compresses better despite being 8x larger before deflate. Try it as
+  // a competing candidate whenever the heuristic picked under 8 bits.
+  if (!error && !png_options->keep_color && state.out_mode.colortype == LCT_PALETTE
+      && state.out_mode.bitdepth < 8) {
+    std::vector<unsigned char> out2;
+    lodepng::State s8;
+    lodepng_color_mode_copy(&s8.info_png.color, &ref_color);
+    s8.info_png.color.bitdepth = 8;
+    s8.encoder.auto_convert = 0;
+    s8.encoder.filter_strategy = state.encoder.filter_strategy;
+    s8.encoder.predefined_filters = state.encoder.predefined_filters;
+    s8.encoder.zlibsettings = state.encoder.zlibsettings;
+    s8.div = state.div;
+    LodePNGPaletteSettings p8;
+    p8.order = LPOS_NONE;
+    if (!lodepng::encode(out2, image, imagesize, w, h, s8, p8)
+        && !out2.empty() && out2.size() < out->size()) {
+      out->swap(out2);
+    }
+  }
+
   // For very small output, also try without palette, it may be smaller thanks
   // to no palette storage overhead.
   unsigned long testboth = out->size();
