@@ -1619,6 +1619,116 @@ static void MergeAndEmitBlocks(const ZopfliOptions* options, int final,
     }
   }
 
+  /* Merging deletes boundaries that stopped paying for themselves. The ones
+     that survive are still standing where a LAZY-parse estimate put them, which
+     is rarely where the optimal parse would have wanted them, so slide each one
+     to its best position. Only the split point between two neighbours moves --
+     the token sequence is untouched -- so like merging this cannot change the
+     decoded bytes.
+
+     Hill-climb on a geometric ladder of offsets: big steps find the basin,
+     small ones land in it, and the ladder keeps this to a few dozen exact cost
+     evaluations per boundary instead of one per token. */
+  for (size_t pass = 0; pass < 2; pass++){
+    unsigned char moved = 0;
+    for (size_t i = 0; i + 1 < nblocks; i++){
+      /* Moving a boundary means recomputing where it falls in the INPUT, which
+         reads litlens as match lengths. In a symbols-form store those are
+         length symbols instead, so the byte arithmetic below would be wrong;
+         such a store never reaches here today, but skip it rather than rely on
+         that. */
+      if (stores[i].symbols || stores[i + 1].symbols) continue;
+      size_t n = stores[i].size + stores[i + 1].size;
+      if (n < 2) continue;
+
+      unsigned short* ll = (unsigned short*)malloc(n * sizeof(unsigned short));
+      unsigned short* dd = (unsigned short*)malloc(n * sizeof(unsigned short));
+      if (!ll || !dd){
+        exit(1);
+      }
+      memcpy(ll, stores[i].litlens, stores[i].size * sizeof(unsigned short));
+      memcpy(dd, stores[i].dists, stores[i].size * sizeof(unsigned short));
+      memcpy(ll + stores[i].size, stores[i + 1].litlens, stores[i + 1].size * sizeof(unsigned short));
+      memcpy(dd + stores[i].size, stores[i + 1].dists, stores[i + 1].size * sizeof(unsigned short));
+
+      size_t split = stores[i].size;
+      double bestcost = cost[i] + cost[i + 1];
+      int bt0 = btypes[i], bt1 = btypes[i + 1];
+      double c0 = cost[i], c1 = cost[i + 1];
+
+      /* Exact cost of one side, picking its block type the same way the
+         emitter will. A fixed-tree block only ever wins when it is small
+         enough that its header dominates, which is the test DeflateDynamicBlock
+         already applies, so skip that half of the work on big ranges. */
+      auto sidecost = [&](size_t lo, size_t hi, int* btype) {
+        double dyn = ZopfliCalculateBlockSize(ll, dd, lo, hi, 2, options->searchext, stores[i].symbols);
+        if (hi - lo < options->trystatic){
+          double fix = ZopfliCalculateBlockSize(ll, dd, lo, hi, 1, options->searchext, stores[i].symbols);
+          if (fix <= dyn){ *btype = 1; return fix; }
+        }
+        *btype = 2;
+        return dyn;
+      };
+
+      /* Pattern search: keep taking the largest step that still improves and
+         halve it when neither direction does. That walks to the same place a
+         full ladder rescan would, for a fraction of the exact cost evaluations. */
+      size_t step = 1;
+      while (step * 2 < n) step *= 2;
+      while (step){
+        unsigned char improved = 0;
+        for (int dir = -1; dir <= 1; dir += 2){
+          size_t cand = dir < 0 ? (split > step ? split - step : 0)
+                                : (split + step < n ? split + step : n);
+          if (cand == 0 || cand == n || cand == split) continue;
+          int q0, q1;
+          double t0 = sidecost(0, cand, &q0);
+          double t1 = sidecost(cand, n, &q1);
+          if (t0 + t1 + 1e-9 < bestcost){
+            bestcost = t0 + t1;
+            split = cand;
+            c0 = t0; c1 = t1;
+            bt0 = q0; bt1 = q1;
+            improved = 1;
+            break;
+          }
+        }
+        if (!improved) step /= 2;
+      }
+
+      if (split != stores[i].size){
+        /* Re-partitioning shifts the byte boundary by however much the tokens
+           that changed sides decode to. */
+        size_t bytes = 0;
+        for (size_t k = 0; k < split; k++) bytes += dd[k] ? ll[k] : 1;
+        free(stores[i].litlens);
+        free(stores[i].dists);
+        free(stores[i + 1].litlens);
+        free(stores[i + 1].dists);
+        stores[i].litlens = (unsigned short*)malloc(split * sizeof(unsigned short));
+        stores[i].dists = (unsigned short*)malloc(split * sizeof(unsigned short));
+        stores[i + 1].litlens = (unsigned short*)malloc((n - split) * sizeof(unsigned short));
+        stores[i + 1].dists = (unsigned short*)malloc((n - split) * sizeof(unsigned short));
+        if (!stores[i].litlens || !stores[i].dists || !stores[i + 1].litlens || !stores[i + 1].dists){
+          exit(1);
+        }
+        memcpy(stores[i].litlens, ll, split * sizeof(unsigned short));
+        memcpy(stores[i].dists, dd, split * sizeof(unsigned short));
+        memcpy(stores[i + 1].litlens, ll + split, (n - split) * sizeof(unsigned short));
+        memcpy(stores[i + 1].dists, dd + split, (n - split) * sizeof(unsigned short));
+        stores[i].size = split;
+        stores[i + 1].size = n - split;
+        bstart[i + 1] = bstart[i] + bytes;
+        btypes[i] = bt0; btypes[i + 1] = bt1;
+        cost[i] = c0; cost[i + 1] = c1;
+        moved = 1;
+      }
+      free(ll);
+      free(dd);
+    }
+    if (!moved) break;
+  }
+
   for (size_t i = 0; i < nblocks; i++){
     size_t start = bstart[i];
     size_t end = i + 1 < nblocks ? bstart[i + 1] : inend;
