@@ -175,7 +175,8 @@ static size_t EncodeTree(const unsigned* ll_lengths,
                          const unsigned* d_lengths,
                          int use_16, int use_17, int use_18, int fuse_8, int fuse_7,
                          unsigned char* bp,
-                         unsigned char* out, size_t* outsize) {
+                         unsigned char* out, size_t* outsize,
+                         size_t* out_clcounts = 0) {
   /* Runlength encoded version of lengths of litlen and dist trees. */
   unsigned* rle = 0;
   unsigned* rle_bits = 0;  /* Extra bits for rle values 16, 17 and 18. */
@@ -318,6 +319,8 @@ static size_t EncodeTree(const unsigned* ll_lengths,
     free(rle_bits);
   }
 
+  if (out_clcounts) memcpy(out_clcounts, clcounts, sizeof(clcounts));
+
   size_t result_size = 14;  /* hlit, hdist, hclen bits */
   result_size += (hclen + 4) * 3;  /* clcl bits */
   for(i = 0; i < 19; i++) {
@@ -409,6 +412,179 @@ static size_t EncodeTreeSizeFromRuns(const TreeRun* runs, unsigned nruns,
   result_size += clcounts[17] * 3;
   result_size += clcounts[18] * 7;
   return result_size;
+}
+
+/* ---------------------------------------------------------------------------
+Optimal run-length description of a FIXED pair of code length arrays.
+
+EncodeTree lays the ll/dist code lengths out with a greedy parse: zero runs are
+eaten by 18 while >= 11 and then by 17, and other runs by one literal followed
+by 16s of six. Five boolean knobs (use_16/17/18, fuse_7/8) and the combo search
+in CalculateTreeSize give it some room, but the parse itself is fixed, and
+greedy is not optimal here -- whether 17 or 18 is the better way to describe a
+given zero run depends on the code length code, which in turn depends on the
+choices made everywhere else in the array.
+
+So search the parse instead of guessing it. For FIXED per-symbol costs the
+cheapest parse is a shortest path over the array: at each position either emit
+that position's own length or open a 16/17/18 run. Symbol 16 repeats "the
+previous code length", which after any valid encoding of the prefix is just
+lld[i-1], so position alone is a sufficient DP state. Costs and parse are then
+alternated to a fixed point -- parse, rebuild the code length code from the
+resulting histogram, re-parse -- keeping the best total actually seen, since
+only the parse step is monotone.
+
+This changes how a tree is DESCRIBED, never the tree itself, the tokens, or the
+decoded bytes, and the result is used only when it beats the greedy encoding.
+--------------------------------------------------------------------------- */
+
+#define TREEPLAN_MAX 320
+
+typedef struct {
+  unsigned char sym[TREEPLAN_MAX];    /* code length symbols 0..18 */
+  unsigned char extra[TREEPLAN_MAX];  /* extra bits value for 16/17/18 */
+  unsigned nsym;
+  unsigned clcl[19];
+  unsigned hlit, hdist, hclen;
+  size_t size;                        /* exact header cost in bits */
+} TreePlan;
+
+/* One shortest-path parse of lld[0..n) under the given per-symbol costs.
+   Fills plan->sym/extra/nsym and returns the histogram in clcounts. */
+static void TreePlanParse(const unsigned char* lld, unsigned n,
+                          const unsigned* cost, TreePlan* plan, size_t* clcounts) {
+  /* dp[i]: cheapest way to describe lld[i..n). back[i]: chosen (symbol, run). */
+  unsigned dp[TREEPLAN_MAX + 1];
+  unsigned char bsym[TREEPLAN_MAX];
+  unsigned char brun[TREEPLAN_MAX];
+  unsigned i;
+
+  dp[n] = 0;
+  for (i = n; i-- > 0; ) {
+    unsigned best = cost[lld[i]] + dp[i + 1];
+    unsigned bs = lld[i], br = 1;
+    unsigned run, r, c;
+
+    if (i) {
+      /* 16 repeats lld[i-1] 3..6 times. */
+      unsigned prev = lld[i - 1];
+      run = 0;
+      while (run < 6 && i + run < n && lld[i + run] == prev) run++;
+      for (r = 3; r <= run; r++) {
+        c = cost[16] + 2 + dp[i + r];
+        if (c < best) { best = c; bs = 16; br = r; }
+      }
+    }
+    if (!lld[i]) {
+      run = 0;
+      while (run < 138 && i + run < n && !lld[i + run]) run++;
+      for (r = 3; r <= run && r <= 10; r++) {
+        c = cost[17] + 3 + dp[i + r];
+        if (c < best) { best = c; bs = 17; br = r; }
+      }
+      for (r = 11; r <= run; r++) {
+        c = cost[18] + 7 + dp[i + r];
+        if (c < best) { best = c; bs = 18; br = r; }
+      }
+    }
+    dp[i] = best;
+    bsym[i] = bs;
+    brun[i] = br;
+  }
+
+  for (i = 0; i < 19; i++) clcounts[i] = 0;
+  plan->nsym = 0;
+  for (i = 0; i < n; ) {
+    unsigned s = bsym[i], r = brun[i];
+    plan->sym[plan->nsym] = s;
+    plan->extra[plan->nsym] = s == 16 ? r - 3 : s == 17 ? r - 3 : s == 18 ? r - 11 : 0;
+    plan->nsym++;
+    clcounts[s]++;
+    i += r;
+  }
+}
+
+/* Best description of these code lengths, or 0 if the plan could not be built.
+   d_lengths must already be patched; the caller compares against the greedy
+   size for the same arrays. */
+static size_t OptimalTreeEncoding(const unsigned* ll_lengths, const unsigned* d_lengths,
+                                  const size_t* seed_clcounts, TreePlan* plan) {
+  static const unsigned order[19] = {
+    16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15
+  };
+  unsigned hlit = 29, hdist = 29;
+  while (hlit && ll_lengths[257 + hlit - 1] == 0) hlit--;
+  while (hdist && d_lengths[hdist] == 0) hdist--;
+  unsigned hlit2 = hlit + 257;
+  unsigned n = hlit2 + hdist + 1;
+  if (n > TREEPLAN_MAX) return 0;
+
+  unsigned char lld[TREEPLAN_MAX];
+  for (unsigned i = 0; i < n; i++) {
+    lld[i] = (unsigned char)(i < hlit2 ? ll_lengths[i] : d_lengths[i - hlit2]);
+  }
+
+  /* Seed the costs from the greedy winner's histogram: it already describes
+     this exact array, so every symbol the parse may need has a real length. */
+  unsigned clcl[19];
+  ZopfliLengthLimitedCodeLengths(seed_clcounts, 19, 7, clcl);
+
+  TreePlan cur;
+  size_t bestsize = 0;
+  for (unsigned iter = 0; iter < 8; iter++) {
+    unsigned cost[19];
+    for (unsigned i = 0; i < 19; i++) {
+      /* A symbol the current code does not carry is not forbidden, just
+         expensive; if the parse wants it anyway the rebuild prices it. */
+      cost[i] = clcl[i] ? clcl[i] : 15;
+    }
+    size_t clcounts[19];
+    TreePlanParse(lld, n, cost, &cur, clcounts);
+    ZopfliLengthLimitedCodeLengths(clcounts, 19, 7, clcl);
+
+    unsigned hclen = 15;
+    while (hclen && clcounts[order[hclen + 4 - 1]] == 0) hclen--;
+
+    size_t size = 14 + (hclen + 4) * 3;
+    for (unsigned i = 0; i < 19; i++) size += clcl[i] * clcounts[i];
+    size += clcounts[16] * 2 + clcounts[17] * 3 + clcounts[18] * 7;
+
+    if (!bestsize || size < bestsize) {
+      bestsize = size;
+      *plan = cur;
+      memcpy(plan->clcl, clcl, sizeof(clcl));
+      plan->hlit = hlit;
+      plan->hdist = hdist;
+      plan->hclen = hclen;
+      plan->size = size;
+    } else {
+      break;  /* converged */
+    }
+  }
+  return bestsize;
+}
+
+static void EncodeTreePlan(const TreePlan* plan, unsigned char* bp,
+                           unsigned char* out, size_t* outsize) {
+  static const unsigned order[19] = {
+    16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15
+  };
+  unsigned clsymbols[19];
+  ZopfliLengthsToSymbols(plan->clcl, 19, 7, clsymbols);
+
+  AddBits(plan->hlit, 5, bp, out, outsize);
+  AddBits(plan->hdist, 5, bp, out, outsize);
+  AddBits(plan->hclen, 4, bp, out, outsize);
+  for (unsigned i = 0; i < plan->hclen + 4u; i++) {
+    AddBits(plan->clcl[order[i]], 3, bp, out, outsize);
+  }
+  for (unsigned i = 0; i < plan->nsym; i++) {
+    unsigned s = plan->sym[i];
+    AddHuffmanBits(clsymbols[s], plan->clcl[s], bp, out, outsize);
+    if (s == 16) AddBits(plan->extra[i], 2, bp, out, outsize);
+    else if (s == 17) AddBits(plan->extra[i], 3, bp, out, outsize);
+    else if (s == 18) AddBits(plan->extra[i], 7, bp, out, outsize);
+  }
 }
 
 /*
@@ -1151,9 +1327,27 @@ static void AddLZ77Block(int btype, int final,
       outpred += CalculateTreeSize(ll_lengths, d_lengths, 2, &best);
     }
     PatchDistanceCodesForBuggyDecoders(d_lengths);
-    EncodeTree(ll_lengths, d_lengths,
-               best & 1, best & 2, best & 4, best & 8 , best & 16 || (hq == 1 && best == 9 && !advanced),
-               bp, *out, outsize);
+    /* Describe the tree as cheaply as it can be described. The greedy
+       run-length parse is measured first (size only, one pass), then the
+       shortest-path parse of the same array; whichever is smaller is emitted.
+       Both encode identical code lengths, so this cannot change the tokens or
+       the decoded bytes -- outpred was sized for the greedy encoding, so a
+       smaller one always fits. */
+    int use_16 = best & 1, use_17 = best & 2, use_18 = best & 4;
+    int fuse_8 = best & 8, fuse_7 = best & 16 || (hq == 1 && best == 9 && !advanced);
+    size_t greedy_clcounts[19];
+    size_t greedy = EncodeTree(ll_lengths, d_lengths, use_16, use_17, use_18,
+                               fuse_8, fuse_7, 0, 0, 0, greedy_clcounts);
+    TreePlan plan;
+    size_t searched = OptimalTreeEncoding(ll_lengths, d_lengths, greedy_clcounts, &plan);
+    if (searched && searched < greedy){
+      outpred -= greedy - searched;
+      EncodeTreePlan(&plan, bp, *out, outsize);
+    }
+    else{
+      EncodeTree(ll_lengths, d_lengths, use_16, use_17, use_18, fuse_8, fuse_7,
+                 bp, *out, outsize);
+    }
   }
   ZopfliLengthsToSymbols(ll_lengths, 288, 15, ll_symbols);
   ZopfliLengthsToSymbols(d_lengths, 32, 15, d_symbols);
