@@ -257,7 +257,7 @@ void ZopfliInitOptions(ZopfliOptions* options, unsigned _mode, unsigned multithr
   options->reuse_costmodel = (!isPNG || mode > 6) && multithreading < 2;
   options->useCache = 1;
   options->ultra = ultra != UINT_MAX ? ultra : (mode >= 5) + (options->numiterations > 60) + (options->numiterations > 90);
-  options->entropysplit = mode < 3;
+  options->entropysplit = 0;  /* was mode < 3 */
   options->greed = isPNG ? mode > 3 ? 258 : 50 : 258;
   options->advanced = mode >= 5;
 }
