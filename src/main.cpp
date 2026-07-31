@@ -201,12 +201,11 @@ static unsigned char OptimizePNG(const char * Infile, const ECTOptions& Options)
         printf("Can't read from %s\n", Infile);
         return 1;
     }
-    if(mode == 9 && !Options.Reuse && !Options.Allfilters){
-        x = Zopflipng(Options.strip, Infile, Options.Strict, 3, 0, Options.DeflateMultithreading, quiet, Options.Iterations, Options.Stagnations, Options.Ultra, filter_bank, ++attempt);
-        if(x < 0){
-            return 1;
-        }
-    }
+    /* A chained mode-3 pre-pass used to run here at -9, writing its result over
+       the input so the real encode started from it. It was not a competing
+       candidate: its only real effect was to sample the OTHER colour-mode
+       threshold (state.div is 3 below -8 and 2 at -8/-9), which TryOptimize now
+       evaluates directly as a candidate. Removing it is smaller and faster. */
     //Disabled as using this causes libpng warnings
     //int filter = Optipng(Options.Mode, Infile, true, Options.Strict || Options.Mode > 1);
     int filter = 0;
