@@ -1537,6 +1537,116 @@ static void DeflateDynamicBlock2(const ZopfliOptions* options, const unsigned ch
 }
 
 
+/* ---------------------------------------------------------------------------
+Re-partitioning runs of adjacent matches.
+
+Two matches that follow each other cover one contiguous stretch of output. Where
+that stretch is split between them is not forced by the data -- it is whatever
+the parser happened to pick -- and moving it changes which length symbols get
+used, which can be cheaper even though the bytes produced are identical. A pair
+covering 260 bytes as 258+2 has to pay for a 2-byte "match" that is not even
+legal; as 130+130 it pays two mid-range length symbols instead.
+
+Only distances already present in the pair are reused, so this is not a
+matchfinder: the search is over where to cut, not over what to point at. A cut
+at offset L is legal when the first distance still copies correctly that far
+forward and the second still copies correctly that far back, both of which are
+pointwise conditions on the input, hence checkable directly and monotone in L.
+
+Everything here preserves the decoded bytes exactly.
+--------------------------------------------------------------------------- */
+
+/* Bits to code one token under the given code, with unused symbols priced high
+   rather than banned so a fresh choice can still be made and re-costed after. */
+static double TokenCost(unsigned litlen, unsigned dist,
+                        const unsigned* ll_lengths, const unsigned* d_lengths) {
+  if (!dist) return ll_lengths[litlen] ? ll_lengths[litlen] : 15;
+  unsigned ls = ZopfliGetLengthSymbol(litlen);
+  unsigned ds = ZopfliGetDistSymbol(dist);
+  return (ll_lengths[ls] ? ll_lengths[ls] : 15) + ZopfliGetLengthExtraBits(litlen)
+       + (d_lengths[ds] ? d_lengths[ds] : 15) + ZopfliGetDistExtraBits(dist);
+}
+
+/* Longest L <= maxlen for which `dist` copies correctly starting at `pos`. */
+static size_t MatchExtent(const unsigned char* in, size_t pos, size_t dist, size_t maxlen) {
+  size_t l = 0;
+  while (l < maxlen && in[pos + l] == in[pos + l - dist]) l++;
+  return l;
+}
+
+/* Re-cut every adjacent match pair in the store under a fixed code. Returns 1
+   if any token changed. Caller re-prices the block exactly and reverts if the
+   change did not actually pay. */
+static unsigned char RepartitionMatches(const unsigned char* in, size_t instart,
+                                        ZopfliLZ77Store* store,
+                                        const unsigned* ll_lengths, const unsigned* d_lengths) {
+  unsigned char changed = 0;
+  size_t pos = instart;
+  for (size_t k = 0; k + 1 < store->size; ) {
+    unsigned l1 = store->litlens[k], dA = store->dists[k];
+    if (!dA) { pos += 1; k++; continue; }
+    unsigned l2 = store->litlens[k + 1], dB = store->dists[k + 1];
+    if (!dB) { pos += l1; k++; continue; }
+
+    size_t total = (size_t)l1 + l2;
+    size_t end = pos + total;
+    double base = TokenCost(l1, dA, ll_lengths, d_lengths)
+                + TokenCost(l2, dB, ll_lengths, d_lengths);
+
+    /* How far the first distance reaches forward, and how early the second can
+       start. Both sets are contiguous because the copy condition is pointwise. */
+    size_t maxA = l1 + MatchExtent(in, pos + l1, dA, (total < ZOPFLI_MAX_MATCH ? total : ZOPFLI_MAX_MATCH) - l1);
+    size_t minB = pos + l1;
+    while (minB > pos && minB - 1 >= dB && end - (minB - 1) <= ZOPFLI_MAX_MATCH
+           && in[minB - 1] == in[minB - 1 - dB]) minB--;
+
+    double bestcost = base;
+    size_t bestl1 = l1;
+    unsigned char merge = 0, mergeuseB = 0;
+
+    size_t lo = minB > pos + ZOPFLI_MIN_MATCH ? minB - pos : (size_t)ZOPFLI_MIN_MATCH;
+    size_t hi = maxA < total - ZOPFLI_MIN_MATCH ? maxA : total - ZOPFLI_MIN_MATCH;
+    for (size_t c = lo; c <= hi; c++) {
+      if (total - c > ZOPFLI_MAX_MATCH) continue;
+      double cost = TokenCost(c, dA, ll_lengths, d_lengths)
+                  + TokenCost(total - c, dB, ll_lengths, d_lengths);
+      if (cost + 1e-9 < bestcost) { bestcost = cost; bestl1 = c; merge = 0; }
+    }
+    /* One match instead of two, when either distance spans the whole stretch. */
+    if (total <= ZOPFLI_MAX_MATCH) {
+      if (maxA >= total) {
+        double cost = TokenCost(total, dA, ll_lengths, d_lengths);
+        if (cost + 1e-9 < bestcost) { bestcost = cost; merge = 1; mergeuseB = 0; }
+      }
+      if (minB <= pos) {
+        double cost = TokenCost(total, dB, ll_lengths, d_lengths);
+        if (cost + 1e-9 < bestcost) { bestcost = cost; merge = 1; mergeuseB = 1; }
+      }
+    }
+
+    if (merge) {
+      store->litlens[k] = (unsigned short)total;
+      store->dists[k] = (unsigned short)(mergeuseB ? dB : dA);
+      memmove(store->litlens + k + 1, store->litlens + k + 2,
+              (store->size - k - 2) * sizeof(unsigned short));
+      memmove(store->dists + k + 1, store->dists + k + 2,
+              (store->size - k - 2) * sizeof(unsigned short));
+      store->size--;
+      changed = 1;
+      /* The merged token may now pair usefully with the next one. */
+      continue;
+    }
+    if (bestl1 != l1) {
+      store->litlens[k] = (unsigned short)bestl1;
+      store->litlens[k + 1] = (unsigned short)(total - bestl1);
+      changed = 1;
+    }
+    pos += store->litlens[k];
+    k++;
+  }
+  return changed;
+}
+
 /*
 Re-evaluates block boundaries after the optimal parse and emits the result.
 
@@ -1727,6 +1837,55 @@ static void MergeAndEmitBlocks(const ZopfliOptions* options, int final,
       free(dd);
     }
     if (!moved) break;
+  }
+
+  /* Re-cut match runs. The search runs under the block's current code, but
+     changing tokens changes that code, so the result is priced exactly and
+     rolled back unless it really is smaller. */
+  for (size_t i = 0; i < nblocks; i++){
+    if (stores[i].symbols || stores[i].size < 2) continue;
+    for (unsigned round = 0; round < 3; round++){
+      unsigned ll_lengths[288], d_lengths[32];
+      GetDynamicLengths(stores[i].litlens, stores[i].dists, 0, stores[i].size,
+                        ll_lengths, d_lengths, 0);
+
+      size_t oldsize = stores[i].size;
+      unsigned short* keepll = (unsigned short*)malloc(oldsize * sizeof(unsigned short));
+      unsigned short* keepdd = (unsigned short*)malloc(oldsize * sizeof(unsigned short));
+      if (!keepll || !keepdd){
+        exit(1);
+      }
+      memcpy(keepll, stores[i].litlens, oldsize * sizeof(unsigned short));
+      memcpy(keepdd, stores[i].dists, oldsize * sizeof(unsigned short));
+
+      if (!RepartitionMatches(in, bstart[i], &stores[i], ll_lengths, d_lengths)){
+        free(keepll); free(keepdd);
+        break;
+      }
+
+      int q;
+      double dyn = ZopfliCalculateBlockSize(stores[i].litlens, stores[i].dists, 0, stores[i].size,
+                                            2, options->searchext, 0);
+      q = 2;
+      double now = dyn;
+      if (stores[i].size < options->trystatic){
+        double fix = ZopfliCalculateBlockSize(stores[i].litlens, stores[i].dists, 0, stores[i].size,
+                                              1, options->searchext, 0);
+        if (fix <= dyn){ now = fix; q = 1; }
+      }
+      if (now + 1e-9 < cost[i]){
+        cost[i] = now;
+        btypes[i] = q;
+        free(keepll); free(keepdd);
+      }
+      else{
+        memcpy(stores[i].litlens, keepll, oldsize * sizeof(unsigned short));
+        memcpy(stores[i].dists, keepdd, oldsize * sizeof(unsigned short));
+        stores[i].size = oldsize;
+        free(keepll); free(keepdd);
+        break;
+      }
+    }
   }
 
   for (size_t i = 0; i < nblocks; i++){
