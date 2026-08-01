@@ -4053,7 +4053,13 @@ static unsigned filter(unsigned char* out, const unsigned char* in, unsigned w, 
              corpus (+0.064%). Ratio wins, so the scorer stays on zlib. */
           scratch[ctxlen] = (unsigned char)type;
           memcpy(scratch + ctxlen + 1, attempt[type], linebytes);
-          deflateTune(&stream, 258, 258, 258, 550 + (settings->filter_style) * 100);
+          /* max_chain 550. It used to be 550 + filter_style*100, but
+             filter_style is one of the fields shifted by opt[]'s 8-field
+             struct being fed 7 values per row, so it actually holds the
+             searchext column -- 2000 below mode 6, i.e. a max_chain of 200550,
+             an exhaustive match search per candidate row. Pinning it is both
+             smaller and, where this strategy is chosen, much faster. */
+          deflateTune(&stream, 258, 258, 258, 550);
           stream.next_in = (z_const unsigned char *)scratch;
           stream.avail_in = ctxlen + 1 + linebytes;
           stream.avail_out = UINT_MAX;
