@@ -525,13 +525,33 @@ static size_t OptimalTreeEncoding(const unsigned* ll_lengths, const unsigned* d_
     lld[i] = (unsigned char)(i < hlit2 ? ll_lengths[i] : d_lengths[i - hlit2]);
   }
 
-  /* Seed the costs from the greedy winner's histogram: it already describes
-     this exact array, so every symbol the parse may need has a real length. */
-  unsigned clcl[19];
-  ZopfliLengthLimitedCodeLengths(seed_clcounts, 19, 7, clcl);
+  /* The parse and the code-length code determine each other, so alternating
+     them lands on a fixed point that depends on where it started -- which is
+     how columbo, searching more widely, could describe an identical length
+     array one bit cheaper. So restart from several different descriptions of
+     the same array (the greedy variants, which each use a different subset of
+     16/17/18, plus a flat cost that prefers none of them) and keep the best
+     fixed point any of them reaches. Each restart is a handful of passes over
+     ~320 entries, so this is nearly free. */
+  static const unsigned char combos[] = {1, 2, 4, 3, 5, 6, 7, 0};
+  const unsigned nseeds = 2 + (unsigned)sizeof(combos);
 
   TreePlan cur;
   size_t bestsize = 0;
+  for (unsigned seed = 0; seed < nseeds; seed++) {
+  size_t seedcounts[19];
+  if (seed == 0) {
+    memcpy(seedcounts, seed_clcounts, sizeof(seedcounts));
+  } else if (seed <= sizeof(combos)) {
+    unsigned char c = combos[seed - 1];
+    EncodeTree(ll_lengths, d_lengths, c & 1, c & 2, c & 4, 0, 0, 0, 0, 0, seedcounts);
+  } else {
+    for (unsigned i = 0; i < 19; i++) seedcounts[i] = 1;
+  }
+  unsigned clcl[19];
+  ZopfliLengthLimitedCodeLengths(seedcounts, 19, 7, clcl);
+
+  size_t localprev = 0;
   for (unsigned iter = 0; iter < 8; iter++) {
     unsigned cost[19];
     for (unsigned i = 0; i < 19; i++) {
@@ -558,9 +578,13 @@ static size_t OptimalTreeEncoding(const unsigned* ll_lengths, const unsigned* d_
       plan->hdist = hdist;
       plan->hclen = hclen;
       plan->size = size;
-    } else {
-      break;  /* converged */
     }
+    /* Convergence is a property of THIS restart, not of the best seen so far:
+       a restart that begins worse than another still has to be allowed to run
+       down to its own fixed point. */
+    if (localprev && size >= localprev) break;
+    localprev = size;
+  }
   }
   return bestsize;
 }
