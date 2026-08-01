@@ -1004,7 +1004,7 @@ int Zopflipng(bool strip, const char * Infile, bool strict, unsigned Mode, int f
    or the first trial failed, matching the sequential ladder which only checks
    the first call), 0 if the file was replaced, 1 if no trial beat the input. */
 int ZopflipngBatch(bool strip, const char * Infile, bool strict, unsigned Mode, const int* trial_filters, unsigned n_trials, unsigned threads, unsigned multithreading, unsigned quiet,
-                   unsigned iterations, unsigned stagnations, unsigned ultra, std::vector<unsigned char>& filter_bank, int first_filter_index) {
+                   unsigned iterations, unsigned stagnations, unsigned ultra, std::vector<unsigned char>& filter_bank, int first_filter_index, unsigned extreme) {
   std::vector<unsigned char> origpng;
   if (lodepng::load_file(origpng, Infile)) {
     fprintf(stderr, "Could not load PNG %s\n", Infile);
@@ -1069,6 +1069,7 @@ int ZopflipngBatch(bool strip, const char * Infile, bool strict, unsigned Mode, 
       png_options.iterations = iterations;
       png_options.stagnations = stagnations;
       png_options.ultra = ultra;
+      png_options.extreme = extreme;
       if (apng) png_options.keep_color = true;
       trials[i].error = ZopfliPNGOptimizeCore(Infile, origpng, png_options, &trials[i].result, filter,
                                               filter == 6 ? disk_filters : no_filters, palette_filter, &trials[i].new_filters, &trials[i].h);

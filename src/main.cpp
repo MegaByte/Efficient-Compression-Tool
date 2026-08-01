@@ -268,6 +268,17 @@ static unsigned char OptimizePNG(const char * Infile, const ECTOptions& Options)
             unsigned n_trials = Options.Allfiltersbrute ? 14 : 12;
 #ifndef NOMULTI
             unsigned trial_pool = pool > n_trials ? n_trials : pool;
+            //Racing inside each trial is a second level of threads under this
+            //one, so split the machine between them rather than multiplying
+            //(12 trials x 16 variants would be 192 threads on 12 cores). When
+            //the racing alone can fill the machine the pool collapses to 1 and
+            //the sequential ladder below runs instead, which is byte-identical
+            //and is already extreme-aware.
+            if (Options.Extreme > 1) {
+                trial_pool = pool / Options.Extreme;
+                if (trial_pool < 1) trial_pool = 1;
+                if (trial_pool > n_trials) trial_pool = n_trials;
+            }
             if (trial_pool > 1) {
                 //Parallel batch: every trial decodes the same in-memory input
                 //(instead of chaining through the on-disk file) and the file
@@ -279,7 +290,7 @@ static unsigned char OptimizePNG(const char * Infile, const ECTOptions& Options)
                 for (unsigned k = 0; k < n_trials; k++){
                     packed[k] = all_strategies[k] + Options.palette_sort;
                 }
-                x = ZopflipngBatch(Options.strip, Infile, Options.Strict, _mode, packed, n_trials, trial_pool, Options.DeflateMultithreading, quiet, Options.Iterations, Options.Stagnations, Options.Ultra, filter_bank, attempt + 1);
+                x = ZopflipngBatch(Options.strip, Infile, Options.Strict, _mode, packed, n_trials, trial_pool, Options.DeflateMultithreading, quiet, Options.Iterations, Options.Stagnations, Options.Ultra, filter_bank, attempt + 1, Options.Extreme);
                 if(x < 0){
                     return 1;
                 }
