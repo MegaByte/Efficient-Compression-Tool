@@ -75,6 +75,13 @@ typedef struct ZopfliOptions {
     search, so different seeds land in different local optima; extreme mode runs
     several and keeps the smallest result.*/
   unsigned seed;
+  /*How heavily the previous iteration's statistics are mixed into the next
+    cost model (zopfli-krzymod's --si; 0.5 means half as important as the
+    current ones). Steers where the iteration converges.*/
+  float statweight;
+  /*One in this many symbol frequencies is randomized on a stagnated restart
+    (krzymod's --rm). Controls how far a restart jumps.*/
+  unsigned ranmod;
 
   /*When using more than one iteration, this will save the found matches on the first run so they don't need to be found again. Uses large amounts of memory.*/
   unsigned useCache;

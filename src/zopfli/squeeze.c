@@ -147,15 +147,15 @@ static unsigned Ran(RanState* state) {
   return (state->m_z << 16) + state->m_w;  /* 32-bit result. */
 }
 
-static void RandomizeFreqs(RanState* state, size_t* freqs, int n) {
+static void RandomizeFreqs(RanState* state, size_t* freqs, int n, unsigned ranmod) {
   for (int i = 0; i < n; i++) {
-    if ((Ran(state) >> 4) % 3 == 0) freqs[i] = freqs[Ran(state) % n];
+    if ((Ran(state) >> 4) % ranmod == 0) freqs[i] = freqs[Ran(state) % n];
   }
 }
 
-static void RandomizeStatFreqs(RanState* state, SymbolStats* stats) {
-  RandomizeFreqs(state, stats->litlens, 288);
-  RandomizeFreqs(state, stats->dists, 32);
+static void RandomizeStatFreqs(RanState* state, SymbolStats* stats, unsigned ranmod) {
+  RandomizeFreqs(state, stats->litlens, 288, ranmod);
+  RandomizeFreqs(state, stats->dists, 32, ranmod);
   stats->litlens[256] = 1;  /* End symbol. */
 }
 
@@ -1154,12 +1154,12 @@ static void ZopfliLZ77Optimal(const ZopfliOptions* options,
       -68 B at --iterations=20) but consistently hurts photographic-alpha PNGs
       (+77/+168 B across two -9 sets, palette/flat slightly improved), so PNG
       keeps the always-on smoothing. */
-      AddWeightedStatFreqs(&stats, 1.0, &laststats, .5, &stats);
+      AddWeightedStatFreqs(&stats, 1.0, &laststats, options->statweight, &stats);
       CalculateStatistics(&stats);
     }
     if (i > 6 && cost == lastcost) {
       CopyStats(&beststats, &stats);
-      RandomizeStatFreqs(&ran_state, &stats);
+      RandomizeStatFreqs(&ran_state, &stats, options->ranmod ? options->ranmod : 3);
       CalculateStatistics(&stats);
       lastrandomstep = i;
     }

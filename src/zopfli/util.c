@@ -262,6 +262,11 @@ void ZopfliInitOptions(ZopfliOptions* options, unsigned _mode, unsigned multithr
      while modes 3-6, which iterate, gain 0.01-0.065% from it. */
   options->reuse_costmodel = (!isPNG || mode > 6) && multithreading < 2
                              && options->numiterations > 1;
+  /*Search-diversification knobs. Defaults reproduce the unperturbed search;
+    --extreme varies them per racing variant.*/
+  options->seed = 0;
+  options->statweight = 0.5f;
+  options->ranmod = 3;
   options->useCache = 1;
   options->ultra = ultra != UINT_MAX ? ultra : (mode >= 5) + (options->numiterations > 60) + (options->numiterations > 90);
   options->entropysplit = 0;  /* was mode < 3 */
