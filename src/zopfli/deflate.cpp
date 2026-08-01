@@ -1574,6 +1574,181 @@ static size_t MatchExtent(const unsigned char* in, size_t pos, size_t dist, size
   return l;
 }
 
+/* ---------------------------------------------------------------------------
+Optimal re-partition of a WHOLE run of adjacent matches.
+
+Re-cutting one pair at a time reaches a local optimum but cannot see that a run
+of three or four matches might be better expressed as a different number of
+pieces altogether. For a maximal run this does the exact thing instead: a
+shortest path over the run's output bytes, where at each offset the choice is a
+literal or a match at any distance the run already uses.
+
+Still not a matchfinder -- the distance set is exactly the distances already in
+the run, so nothing new is ever pointed at, and the bytes produced are unchanged
+by construction. Two things keep it cheap. For a fixed distance the longest
+legal match at every offset follows from one backward recurrence,
+E[p] = in[p]==in[p-d] ? E[p+1]+1 : 0, so after that the search does no byte
+comparisons at all. And every length inside one length symbol codes to the same
+number of bits, so only the top of each symbol's range is worth trying.
+--------------------------------------------------------------------------- */
+
+#define REPART_MAX_DISTS 4
+#define REPART_MAX_SPAN 65536
+
+/* Largest length coding to the same length symbol as `len`. Tabulated once:
+   this sits in the innermost loop of the run search, and rescanning the symbol
+   table there cost more than the whole rest of the search. */
+static const unsigned short* LengthGroupTops(void) {
+  static const std::vector<unsigned short> t = [](){
+    std::vector<unsigned short> v(ZOPFLI_MAX_MATCH + 1, 0);
+    for (unsigned len = ZOPFLI_MIN_MATCH; len <= ZOPFLI_MAX_MATCH; len++) {
+      unsigned sym = ZopfliGetLengthSymbol(len);
+      unsigned top = len;
+      while (top < ZOPFLI_MAX_MATCH && ZopfliGetLengthSymbol(top + 1) == sym) top++;
+      v[len] = (unsigned short)top;
+    }
+    return v;
+  }();
+  return &t[0];
+}
+
+/* Shortest path over one run. Returns the cost, and appends the chosen tokens
+   to out*. Returns -1 if the run was skipped. */
+static double RepartitionRun(const unsigned char* in, size_t pos, size_t span,
+                             const unsigned short* dset, unsigned ndist,
+                             const unsigned* ll_lengths, const unsigned* d_lengths,
+                             std::vector<unsigned short>& outll,
+                             std::vector<unsigned short>& outdd) {
+  /* Reused across runs: these are the only allocations in the search. */
+  static thread_local std::vector<float> cost;
+  static thread_local std::vector<unsigned short> pieceLen, pieceDist, E;
+  cost.assign(span + 1, 0.0f);
+  pieceLen.assign(span + 1, 0);
+  pieceDist.assign(span + 1, 0);
+  /* E[d][p]: longest copy at offset p using dset[d], capped inside the run. */
+  E.assign((size_t)ndist * (span + 1), 0);
+  const unsigned short* gtop = LengthGroupTops();
+
+  for (unsigned d = 0; d < ndist; d++) {
+    unsigned short* e = &E[(size_t)d * (span + 1)];
+    size_t dist = dset[d];
+    e[span] = 0;
+    for (size_t p = span; p-- > 0; ) {
+      size_t abs = pos + p;
+      if (abs >= dist && in[abs] == in[abs - dist]) {
+        unsigned v = e[p + 1] + 1;
+        if (v > ZOPFLI_MAX_MATCH) v = ZOPFLI_MAX_MATCH;
+        if (v > span - p) v = (unsigned)(span - p);
+        e[p] = (unsigned short)v;
+      } else {
+        e[p] = 0;
+      }
+    }
+  }
+
+  cost[span] = 0;
+  for (size_t p = span; p-- > 0; ) {
+    double best = TokenCost(in[pos + p], 0, ll_lengths, d_lengths) + cost[p + 1];
+    unsigned bl = 0, bd = 0;
+    for (unsigned d = 0; d < ndist; d++) {
+      unsigned maxlen = E[(size_t)d * (span + 1) + p];
+      if (maxlen < ZOPFLI_MIN_MATCH) continue;
+      for (unsigned len = ZOPFLI_MIN_MATCH; len <= maxlen; ) {
+        unsigned top = gtop[len];
+        unsigned use = top < maxlen ? top : maxlen;
+        double c = TokenCost(use, dset[d], ll_lengths, d_lengths) + cost[p + use];
+        if (c < best) { best = c; bl = use; bd = dset[d]; }
+        len = top + 1;
+      }
+    }
+    cost[p] = (float)best;
+    pieceLen[p] = (unsigned short)bl;
+    pieceDist[p] = (unsigned short)bd;
+  }
+
+  for (size_t p = 0; p < span; ) {
+    if (pieceLen[p]) {
+      outll.push_back(pieceLen[p]);
+      outdd.push_back(pieceDist[p]);
+      p += pieceLen[p];
+    } else {
+      outll.push_back(in[pos + p]);
+      outdd.push_back(0);
+      p++;
+    }
+  }
+  return cost[0];
+}
+
+/* Re-partition every maximal run of >= 3 adjacent matches in the store under a
+   fixed code. Returns 1 if any token changed; the caller re-prices the block
+   exactly and reverts if it did not pay. */
+static unsigned char RepartitionRuns(const unsigned char* in, size_t instart,
+                                     ZopfliLZ77Store* store,
+                                     const unsigned* ll_lengths, const unsigned* d_lengths) {
+  std::vector<unsigned short> outll, outdd;
+  outll.reserve(store->size);
+  outdd.reserve(store->size);
+  unsigned char changed = 0;
+  size_t pos = instart;
+
+  for (size_t k = 0; k < store->size; ) {
+    if (!store->dists[k]) {
+      outll.push_back(store->litlens[k]);
+      outdd.push_back(0);
+      pos += 1; k++;
+      continue;
+    }
+    size_t run = k, span = 0;
+    while (run < store->size && store->dists[run]) { span += store->litlens[run]; run++; }
+
+    unsigned short dset[REPART_MAX_DISTS];
+    unsigned ndist = 0;
+    for (size_t j = k; j < run && ndist < REPART_MAX_DISTS; j++) {
+      unsigned char seen = 0;
+      for (unsigned t = 0; t < ndist; t++) if (dset[t] == store->dists[j]) seen = 1;
+      if (!seen) dset[ndist++] = store->dists[j];
+    }
+
+    if (run - k < 3 || span > REPART_MAX_SPAN) {
+      for (size_t j = k; j < run; j++) {
+        outll.push_back(store->litlens[j]);
+        outdd.push_back(store->dists[j]);
+      }
+    } else {
+      double now = 0;
+      for (size_t j = k; j < run; j++) {
+        now += TokenCost(store->litlens[j], store->dists[j], ll_lengths, d_lengths);
+      }
+      size_t mark = outll.size();
+      double got = RepartitionRun(in, pos, span, dset, ndist, ll_lengths, d_lengths, outll, outdd);
+      if (got + 1e-9 < now) {
+        changed = 1;
+      } else {
+        outll.resize(mark); outdd.resize(mark);
+        for (size_t j = k; j < run; j++) {
+          outll.push_back(store->litlens[j]);
+          outdd.push_back(store->dists[j]);
+        }
+      }
+    }
+    pos += span;
+    k = run;
+  }
+
+  if (changed) {
+    store->litlens = (unsigned short*)realloc(store->litlens, outll.size() * sizeof(unsigned short));
+    store->dists = (unsigned short*)realloc(store->dists, outdd.size() * sizeof(unsigned short));
+    if (!store->litlens || !store->dists){
+      exit(1);
+    }
+    memcpy(store->litlens, &outll[0], outll.size() * sizeof(unsigned short));
+    memcpy(store->dists, &outdd[0], outdd.size() * sizeof(unsigned short));
+    store->size = outll.size();
+  }
+  return changed;
+}
+
 /* Re-cut every adjacent match pair in the store under a fixed code. Returns 1
    if any token changed. Caller re-prices the block exactly and reverts if the
    change did not actually pay. */
@@ -1850,6 +2025,8 @@ static void MergeAndEmitBlocks(const ZopfliOptions* options, int final,
                         ll_lengths, d_lengths, 0);
 
       size_t oldsize = stores[i].size;
+      /* RepartitionRuns may reallocate and resize the store, so the snapshot is
+         restored into a fresh allocation rather than over the old one. */
       unsigned short* keepll = (unsigned short*)malloc(oldsize * sizeof(unsigned short));
       unsigned short* keepdd = (unsigned short*)malloc(oldsize * sizeof(unsigned short));
       if (!keepll || !keepdd){
@@ -1858,7 +2035,16 @@ static void MergeAndEmitBlocks(const ZopfliOptions* options, int final,
       memcpy(keepll, stores[i].litlens, oldsize * sizeof(unsigned short));
       memcpy(keepdd, stores[i].dists, oldsize * sizeof(unsigned short));
 
-      if (!RepartitionMatches(in, bstart[i], &stores[i], ll_lengths, d_lengths)){
+      unsigned char touched = RepartitionMatches(in, bstart[i], &stores[i], ll_lengths, d_lengths);
+      /* The whole-run search visits every output byte of every run, which is
+         cheap next to a 40-iteration parse and decidedly not next to a 2-
+         iteration one: at -3 it costs 25% more CPU for 0.006%, where at -9 it
+         is 3% for a result of the same order. So it is reserved for the modes
+         that have already bought that kind of effort. */
+      if (options->numiterations >= 40){
+        touched |= RepartitionRuns(in, bstart[i], &stores[i], ll_lengths, d_lengths);
+      }
+      if (!touched){
         free(keepll); free(keepdd);
         break;
       }
@@ -1879,10 +2065,11 @@ static void MergeAndEmitBlocks(const ZopfliOptions* options, int final,
         free(keepll); free(keepdd);
       }
       else{
-        memcpy(stores[i].litlens, keepll, oldsize * sizeof(unsigned short));
-        memcpy(stores[i].dists, keepdd, oldsize * sizeof(unsigned short));
+        free(stores[i].litlens);
+        free(stores[i].dists);
+        stores[i].litlens = keepll;
+        stores[i].dists = keepdd;
         stores[i].size = oldsize;
-        free(keepll); free(keepdd);
         break;
       }
     }
