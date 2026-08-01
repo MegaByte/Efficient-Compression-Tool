@@ -121,10 +121,36 @@ static unsigned CustomPNGDeflate(unsigned char** out, size_t* outsize, const uns
        matchfinder state, so changing it reshapes the whole stream -- on one
        1.7MB photo the mode's own value costs 1.8% against another. Variant 0
        is always the untouched baseline, so racing can only help. */
-    struct Variant { unsigned seed; unsigned skipdynamic; };
+    /* Axes, in the order they earn their place. skipdynamic and the restart
+       seed were measured here; num, greed, statweight and ranmod are the four
+       knobs zopfli-krzymod exposes (--bsr, --mls, --si, --rm) that ECT had
+       compiled in. Its other two search knobs are already covered: --ohh is
+       the fuse_7/fuse_8 flags, which the shortest-path code-length parse
+       subsumes, and --brotli is OptimizeHuffmanCountsForRlezop, which
+       GetAdvancedLengths already races. Zero means "leave the mode's value".
+       num is bounded by blocksplitter.c's NUM (9): it indexes fixed-size stack
+       arrays there, so unlike krzymod's --bsr it cannot be raised freely. */
+    struct Variant { unsigned seed, skipdynamic, num, greed, ranmod; float statweight; };
     static const Variant variants[] = {
-      {0, 0}, {0, 400}, {1, 0}, {0, 800}, {2, 0}, {1, 400}, {3, 0}, {2, 800},
-      {4, 0}, {3, 400}, {5, 0}, {4, 800}, {6, 0}, {5, 400}, {7, 0}, {6, 800},
+      /* Ordered by measured worth, because --extreme=N takes the first N:
+         skipdynamic and the seed are the two that were measured here, so they
+         fill the first eight; the krzymod axes extend the table beyond that. */
+      {0,   0, 0,   0, 0, 0.0f},   /* untouched baseline, always first */
+      {0, 400, 0,   0, 0, 0.0f},
+      {1,   0, 0,   0, 0, 0.0f},
+      {0, 800, 0,   0, 0, 0.0f},
+      {2,   0, 0,   0, 0, 0.0f},
+      {1, 400, 0,   0, 0, 0.0f},
+      {0, 200, 0,   0, 0, 0.0f},
+      {3,   0, 0,   0, 0, 0.0f},
+      {0,   0, 0,   0, 0, 0.25f},
+      {2, 800, 0,   0, 0, 0.0f},
+      {0,   0, 0,   0, 2, 0.0f},
+      {4,   0, 0,   0, 0, 0.0f},
+      {0,   0, 3,   0, 0, 0.0f},
+      {1, 400, 0,   0, 0, 0.75f},
+      {0,   0, 0, 100, 0, 0.0f},
+      {5,   0, 5,   0, 4, 0.0f},
     };
     const unsigned nvar = (unsigned)(sizeof(variants) / sizeof(variants[0]));
     auto body = [&](unsigned k) {
@@ -132,6 +158,10 @@ static unsigned CustomPNGDeflate(unsigned char** out, size_t* outsize, const uns
       const Variant& v = variants[k % nvar];
       o.seed = v.seed + (k / nvar) * 977u;
       if (v.skipdynamic) o.skipdynamic = v.skipdynamic;
+      if (v.num) o.num = v.num;
+      if (v.greed) o.greed = v.greed;
+      if (v.ranmod) o.ranmod = v.ranmod;
+      if (v.statweight > 0.0f) o.statweight = v.statweight;
       o.multithreading = 0;  /* the race already uses the cores */
       unsigned char bp2 = 0;
       ZopfliDeflate(&o, 1, in, insize, &bp2, &outs[k], &sizes[k]);

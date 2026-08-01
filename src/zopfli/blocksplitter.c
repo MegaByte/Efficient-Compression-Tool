@@ -118,6 +118,8 @@ static size_t FindMinimum(SplitCostContext* context, size_t start, size_t end, u
   size_t i;
   size_t p[NUM];
   double vp[NUM];
+  /* p/vp are fixed at NUM entries, so a larger num would run off them. */
+  assert(options->num <= NUM);
   double prevstore = -1;
   size_t besti;
   double best = ZOPFLI_LARGE_FLOAT;
