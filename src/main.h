@@ -36,6 +36,8 @@ struct ECTOptions{
   bool Allfiltersbrute = false;
   bool Allfilterscheap = false;
   bool Genetic = false;
+  //Number of differently-seeded parses raced per deflate (0/1 = one attempt).
+  unsigned Extreme = 0;
 #ifdef FS_SUPPORTED
   bool Recurse = false;
 #endif
@@ -50,7 +52,7 @@ struct ECTOptions{
 int Optipng(unsigned level, const char * Infile, bool force_no_palette, unsigned clean_alpha);
 /* threads is the budget for the genetic filter search (filter 14); every other
    strategy is single threaded here and ignores it. */
-int Zopflipng(bool strip, const char * Infile, bool strict, unsigned Mode, int filter, unsigned multithreading, unsigned quiet, unsigned iterations, unsigned stagnations, unsigned ultra, std::vector<unsigned char>& filter_bank, int filter_index, unsigned threads = 1);
+int Zopflipng(bool strip, const char * Infile, bool strict, unsigned Mode, int filter, unsigned multithreading, unsigned quiet, unsigned iterations, unsigned stagnations, unsigned ultra, std::vector<unsigned char>& filter_bank, int filter_index, unsigned threads = 1, unsigned extreme = 0);
 #ifndef NOMULTI
 int ZopflipngBatch(bool strip, const char * Infile, bool strict, unsigned Mode, const int* trial_filters, unsigned n_trials, unsigned threads, unsigned multithreading, unsigned quiet, unsigned iterations, unsigned stagnations, unsigned ultra, std::vector<unsigned char>& filter_bank, int first_filter_index);
 #endif

@@ -71,6 +71,10 @@ typedef struct ZopfliOptions {
   unsigned searchext;
 
   unsigned reuse_costmodel;
+  /*Perturbs the optimal parser's randomized restarts. The parse is a heuristic
+    search, so different seeds land in different local optima; extreme mode runs
+    several and keeps the smallest result.*/
+  unsigned seed;
 
   /*When using more than one iteration, this will save the found matches on the first run so they don't need to be found again. Uses large amounts of memory.*/
   unsigned useCache;

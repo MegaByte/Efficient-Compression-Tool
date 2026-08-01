@@ -131,9 +131,13 @@ typedef struct RanState {
   unsigned m_w, m_z;
 } RanState;
 
-static void InitRanState(RanState* state) {
-  state->m_w = 1;
-  state->m_z = 2;
+static void InitRanState(RanState* state, unsigned seed) {
+  /*Golden-ratio/LCG odd multipliers so consecutive seeds diverge immediately
+    rather than producing near-identical streams.*/
+  state->m_w = 1 + seed * 2654435761u;
+  state->m_z = 2 + seed * 1013904223u;
+  if (!state->m_w) state->m_w = 1;
+  if (!state->m_z) state->m_z = 2;
 }
 
 /* Get random number: "Multiply-With-Carry" generator of G. Marsaglia */
@@ -1024,7 +1028,7 @@ static void ZopfliLZ77Optimal(const ZopfliOptions* options,
 
   if (!length_array) exit(1); /* Allocation failed. */
 
-  InitRanState(&ran_state);
+  InitRanState(&ran_state, options->seed);
   ZopfliInitLZ77Store(&currentstore);
 
   /* Do regular deflate, then loop multiple shortest path runs, each time using

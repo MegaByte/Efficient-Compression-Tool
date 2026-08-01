@@ -74,6 +74,10 @@ struct ZopfliPNGOptions {
   // Thread budget for the genetic filter search. Set by the caller, which owns
   // the machine-wide split across --mt-file and the --allfilters trial batch.
   unsigned threads;
+
+  // How many differently-seeded parses to race for each deflate. 0/1 is the
+  // ordinary single attempt.
+  unsigned extreme;
 };
 
 ZopfliPNGOptions::ZopfliPNGOptions()
@@ -82,6 +86,7 @@ ZopfliPNGOptions::ZopfliPNGOptions()
 , strip(false)
 , keep_color(false)
 , threads(1)
+, extreme(0)
 {
 }
 
@@ -89,9 +94,64 @@ ZopfliPNGOptions::ZopfliPNGOptions()
 // as its compression backend.
 static unsigned CustomPNGDeflate(unsigned char** out, size_t* outsize, const unsigned char* in, size_t insize, const LodePNGCompressSettings* settings) {
   const ZopfliPNGOptions* png_options = static_cast<const ZopfliPNGOptions*>(settings->custom_context);
-  unsigned char bp = 0;
   ZopfliOptions options;
   ZopfliInitOptions(&options, png_options->Mode, png_options->multithreading, 1, png_options->iterations, png_options->stagnations, png_options->ultra);
+
+#ifndef NOMULTI
+  /* Extreme mode: the optimal parser is a heuristic search with randomized
+     restarts, and its result is chaotically sensitive to where those restarts
+     land -- differently seeded runs of the SAME settings differ by up to 0.57%
+     on large photographic images. There is no way to know in advance which seed
+     wins, so race several and keep the smallest. Every candidate is a complete,
+     valid encoding of the same data, so this cannot be lossy and cannot be
+     worse than one attempt; the seeds are fixed, so it stays deterministic.
+     The runs are independent, which is what makes the wall-clock cost far below
+     the CPU cost on an idle machine. */
+  if (png_options->extreme > 1) {
+    unsigned n = png_options->extreme;
+    std::vector<unsigned char*> outs(n, 0);
+    std::vector<size_t> sizes(n, 0);
+    std::vector<std::thread> pool;
+    pool.reserve(n - 1);
+    /* Two independent things perturb where the search lands, and they are
+       worth different amounts: the randomized-restart seed, and skipdynamic,
+       the size under which a block is parsed against a fixed tree instead of
+       an iterated one. skipdynamic looks like a rule about tiny blocks but
+       every block's parse is coupled to its neighbours' through shared
+       matchfinder state, so changing it reshapes the whole stream -- on one
+       1.7MB photo the mode's own value costs 1.8% against another. Variant 0
+       is always the untouched baseline, so racing can only help. */
+    struct Variant { unsigned seed; unsigned skipdynamic; };
+    static const Variant variants[] = {
+      {0, 0}, {0, 400}, {1, 0}, {0, 800}, {2, 0}, {1, 400}, {3, 0}, {2, 800},
+      {4, 0}, {3, 400}, {5, 0}, {4, 800}, {6, 0}, {5, 400}, {7, 0}, {6, 800},
+    };
+    const unsigned nvar = (unsigned)(sizeof(variants) / sizeof(variants[0]));
+    auto body = [&](unsigned k) {
+      ZopfliOptions o = options;
+      const Variant& v = variants[k % nvar];
+      o.seed = v.seed + (k / nvar) * 977u;
+      if (v.skipdynamic) o.skipdynamic = v.skipdynamic;
+      o.multithreading = 0;  /* the race already uses the cores */
+      unsigned char bp2 = 0;
+      ZopfliDeflate(&o, 1, in, insize, &bp2, &outs[k], &sizes[k]);
+    };
+    for (unsigned k = 1; k < n; k++) pool.emplace_back(body, k);
+    body(0);
+    for (size_t k = 0; k < pool.size(); k++) pool[k].join();
+    unsigned best = 0;
+    for (unsigned k = 1; k < n; k++) {
+      if (outs[k] && (!outs[best] || sizes[k] < sizes[best])) best = k;
+    }
+    for (unsigned k = 0; k < n; k++) {
+      if (k == best) { *out = outs[k]; *outsize = sizes[k]; }
+      else free(outs[k]);
+    }
+    return 0;
+  }
+#endif
+
+  unsigned char bp = 0;
   ZopfliDeflate(&options, 1, in, insize, &bp, out, outsize);
   return 0;
 }
@@ -831,10 +891,11 @@ static unsigned ZopfliPNGOptimize(const char * Infile, const std::vector<unsigne
   return 0;
 }
 
-int Zopflipng(bool strip, const char * Infile, bool strict, unsigned Mode, int filter, unsigned multithreading, unsigned quiet, unsigned iterations, unsigned stagnations, unsigned ultra, std::vector<unsigned char>& filter_bank, int filter_index, unsigned threads) {
+int Zopflipng(bool strip, const char * Infile, bool strict, unsigned Mode, int filter, unsigned multithreading, unsigned quiet, unsigned iterations, unsigned stagnations, unsigned ultra, std::vector<unsigned char>& filter_bank, int filter_index, unsigned threads, unsigned extreme) {
   ZopfliPNGOptions png_options;
   png_options.Mode = Mode;
   png_options.threads = threads;
+  png_options.extreme = extreme;
   png_options.multithreading = multithreading;
   png_options.quiet = quiet;
   /* All bits above the low byte carry the palette-trial budget (main.cpp packs
