@@ -4003,12 +4003,26 @@ static unsigned filter(unsigned char* out, const unsigned char* in, unsigned w, 
     size_t smallest = 0;
     unsigned type = 0, bestType = 0;
 
+    /* Rows of already-committed output a candidate is priced against. Scoring a
+       row on its own asks the wrong question: the row's real cost in the final
+       stream is dominated by how well it matches the rows above it, and every
+       filter choice looks nearly the same in isolation (five candidates
+       typically land within a few bytes of each other). Prefixing the bytes that
+       will actually precede it -- filter type bytes included, so this is the
+       real stream -- prices the cross-row matches instead of just the row.
+       Deflate is causal, so the prefix costs the same for all five candidates
+       and cancels out of the comparison. */
+    const size_t ctxrows = 2;
+    size_t scratchcap = (ctxrows + 1) * (linebytes + 1);
+    unsigned char* scratch = (unsigned char*)lodepng_malloc(scratchcap);
+    if(!scratch) return 83;
+
     z_stream stream;
     stream.zalloc = 0;
     stream.zfree = 0;
     stream.opaque = 0;
 
-    int err = deflateInit2(&stream, 3, Z_DEFLATED, windowbits(linebytes), 3, Z_FILTERED);
+    int err = deflateInit2(&stream, 3, Z_DEFLATED, windowbits(scratchcap), 3, Z_FILTERED);
     if(err != Z_OK) return 83;
 
     for(type = 0; type != 5; ++type) {
@@ -4018,6 +4032,10 @@ static unsigned filter(unsigned char* out, const unsigned char* in, unsigned w, 
 
     for(y = 0; y != h && !error; ++y) { /*try the 5 filter types*/
       memcpy(rem, &in2[y * linebytes], linebytes * clean);
+      /*The context is the same for all five candidates, so stage it once.*/
+      size_t ctx = y < ctxrows ? y : ctxrows;
+      size_t ctxlen = ctx * (linebytes + 1);
+      memcpy(scratch, &out[(y - ctx) * (linebytes + 1)], ctxlen);
       for(type = 0; type != 5; ++type) {
         size_t size = 0;
         if(clean) {
@@ -4033,9 +4051,11 @@ static unsigned filter(unsigned char* out, const unsigned char* in, unsigned w, 
              -3 --allfilters, identical output there), but it changes which
              filter wins on the DEFAULT path and costs +25KB over a 196-file
              corpus (+0.064%). Ratio wins, so the scorer stays on zlib. */
+          scratch[ctxlen] = (unsigned char)type;
+          memcpy(scratch + ctxlen + 1, attempt[type], linebytes);
           deflateTune(&stream, 258, 258, 258, 550 + (settings->filter_style) * 100);
-          stream.next_in = (z_const unsigned char *)attempt[type];
-          stream.avail_in = linebytes;
+          stream.next_in = (z_const unsigned char *)scratch;
+          stream.avail_in = ctxlen + 1 + linebytes;
           stream.avail_out = UINT_MAX;
           stream.next_out = (unsigned char *)1;
 
@@ -4067,6 +4087,7 @@ static unsigned filter(unsigned char* out, const unsigned char* in, unsigned w, 
     }
 
     deflateEnd(&stream);
+    free(scratch);
     for(type = 0; type != 5; ++type) free(attempt[type]);
 
   } else if(strategy == LFS_INCREMENTAL || strategy == LFS_INCREMENTAL2 || strategy == LFS_INCREMENTAL3) {
