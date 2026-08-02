@@ -1890,15 +1890,17 @@ static std::vector<int> pal_memon_order(const uint32_t* C, int n) {
   return ord;
 }
 
-/* pingo v1.26 "+0xd variant" ordering (reverse-engineered from FUN_14002eeb0; see
-   ../pingo/reports/v126_diff/). Single-ended greedy: seed = highest-degree node,
-   then repeatedly append the unused entry maximising its POSITION/RECENCY-weighted
-   co-occurrence to already-placed entries (sum_k M[e][placed[k]] * (k+1); later
-   placements weigh more). Distinct from ZENG (head/tail deque) and MEMON
-   (Hamiltonian path). EMPIRICAL: loses to ECT's existing orders (2/23 wins, both
-   noise; net +2478B vs best static) — confirms pingo's own oracle (the v1.26 variant
-   never beats the base ordering on real images). Kept as a faithful reference. */
-static std::vector<int> pal_pingo126_order(const uint32_t* C, int n) {
+/* Single-ended greedy chain on RECENCY-WEIGHTED co-occurrence: seed with the
+   highest-degree node, then repeatedly append the unused entry maximising
+   sum_k M[e][placed[k]] * (k+1), so recently-placed neighbours count for more.
+   Distinct from ZENG (head/tail deque) and MEMON (Hamiltonian path), which
+   weigh all placed entries equally.
+
+   As a standalone ordering this loses to the others (2/23 wins, both noise;
+   net +2478B against the best static order), so it is not offered as a trial.
+   It is retained only as a GA seed, where a distinct-but-weak ordering still
+   contributes diversity to the starting population. */
+static std::vector<int> pal_recency_weighted_chain(const uint32_t* C, int n) {
   std::vector<int> placed; std::vector<char> used(n, 0);
   int seed = 0; uint64_t bestdeg = 0;
   for(int i = 0; i < n; i++) { uint64_t d = 0; for(int j = 0; j < n; j++) d += C[(size_t)i*n+j]; if(d > bestdeg) { bestdeg = d; seed = i; } }
@@ -2458,7 +2460,7 @@ static void optimize_palette(LodePNGColorMode* mode_out, const uint32_t* image,
       std::vector<uint64_t> pop_cnt(n,0); for(size_t pix=0;pix<(size_t)w*h;pix++) pop_cnt[idximg[pix]]++;
       /* NEAREST_WEIGHT seed: color-distance chain divided by popularity */
       seeds.push_back(pal_nn_chain(palette_in,n,pop_cnt.data(),0));
-      /* Zeng + Memon + PINGO126 + NEAREST_NEIGHBOR + NEAREST_COMBINED seeds (H+V co-occurrence) */
+      /* Zeng + Memon + recency-weighted + NEAREST_NEIGHBOR + NEAREST_COMBINED seeds (H+V co-occurrence) */
       { std::vector<uint32_t> C((size_t)n*n,0u); pal_build_cooccurrence(image,w,h,palette_in,n,C.data());
         /* Zeng */
         { std::vector<char> pl(n,0); uint32_t bw=0; int si=0,sj=1; for(int a=0;a<n;a++)for(int b=a+1;b<n;b++){uint32_t wv=C[a*n+b]; if(wv>bw){bw=wv;si=a;sj=b;}}
@@ -2471,7 +2473,7 @@ static void optimize_palette(LodePNGColorMode* mode_out, const uint32_t* image,
           std::sort(ed.begin(),ed.end(),[](const std::pair<uint32_t,std::pair<int,int> >&x,const std::pair<uint32_t,std::pair<int,int> >&y){return x.first>y.first;});
           int mg=0; for(size_t e=0;e<ed.size()&&mg<n-1;++e){int a=ed[e].second.first,b=ed[e].second.second; if(dg[a]>=2||dg[b]>=2)continue; int ra=a;while(uf[ra]!=ra){uf[ra]=uf[uf[ra]];ra=uf[ra];} int rb=b;while(uf[rb]!=rb){uf[rb]=uf[uf[rb]];rb=uf[rb];} if(ra==rb)continue; (l0[a]<0?l0[a]:l1[a])=b;(l0[b]<0?l0[b]:l1[b])=a;dg[a]++;dg[b]++;uf[ra]=rb;mg++;}
           std::vector<char> vs(n,0); std::vector<int> s; for(int st=0;st<n;st++){if(vs[st]||dg[st]>1)continue;int cu=st,cm=-1;while(cu>=0&&!vs[cu]){vs[cu]=1;s.push_back(cu);int nx=(l0[cu]!=cm&&l0[cu]>=0&&!vs[l0[cu]])?l0[cu]:(l1[cu]!=cm&&l1[cu]>=0&&!vs[l1[cu]])?l1[cu]:-1;cm=cu;cu=nx;}} for(int st=0;st<n;st++)if(!vs[st]){vs[st]=1;s.push_back(st);} seeds.push_back(s); }
-        seeds.push_back(pal_pingo126_order(C.data(),n));                       /* PINGO126 */
+        seeds.push_back(pal_recency_weighted_chain(C.data(),n));              /* recency-weighted */
         seeds.push_back(pal_nn_chain(palette_in,n,0,C.data()));                /* NEAREST_NEIGHBOR */
         seeds.push_back(pal_nn_chain(palette_in,n,pop_cnt.data(),C.data()));   /* NEAREST_COMBINED */
       }
@@ -3842,8 +3844,6 @@ static void filterScanline2(unsigned char* scanline, const unsigned char* prevli
   }
 }
 
-extern "C" size_t ZopfliLZ77LazyLauncher(const unsigned char* in,
-                              size_t instart, size_t inend, unsigned fs);
 
 /* log2 approximation. A slight bit faster than std::log. */
 static float flog2(float f)
@@ -4068,7 +4068,7 @@ static unsigned filter(unsigned char* out, const unsigned char* in, unsigned w, 
           filterScanline(attempt[type], &in[y * linebytes], prevline, linebytes, bytewidth, type);
         }
 
-        if(settings->filter_style < 2 || 1) {
+        {
           /* Measured twice: libdeflate's size-only probe is FASTER here once
              its matchfinder tables are size-dispatched (-10.5% on
              -3 --allfilters, identical output there), but it changes which
@@ -4092,8 +4092,6 @@ static unsigned filter(unsigned char* out, const unsigned char* in, unsigned w, 
 
           size = stream.total_out;
           deflateReset(&stream);
-        } else {
-          size = ZopfliLZ77LazyLauncher(attempt[type], 0, linebytes, settings->filter_style);
         }
 
         /*check if this is smallest size (or if type == 0 it's the first case so always store the values)*/
