@@ -67,6 +67,13 @@ enum { BLEND_SOURCE = 0, BLEND_OVER = 1 };
    not biased by ignoring what the box itself costs. */
 const size_t kFrameOverhead = 54;
 
+/* Unchanged runs no longer than this are written out instead of being blanked;
+   see the third candidate in DeriveFrame. Swept over the corpus: 0 (never keep
+   a run, i.e. the plain OVER candidate) costs 6671 bytes against it, and the
+   curve is flat from 6 to 8 and rises again by 16, so the exact value is not
+   load-bearing. */
+const unsigned kKeepRun = 8;
+
 /* Bounds the one buffer that scales with both dimensions of the problem: the
    sequence of displayed canvases the frame derivation diffs against, at four
    bytes per pixel per frame. Animations past it are handled conservatively,
@@ -677,15 +684,56 @@ void DeriveFrame(const unsigned char* dst, const unsigned char* target, unsigned
     memcpy(&plain[(size_t)r * w * 4], target + (((size_t)(y0 + r) * cw + x0) * 4), (size_t)w * 4);
   }
 
+  /* Whether an unchanged pixel is left out is a per-pixel choice, not a
+     per-frame one: OVER blanking all of them and SOURCE blanking none are the
+     two ends of a range. Blanking pays on a long run, which deflates to
+     nothing, and costs on a short one, which just punches a hole through
+     otherwise smooth data and breaks the filter's predictions on both sides.
+     So a third candidate keeps short runs and blanks the rest. A run can only
+     be kept where writing the target through OVER is the identity: opaque
+     replaces, fully transparent leaves the destination alone, and partial
+     alpha over itself is neither. */
+  std::vector<unsigned char> mixed;
+  bool mixed_ok = false;
+  if (over_ok) {
+    mixed = over;
+    for (unsigned r = 0; r < h; r++) {
+      const unsigned char* d = dst + (((size_t)(y0 + r) * cw + x0) * 4);
+      const unsigned char* t = target + (((size_t)(y0 + r) * cw + x0) * 4);
+      unsigned char* s = &mixed[(size_t)r * w * 4];
+      unsigned c = 0;
+      while (c < w) {
+        if (memcmp(d + c * 4, t + c * 4, 4)) { c++; continue; }
+        unsigned run = c, fillable = 1;
+        while (run < w && !memcmp(d + run * 4, t + run * 4, 4)) {
+          if (t[run * 4 + 3] && t[run * 4 + 3] != 255) fillable = 0;
+          run++;
+        }
+        if (fillable && run - c <= kKeepRun) {
+          memcpy(s + c * 4, t + c * 4, (size_t)(run - c) * 4);
+          mixed_ok = true;
+        }
+        c = run;
+      }
+    }
+  }
+
   size_t plain_cost = scorer->Score(&plain[0], w, h);
+  size_t best_cost = plain_cost;
+  int best = 0;
   if (over_ok) {
     size_t over_cost = scorer->Score(&over[0], w, h);
-    if (over_cost <= plain_cost) {
-      out->blend_op = BLEND_OVER;
-      out->rgba.swap(over);
-      out->cost = over_cost + kFrameOverhead;
-      return;
+    if (over_cost <= best_cost) { best_cost = over_cost; best = 1; }
+    if (mixed_ok) {
+      size_t mixed_cost = scorer->Score(&mixed[0], w, h);
+      if (mixed_cost < best_cost) { best_cost = mixed_cost; best = 2; }
     }
+  }
+  if (best) {
+    out->blend_op = BLEND_OVER;
+    out->rgba.swap(best == 1 ? over : mixed);
+    out->cost = best_cost + kFrameOverhead;
+    return;
   }
   out->blend_op = BLEND_SOURCE;
   out->rgba.swap(plain);
