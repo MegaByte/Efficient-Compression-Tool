@@ -268,7 +268,15 @@ void ZopfliInitOptions(ZopfliOptions* options, unsigned _mode, unsigned multithr
   options->statweight = 0.5f;
   options->ranmod = 3;
   options->useCache = 1;
-  options->ultra = ultra != UINT_MAX ? ultra : (mode >= 5) + (options->numiterations > 60) + (options->numiterations > 90);
+  /* Ultra runs extra whole-block refinement passes after the main loop. Level 1
+     is nearly free and slightly positive; levels 2 and 3 are not. Measured over
+     a 32-file set at -9: ultra 1 costs 0.6% time for -45 B, ultra 2 costs
+     **9.5x the CPU** for -166 B (-0.005%).
+     It used to be derived from the iteration count, so --iterations>60 silently
+     forced ultra=2 and >90 forced ultra=3 -- asking for more iterations bought
+     an order of magnitude more time for a rounding error, without asking. Level
+     now follows the mode alone; --ultra=i selects it explicitly. */
+  options->ultra = ultra != UINT_MAX ? ultra : (mode >= 5);
   options->entropysplit = 0;  /* was mode < 3 */
   options->greed = isPNG ? mode > 3 ? 258 : 50 : 258;
   options->advanced = mode >= 5;
