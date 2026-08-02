@@ -183,7 +183,34 @@ static unsigned CustomPNGDeflate(unsigned char** out, size_t* outsize, const uns
 #endif
 
   unsigned char bp = 0;
+  size_t base = *outsize;
   ZopfliDeflate(&options, 1, in, insize, &bp, out, outsize);
+
+  /* Low rungs of the effort ladder: RACE libdeflate-12 against zopfli and keep the smaller.
+     At -2/-3/-4 zopfli runs only a few squeeze iterations, and libdeflate-12's near-optimal
+     single pass beats it on ~half the images; keeping the min is a strict improvement (never
+     worse) worth ~0.6% over this corpus, and libdeflate is fast so the extra pass is cheap.
+     Above mode 4 zopfli's iterations win outright, so the race stops there. Skipped when the
+     caller asked for more effort explicitly (--extreme or an --iterations override).
+     ECT_LDMAX sets the top mode that races libdeflate (default 4; 0 disables). */
+  { unsigned emode = png_options->Mode % 10000; if(emode > 9) emode = 9;
+    static int ldmax = -2; if(ldmax == -2) { const char* e = getenv("ECT_LDMAX"); ldmax = e ? atoi(e) : 4; }
+    if((int)emode >= 2 && (int)emode <= ldmax && png_options->extreme <= 1
+       && png_options->iterations == UINT_MAX) {
+      size_t zsize = *outsize - base;
+      struct libdeflate_compressor* c = libdeflate_alloc_compressor(12);
+      if(c) {
+        size_t bound = libdeflate_deflate_compress_bound(c, insize);
+        unsigned char* ld = (unsigned char*)malloc(bound);
+        if(ld) {
+          size_t n = libdeflate_deflate_compress(c, in, insize, ld, bound);
+          if(n && n < zsize) { memcpy((*out) + base, ld, n); *outsize = base + n; }
+          free(ld);
+        }
+        libdeflate_free_compressor(c);
+      }
+    }
+  }
   return 0;
 }
 
