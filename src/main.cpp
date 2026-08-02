@@ -74,7 +74,8 @@ static void Usage() {
             " --extreme[=i]     Race i perturbed parses per deflate and keep the smallest\n"
             "                   (default 8, max 64). Runs them in parallel: i times the\n"
             "                   CPU, but little extra wall time on an idle machine\n"
-            " --pal_sort=i      Try i different PNG palette filtering strategies (up to 300)\n"
+            " --pal_sort=i      Try i of the distinct PNG palette orderings (max 135, of\n"
+            "                   which only 45 exist for a palette without alpha)\n"
             " --ultra=i         Ultra level (0-3)\n"
 #ifndef NOMULTI
             " --mt-deflate      Use per block multithreading in Deflate\n"
@@ -705,9 +706,16 @@ int main(int argc, const char * argv[]) {
                 if (Options.Extreme > 64) {Options.Extreme = 64;}
             }
             else if (strncmp(argv[i], "--pal_sort=", 11) == 0){
+                //The trial loop enumerates order x priority x transparency x
+                //direction. Orders 4-8 rank every entry outright, so priority
+                //and direction cannot change their result and are skipped,
+                //leaving 4*5*3*2 + 5*1*3*1 = 135 distinct palettes for an image
+                //with alpha and 4*5*1*2 + 5*1*1*1 = 45 without. The old cap of
+                //300 was more than twice the space that exists: everything
+                //above 135 asked for palettes the enumeration cannot produce.
                 Options.palette_sort = atoi(argv[i] + 11) << 8;
-                if(Options.palette_sort > 300 << 8){
-                    Options.palette_sort = 300 << 8;
+                if(Options.palette_sort > 135 << 8){
+                    Options.palette_sort = 135 << 8;
                 }
             }
 
