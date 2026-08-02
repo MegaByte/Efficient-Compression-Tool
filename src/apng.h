@@ -42,6 +42,11 @@ unsigned ECTEncodeAPNGFrame(const unsigned char* raw, size_t rawsize, unsigned w
                             const unsigned char* predefined_filters,
                             std::vector<unsigned char>* out);
 
+/* Rewrite the zlib-bearing ancillary chunks (iCCP, zTXt, iTXt) with zopfli and
+   convert large tEXt to zTXt, whenever that makes them smaller. Same pass the
+   still-PNG path runs over the chunks it carries across. */
+void ECTRecompressChunks(std::vector<std::vector<unsigned char> > chunks[3], const ECTFrameParams& p);
+
 /* Palette-order trials in measured-worth order. The table lives in
    zopflipng.cpp next to the still-PNG trial loop that motivated its ordering;
    the APNG system walks the same list to order a palette shared by every

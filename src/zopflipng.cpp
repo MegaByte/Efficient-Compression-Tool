@@ -985,6 +985,19 @@ static void RecompressChunks(std::vector<std::vector<unsigned char> > chunks[3],
   }
 }
 
+/* Same pass, for the APNG system: an animation carries the identical ancillary
+   chunks a still PNG does, and they compress the same way. */
+void ECTRecompressChunks(std::vector<std::vector<unsigned char> > chunks[3], const ECTFrameParams& p) {
+  ZopfliPNGOptions png_options;
+  png_options.Mode = p.Mode;
+  png_options.multithreading = p.multithreading;
+  png_options.quiet = p.quiet;
+  png_options.iterations = p.iterations;
+  png_options.stagnations = p.stagnations;
+  png_options.ultra = p.ultra;
+  RecompressChunks(chunks, &png_options);
+}
+
 /* Decode + encode one strategy trial from in-memory PNG bytes. Pure with
    respect to shared state: fills *new_filters with the encode's per-row filter
    types and *out_h with the image height, but touches neither the filter bank

@@ -1431,6 +1431,11 @@ int OptimizeAPNG(const char* Infile, const APNGOptions& opt) {
   const bool zero_hidden = !opt.strict;
   const unsigned threads = opt.threads ? opt.threads : 1;
 
+  /* The chunks that come across untouched are still worth recompressing, and
+     they do not depend on anything the frame work decides, so this runs once
+     for whichever build path ends up producing the file. */
+  if (!opt.strip) ECTRecompressChunks(a.anc, FrameParams(opt, threads, 0));
+
   /* The animation the file describes today. Everything below is checked
      against it. 16-bit frames and partial-alpha OVER blends are not something
      the diff path can reproduce, and Composite reports the latter. */
