@@ -34,12 +34,14 @@ endif()
 
 add_executable(ect
   main.cpp
+  apng.cpp
   gztools.cpp
   jpegtran.cpp
   LzFind.c
   support.cpp
   zopflipng.cpp
   # Add headers so they get added to things like Xcode projects
+  apng.h
   gztools.h
   LzFind.h
   main.h

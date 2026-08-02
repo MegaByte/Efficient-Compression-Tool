@@ -4,6 +4,7 @@
 //  Copyright (c) 2014-2026 Felix Hanau.
 
 #include "main.h"
+#include "apng.h"
 #include "support.h"
 #include "gztools.h"
 #include "miniz/miniz.h"
@@ -217,6 +218,41 @@ static unsigned char OptimizePNG(const char * Infile, const ECTOptions& Options)
     if(size < 0){
         printf("Can't read from %s\n", Infile);
         return 1;
+    }
+
+    //An animation is optimized as an animation: its frames are the file, and
+    //the still path can only ever touch the default image. See apng.cpp.
+    if (ECTIsAnimatedPNG(Infile)) {
+        //Rewriting frames means re-encoding them, and that only exists above
+        //mode 1: ZopfliInitOptions returns early below mode 2 and leaves most
+        //of ZopfliOptions uninitialized. So an animation is optimized at mode
+        //2, the same bump --reuse takes for the same reason. Handing it to the
+        //still path instead is not an option -- that path rewrites IHDR for
+        //the default image alone, which silently destroys every frame of an
+        //interlaced animation.
+        APNGOptions ao;
+        ao.Mode = mode == 1 ? _mode - (_mode % 10000) + 2 : _mode;
+        ao.palette_sort = Options.palette_sort;
+        ao.strip = Options.strip;
+        ao.strict = Options.Strict;
+        ao.allfilters = Options.Allfilters;
+        ao.allfiltersbrute = Options.Allfiltersbrute;
+        ao.allfilterscheap = Options.Allfilterscheap;
+        ao.genetic = Options.Genetic;
+        ao.reuse = Options.Reuse;
+        ao.multithreading = Options.DeflateMultithreading;
+        ao.quiet = quiet;
+        ao.iterations = Options.Iterations;
+        ao.stagnations = Options.Stagnations;
+        ao.ultra = Options.Ultra;
+        ao.threads = pool;
+        ao.extreme = Options.Extreme;
+        int res = OptimizeAPNG(Infile, ao);
+        //Anything the APNG system will not touch (a malformed animation) falls
+        //through to the still path, which is what handled it before.
+        if (res != ECT_APNG_NOT_APNG) {
+            return res == ECT_APNG_ERROR;
+        }
     }
     /* A chained mode-3 pre-pass used to run here at -9, writing its result over
        the input so the real encode started from it. It was not a competing

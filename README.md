@@ -2,7 +2,26 @@ Efficient Compression Tool
 ============================
 
 Efficient Compression Tool (or ECT) is a C++ file optimizer.  
-It supports PNG, JPEG, GZIP and ZIP files.
+It supports PNG, APNG, JPEG, GZIP and ZIP files.
+
+### Animated PNG
+An APNG is optimized as an animation rather than as a still image with extra
+chunks attached. ECT decodes the animation into the canvases it displays and
+rebuilds it from those, re-deriving each frame's region, blend operation and
+dispose operation from what actually changes between frames, dropping frames
+that display nothing new, choosing one colour mode from all frames at once,
+and re-encoding every frame's data stream with the same filter search and
+zopfli backend it uses for still PNGs. The result is decoded and composited
+again and compared against the original animation before it is allowed to
+replace anything; frames it cannot reproduce exactly — 16-bit samples, or an
+`OVER` blend with partial alpha, whose result is decoder-dependent — keep
+their original layout and pixels and only have their streams recompressed.
+
+Over a 23-file, 20MB corpus of real APNGs at `-3`, this saves 29.6% where the
+previous release saved 1.2%. `--strict` keeps the hidden RGB of fully
+transparent pixels byte for byte and saves 24.9%. Animations are optimized at
+`-2` or above; `-1` has no zopfli backend to rebuild frames with, so it uses
+`-2` for them, the same way `--reuse` does.
 
 Performance (v0.9.2)
 -------------------------

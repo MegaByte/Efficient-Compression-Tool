@@ -35,6 +35,7 @@
 #include "lodepng/lodepng_util.h"
 #include "zopfli/deflate.h"
 #include "main.h"
+#include "apng.h"
 #include "lodepng/lodepng.h"
 #include "support.h"
 #include "zlib/zlib.h"
@@ -546,6 +547,68 @@ static const unsigned char kPaletteTrialOrder[135][4] = {
   {0,1,2,1}, {2,4,1,0}, {2,4,2,0}, {4,4,2,1}, {5,4,2,1},
   {6,4,2,1}, {7,4,2,1}, {8,4,0,1}, {8,4,1,1}, {8,4,2,1},
 };
+
+unsigned ECTPaletteTrialCount(void) {
+  return sizeof(kPaletteTrialOrder) / sizeof(kPaletteTrialOrder[0]);
+}
+
+void ECTPaletteTrial(unsigned i, int k[4]) {
+  k[0] = kPaletteTrialOrder[i][0];
+  k[1] = kPaletteTrialOrder[i][1];
+  k[2] = kPaletteTrialOrder[i][2];
+  k[3] = kPaletteTrialOrder[i][3];
+}
+
+/* --- APNG bridge ---------------------------------------------------------
+   One frame of an animation, encoded as a standalone PNG whose IDAT payload
+   the APNG system transplants into an fdAT chunk. The colour mode is pinned on
+   both sides because IHDR/PLTE are shared by every frame, so none of the
+   colour-mode candidates TryOptimize weighs apply here -- that choice is made
+   once for the whole animation. Everything below it is the still-PNG path. */
+unsigned ECTEncodeAPNGFrame(const unsigned char* raw, size_t rawsize, unsigned w, unsigned h,
+                            const LodePNGColorMode* raw_mode, const LodePNGColorMode* png_mode,
+                            const ECTFrameParams& p, int filter,
+                            const unsigned char* predefined_filters,
+                            std::vector<unsigned char>* out) {
+  ZopfliPNGOptions png_options;
+  png_options.Mode = p.Mode;
+  png_options.multithreading = p.multithreading;
+  png_options.quiet = p.quiet;
+  png_options.iterations = p.iterations;
+  png_options.stagnations = p.stagnations;
+  png_options.ultra = p.ultra;
+  png_options.threads = p.threads;
+  png_options.extreme = p.extreme;
+
+  lodepng::State state;
+  state.encoder.zlibsettings.custom_deflate = CustomPNGDeflate;
+  state.encoder.zlibsettings.custom_context = &png_options;
+  state.encoder.clean_alpha = p.clean_alpha;
+  state.encoder.quiet = p.quiet;
+  state.encoder.threads = p.threads;
+  state.encoder.ga.number_of_generations = UINT_MAX;
+  if (p.stagnations > 0) state.encoder.ga.number_of_stagnations = p.stagnations;
+
+  ZopfliOptions dummyoptions;
+  ZopfliInitOptions(&dummyoptions, p.Mode, 0, 0, p.iterations, p.stagnations, p.ultra);
+  state.encoder.filter_style = dummyoptions.filter_style;
+  state.encoder.text_compression = 0;
+  state.encoder.filter_strategy = (LodePNGFilterStrategy)filter;
+  state.encoder.predefined_filters = predefined_filters;
+  state.encoder.auto_convert = 0;
+  state.div = p.Mode == 2 ? 6 : p.Mode < 8 ? 3 : 2;
+  lodepng_color_mode_copy(&state.info_raw, raw_mode);
+  lodepng_color_mode_copy(&state.info_png.color, png_mode);
+
+  LodePNGPaletteSettings pal;
+  pal.order = LPOS_NONE;
+  pal.dedup = 0;
+  out->clear();
+  /* state.out_mode is only written by an auto_convert encode, and neither
+     lodepng_state_init nor the destructor touches it -- so with the mode
+     pinned it stays uninitialized and must not be cleaned up. */
+  return lodepng::encode(*out, raw, rawsize, w, h, state, pal);
+}
 
 // Tries to optimize given a single PNG filter strategy.
 // Returns 0 if ok, other value for error
