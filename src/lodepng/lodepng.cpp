@@ -4568,7 +4568,18 @@ static unsigned filter(unsigned char* out, const unsigned char* in, unsigned w, 
     size_t popcnt = 0;
     signal(SIGINT, sig_handler);
     /*evaluate initial population*/
-    memcpy(population, settings->predefined_filters, h * population_size);
+    /* predefined_filters is the seed population, but only LFS_PREDEFINED and
+       LFS_GENETIC make the caller supply one: LFS_ALL_CHEAP derives all three
+       of its genomes below and overwrites whatever is here, so it is reached
+       with a null pointer (ect --allfilters-c crashed here). Seed randomly
+       when nothing was given so the genetic search still has a population. */
+    if(settings->predefined_filters) {
+      memcpy(population, settings->predefined_filters, h * population_size);
+    } else if(strategy == LFS_GENETIC) {
+      for(size_t k = 0; k < h * population_size; ++k) population[k] = randomUInt64(r) % 5;
+    } else {
+      memset(population, 0, h * population_size);
+    }
     /* for very small images, try every combination instead of genetic algorithm */
     if(strategy == LFS_GENETIC && h * flog2(5) < flog2(population_size * settings->ga.number_of_stagnations)) {
       /*The enumeration counter/candidate lives in population[h..2h), the best
