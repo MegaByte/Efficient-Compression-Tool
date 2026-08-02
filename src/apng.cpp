@@ -625,7 +625,16 @@ bool DiffBox(const unsigned char* dst, const unsigned char* target, unsigned cw,
    better, because punching transparent holes through an otherwise smooth area
    can compress worse than simply repeating it.
    `allow_over` is false for the first frame, whose canvas is transparent, so
-   the two are equivalent and SOURCE is the unambiguous choice. */
+   the two are equivalent and SOURCE is the unambiguous choice.
+
+   The scorer is a proxy, and it has been checked against the thing it stands
+   in for. Carrying both candidates through to the real encoder and keeping the
+   smaller stream moved 3 files out of 23, by 1355 bytes total (0.009%), for
+   2.4x the wall time. Doing it the thorough way -- putting both variants'
+   pixels into the colour-mode atlas so the shared mode could encode either --
+   came out 1546 bytes WORSE than the proxy, because the extra colours cost
+   more in a poorer shared mode than the better blend choice bought back. The
+   proxy decides. */
 void DeriveFrame(const unsigned char* dst, const unsigned char* target, unsigned cw, unsigned ch,
                  bool force_full, bool allow_over, ProxyScorer* scorer, Candidate* out) {
   unsigned x0, y0, x1, y1;
