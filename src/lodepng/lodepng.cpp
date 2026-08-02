@@ -2131,7 +2131,13 @@ static void optimize_palette(LodePNGColorMode* mode_out, const uint32_t* image,
             const int a2 = c2[3];
             dist += (a - a2) * (a - a2);
           }
-          dist /= (color_tree_get(&tree, c2[0], c2[1], c2[2], c2[3]) + 1);
+          /* Divide the colour distance by popularity SQUARED. Sweeping the exponent
+             (ECT_POPEXP experiments) found the NEAREST_WEIGHT chain is unimodally best at
+             ~pop^2 on indexed corpora (css-ig, Cocos): k=0/1 and k>3 are worse. Squaring
+             pulls the chain harder toward frequent colours, which is what the popularity
+             weighting is for. */
+          { double pop = (double)(color_tree_get(&tree, c2[0], c2[1], c2[2], c2[3]) + 1);
+            dist /= pop * pop; }
           if (dist < bestdist) {
             bestdist = dist;
             best = j;
