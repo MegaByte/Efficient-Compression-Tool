@@ -930,6 +930,9 @@ unsigned lodepng_add_text(LodePNGInfo* info, const char* key, const char* str) {
 
 void lodepng_clear_text(LodePNGInfo* info) {
   LodePNGText_cleanup(info);
+  /*cleanup only deconstructs; re-init so the pointers and count are not left
+    dangling for the next cleanup to free a second time (upstream c572511)*/
+  LodePNGText_init(info);
 }
 
 static void LodePNGIText_init(LodePNGInfo* info) {
@@ -970,6 +973,7 @@ static unsigned LodePNGIText_copy(LodePNGInfo* dest, const LodePNGInfo* source) 
 
 void lodepng_clear_itext(LodePNGInfo* info) {
   LodePNGIText_cleanup(info);
+  LodePNGIText_init(info);
 }
 
 static unsigned lodepng_add_itext_sized(LodePNGInfo* info, const char* key, const char* langtag,
@@ -3598,9 +3602,22 @@ static unsigned addChunk_IDAT(ucvector* out, const unsigned char* data, size_t d
   unsigned char* zlib = 0;
   size_t zlibsize = 0;
 
+  size_t pos = 0;
+  /* Max chunk length allowed by the specification is 2147483647 bytes, and
+     lodepng_chunk_createv takes the length as `unsigned`, so a single oversized
+     IDAT would have been written with a truncated or spec-invalid length rather
+     than rejected. Split it instead, as upstream does (0cc108e). */
+  const size_t max_chunk_length = 2147483647u;
+
   error = lodepng_zlib_compress(&zlib, &zlibsize, data, datasize, zlibsettings);
-  if(!error) {
-    error = lodepng_chunk_createv(out, zlibsize, "IDAT", zlib);
+  while(!error) {
+    if(zlibsize - pos > max_chunk_length) {
+      error = lodepng_chunk_createv(out, max_chunk_length, "IDAT", zlib + pos);
+      pos += max_chunk_length;
+    } else {
+      error = lodepng_chunk_createv(out, (unsigned)(zlibsize - pos), "IDAT", zlib + pos);
+      break;
+    }
   }
   free(zlib);
   return error;
