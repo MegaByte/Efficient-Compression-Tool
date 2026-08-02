@@ -22,6 +22,7 @@
 
 #include <cstdio>
 #include <cassert>
+#include <limits.h>
 #include <set>
 #include <unordered_set>
 #include <vector>
@@ -479,7 +480,14 @@ static unsigned TryOptimize(unsigned char* image, size_t imagesize, unsigned w, 
   state.encoder.clean_alpha = png_options->lossy_transparent;
   state.encoder.quiet = png_options->quiet;
   state.encoder.threads = png_options->threads;
-  state.encoder.ga.number_of_generations = png_options->iterations;
+  /* The genetic filter finder stops when it stops improving (stagnations), not
+     after a fixed number of generations, and its default cap is unbounded. It
+     used to be capped by --iterations, which means zopfli iterations -- so
+     asking for MORE deflate effort silently gave the GA LESS search:
+     `--genetic --iterations=500` came out 70 bytes BIGGER than plain --genetic
+     on a 23KB image, because 500 generations is fewer than the default run to
+     500 stagnations. Use --stagnations to bound the GA. */
+  state.encoder.ga.number_of_generations = UINT_MAX;
   if (png_options->stagnations > 0) state.encoder.ga.number_of_stagnations = png_options->stagnations;
 
   ZopfliOptions dummyoptions;
