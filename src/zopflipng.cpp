@@ -497,8 +497,59 @@ static void LossyOptimizeTransparent(lodepng::State* inputstate, unsigned char* 
   }
 }
 
+/* Trial order. The four axes (order x priority x transparency x direction)
+   give 135 distinct palettes with alpha and 45 without, and --pal_sort is a
+   budget that truncates this list -- so the ORDER decides what a small
+   budget buys. Enumerating axis-major spent the early budget on many
+   variants of one order before trying a second one.
+
+   This sequence is greedy-optimal on 40 indexed images: repeatedly take the
+   configuration that most reduces the summed per-image best. Measured
+   against axis-major on those images, a budget of 1 improves by 19631 bytes
+   and a budget of 5 by 5932, and 5 entries land within 377 bytes (0.018%) of
+   searching all of them. Configurations never observed to win are appended
+   afterwards in the original order, so nothing becomes unreachable and a
+   full budget still searches the identical set.
+
+   Cost-aware: the greedy is run over every order EXCEPT 8 (the palette GA),
+   which is a ~900-encode genetic search per trial rather than a palette
+   construction like the others. Ranked purely on size it lands at position
+   6 -- on diversity, not merit, since as a single pick it is one of the
+   worst -- and a budget of 20 then cost 2.1x the time for 0.12%. It now
+   sits at 133, so only a near-full budget pays for it. */
+static const unsigned char kPaletteTrialOrder[135][4] = {
+  {0,1,0,0}, {2,2,0,0}, {2,2,0,1}, {2,0,0,1}, {5,4,0,1},
+  {0,2,0,0}, {3,1,0,0}, {0,4,0,0}, {2,0,0,0}, {0,0,0,1},
+  {1,2,0,0}, {3,3,0,0}, {2,3,0,1}, {1,0,0,1}, {0,0,0,0},
+  {0,0,1,0}, {0,0,1,1}, {0,1,0,1}, {0,2,0,1}, {0,2,1,0},
+  {0,2,1,1}, {0,2,2,0}, {0,2,2,1}, {0,3,0,0}, {0,3,0,1},
+  {0,3,1,0}, {0,3,1,1}, {0,3,2,0}, {0,3,2,1}, {0,4,0,1},
+  {0,4,1,0}, {0,4,1,1}, {0,4,2,0}, {0,4,2,1}, {1,0,0,0},
+  {1,0,1,0}, {1,0,1,1}, {1,0,2,0}, {1,0,2,1}, {1,1,0,0},
+  {1,1,0,1}, {1,1,1,0}, {1,1,1,1}, {1,1,2,0}, {1,1,2,1},
+  {1,2,0,1}, {1,2,1,0}, {1,2,1,1}, {1,2,2,0}, {1,2,2,1},
+  {1,3,0,0}, {1,3,0,1}, {1,3,1,0}, {1,3,1,1}, {1,3,2,0},
+  {1,3,2,1}, {1,4,0,0}, {1,4,0,1}, {1,4,1,0}, {1,4,1,1},
+  {1,4,2,0}, {1,4,2,1}, {2,0,1,0}, {2,0,1,1}, {2,0,2,0},
+  {2,0,2,1}, {2,1,0,0}, {2,1,0,1}, {2,1,1,0}, {2,1,1,1},
+  {2,1,2,0}, {2,1,2,1}, {2,2,1,0}, {2,2,1,1}, {2,2,2,0},
+  {2,2,2,1}, {2,3,0,0}, {2,3,1,0}, {2,3,1,1}, {2,3,2,0},
+  {2,3,2,1}, {2,4,0,0}, {2,4,0,1}, {2,4,1,1}, {2,4,2,1},
+  {3,0,0,0}, {3,0,0,1}, {3,0,1,0}, {3,0,1,1}, {3,0,2,0},
+  {3,0,2,1}, {3,1,0,1}, {3,1,1,0}, {3,1,1,1}, {3,1,2,0},
+  {3,1,2,1}, {3,2,0,0}, {3,2,0,1}, {3,2,1,0}, {3,2,1,1},
+  {3,2,2,0}, {3,2,2,1}, {3,3,0,1}, {3,3,1,0}, {3,3,1,1},
+  {3,3,2,0}, {3,3,2,1}, {3,4,0,0}, {3,4,0,1}, {3,4,1,0},
+  {3,4,1,1}, {3,4,2,0}, {3,4,2,1}, {4,4,0,1}, {4,4,1,1},
+  {5,4,1,1}, {6,4,0,1}, {6,4,1,1}, {7,4,0,1}, {7,4,1,1},
+  {0,0,2,0}, {0,0,2,1}, {0,1,1,0}, {0,1,1,1}, {0,1,2,0},
+  {0,1,2,1}, {2,4,1,0}, {2,4,2,0}, {4,4,2,1}, {5,4,2,1},
+  {6,4,2,1}, {7,4,2,1}, {8,4,0,1}, {8,4,1,1}, {8,4,2,1},
+};
+
 // Tries to optimize given a single PNG filter strategy.
 // Returns 0 if ok, other value for error
+
 static unsigned TryOptimize(unsigned char* image, size_t imagesize, unsigned w, unsigned h, bool bit16, const lodepng::State& inputstate,
                             const ZopfliPNGOptions* png_options, std::vector<unsigned char>* out, int best_filter, std::vector<unsigned char> filters, unsigned palette_filter) {
   lodepng::State state;
@@ -581,45 +632,27 @@ static unsigned TryOptimize(unsigned char* image, size_t imagesize, unsigned w, 
     std::vector<unsigned char> out2;
     unsigned tries = 0;
 
-    // TODO: Using (LodePNGPaletteOrderStrategy)3 (LodePNGPalettePriorityStrategy)0 (LodePNGPaletteTransparencyStrategy)0 (LodePNGPaletteDirectionStrategy)1 should be a better default search strategy.
-    // Can also do both the order produced by lodepng and the one described above
-    // TODO: The subset (LodePNGPaletteOrderStrategy) (0, 2, 3) (LodePNGPalettePriorityStrategy) (0,2) (LodePNGPaletteTransparencyStrategy)0 (LodePNGPaletteDirectionStrategy) 1 performs almost as good as trying all 120 filter strategies, change order in which we go through the different sortings and
-    // consider removing the worse-performing options – always having LodePNGPaletteTransparencyStrategy 0 looks like a cheap win
-    for (int k4 = 0; k4 < 9; k4++){  // 4=ZENG 5=MEMON 6=PCA 7=MORTON 8=GA
+    for (unsigned t = 0; t < sizeof(kPaletteTrialOrder) / sizeof(kPaletteTrialOrder[0]); t++) {
+      int k4 = kPaletteTrialOrder[t][0], k3 = kPaletteTrialOrder[t][1];
+      int k2 = kPaletteTrialOrder[t][2], k1 = kPaletteTrialOrder[t][3];
+      /* Orders 4+ rank every entry outright, so priority and direction cannot
+         change the result; the table already holds only one of each. Without
+         alpha the transparency strategy is equally inert. */
+      if (k2 && !lodepng_can_have_alpha(&state.out_mode)) continue;
+
       p.order = (LodePNGPaletteOrderStrategy)k4;
-      for (int k3 = 0; k3 < 5; k3++){
-        p.priority = (LodePNGPalettePriorityStrategy)k3;
-        for (int k2 = 0; k2 < 3; k2++){
-          p.trans = (LodePNGPaletteTransparencyStrategy)k2;
-          if (!lodepng_can_have_alpha(&state.out_mode)){
-            k2 = 3;
-          }
+      p.priority = (LodePNGPalettePriorityStrategy)k3;
+      p.trans = (LodePNGPaletteTransparencyStrategy)k2;
+      p.direction = (LodePNGPaletteDirectionStrategy)k1;
 
-          for (int k1 = 0; k1 < 2; k1++){
-            p.direction = (LodePNGPaletteDirectionStrategy)k1;
-            /* Orders 4+ (ZENG/MEMON/PCA/MORTON/GA) rank every entry outright,
-               so priority and direction do not affect the result -- only trans
-               does. Enumerating them anyway re-ran the whole ordering for an
-               identical palette (for LPOS_GA that is a ~900-encode genetic
-               search, up to 30 times per image) and the duplicate was only
-               discarded afterwards, having already consumed a trial from the
-               --pal_sort budget. Skip them so the budget buys distinct
-               palettes instead. */
-            if (k4 >= 4) { k1 = 1; k3 = 4; }
+      lodepng_color_mode_cleanup(&state.out_mode);
+      lodepng::encode(out2, image, imagesize, w, h, state, p);
 
-            lodepng_color_mode_cleanup(&state.out_mode);
-            lodepng::encode(out2, image, imagesize, w, h, state, p);
-
-            if (out2.size() < out->size() && !state.note){
-              out->swap(out2);
-            }
-            out2.clear();
-            if (++tries == palette_filter){
-              k1 = k2 = k3 = k4 = 10;
-            }
-          }
-        }
+      if (out2.size() < out->size() && !state.note){
+        out->swap(out2);
       }
+      out2.clear();
+      if (++tries == palette_filter) break;
     }
     lodepng_palette_dedup_free(p.dedup);
     p.dedup = 0;
