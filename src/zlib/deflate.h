@@ -1,5 +1,5 @@
 /* deflate.h -- internal compression state
- * Copyright (C) 1995-2012 Jean-loup Gailly
+ * Copyright (C) 1995-2026 Jean-loup Gailly
  * For conditions of distribution and use, see copyright notice in zlib.h
  */
 
@@ -14,6 +14,11 @@
 #define DEFLATE_H
 
 #include "zutil.h"
+
+/* define LIT_MEM to slightly increase the speed of deflate (order 1% to 2%) at
+   the cost of a larger memory footprint */
+// Note: This is not directly applicable for ECT which handles writing litlen/dist values differently.
+/* #define LIT_MEM */
 
 /* ===========================================================================
  * Internal compression state.
@@ -43,9 +48,9 @@
 #define Buf_size 64
 /* size of bit buffer in bi_buf */
 
-#define INIT_STATE    42
-#define BUSY_STATE   113
-#define FINISH_STATE 666
+#define INIT_STATE    42    /* zlib header -> BUSY_STATE */
+#define BUSY_STATE   113    /* deflate -> FINISH_STATE */
+#define FINISH_STATE 666    /* stream complete */
 /* Stream status */
 
 
@@ -71,7 +76,7 @@ typedef const struct static_tree_desc_s static_tree_desc;
 typedef struct tree_desc_s {
     ct_data *dyn_tree;           /* the dynamic tree */
     int     max_code;            /* largest code with non zero frequency */
-    static_tree_desc *stat_desc; /* the corresponding static tree */
+    const static_tree_desc *stat_desc; /* the corresponding static tree */
 } tree_desc;
 
 typedef uint16_t Pos;
@@ -87,10 +92,10 @@ typedef struct internal_state {
     uint8_t    *pending_buf;      /* output still pending */
     uint64_t   pending_buf_size;  /* size of pending_buf */
     uint8_t    *pending_out;      /* next pending byte to output to the stream */
-    uint32_t   pending;           /* nb of bytes in the pending buffer */
+    uint64_t   pending;           /* nb of bytes in the pending buffer */
     int        wrap;              /* bit 0 true for zlib, bit 1 true for gzip */
     gz_headerp gzhead;            /* gzip header information to write */
-    uint32_t   gzindex;           /* where in extra, name, or comment */
+    uint64_t   gzindex;           /* where in extra, name, or comment */
     uint8_t    method;            /* can only be DEFLATED */
     int        last_flush;        /* value of flush param for previous deflate call */
 
@@ -200,7 +205,14 @@ typedef struct internal_state {
     /* Depth of each subtree used as tie breaker for trees of equal frequency
      */
 
+#ifdef LIT_MEM
+#   define LIT_BUFS 5
+    ushf *d_buf;          /* buffer for distances */
+    uchf *l_buf;          /* buffer for literals/lengths */
+#else
+#   define LIT_BUFS 4
     uint8_t *sym_buf;        /* buffer for distances and literals/lengths */
+#endif
 
     uint32_t  lit_bufsize;
     /* Size of match buffer for literals/lengths.  There are 4 reasons for
@@ -222,7 +234,7 @@ typedef struct internal_state {
      *   - I can't count above 4
      */
 
-    uInt sym_next;      /* running index in sym_buf */
+    uInt sym_next;      /* running index in symbol buffer */
     uInt sym_end;       /* symbol table full when sym_next reaches this */
 
     uint64_t opt_len;        /* bit length of current block with optimal trees */
@@ -251,7 +263,7 @@ typedef struct internal_state {
 /* Output a byte on the stream.
  * IN assertion: there is enough room in pending_buf.
  */
-#define put_byte(s, c) {s->pending_buf[s->pending++] = (c);}
+#define put_byte(s, c) {s->pending_buf[s->pending++] = (Bytef)(c);}
 
 /* ===========================================================================
  * Output a short LSB first on the stream.
