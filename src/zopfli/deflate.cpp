@@ -32,9 +32,10 @@ Author: jyrki.alakuijala@gmail.com (Jyrki Alakuijala)
 #include <limits.h>
 #include <math.h>
 
+#include <vector>  /* the block repartitioning uses it, threaded or not */
+
 #ifndef NOMULTI
 #include <thread>
-#include <vector>
 #include <atomic>
 #include <mutex>
 #endif
@@ -1581,6 +1582,9 @@ pointwise conditions on the input, hence checkable directly and monotone in L.
 Everything here preserves the decoded bytes exactly.
 --------------------------------------------------------------------------- */
 
+#endif  /* NOMULTI -- the block repartitioning below is not threaded, and
+           the single threaded emitter calls into it too */
+
 /* Bits to code one token under the given code, with unused symbols priced high
    rather than banned so a fresh choice can still be made and re-costed after. */
 static double TokenCost(unsigned litlen, unsigned dist,
@@ -2178,6 +2182,8 @@ static void MergeAndEmitBlocks(const ZopfliOptions* options, int final,
   }
   free(cost);
 }
+
+#ifndef NOMULTI
 
 static void DeflateSplittingFirst2(
   const ZopfliOptions* options, int final,
