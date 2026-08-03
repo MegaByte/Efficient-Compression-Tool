@@ -788,6 +788,53 @@ void CollapseSequence(const std::vector<std::vector<unsigned char> >& displayed,
   }
 }
 
+/* Which dispose op a frame carries says nothing about that frame -- it decides
+   what the NEXT frame has to diff against, and it can flip that frame from
+   SOURCE to OVER by clearing the area underneath it, which is worth far more
+   than the box it saves. That makes the ops a chain rather than a per-frame
+   choice, and their payoff arrives a frame late, so committing to whichever is
+   cheapest for the next frame is blind to one that costs a little there and
+   sets up the one after.
+
+   So the ops are searched as a chain: several candidate canvases are carried
+   forward at once and pruned by cumulative cost only once the next frame has
+   been derived against each. Width 1 is exactly the greedy one-frame
+   lookahead. Ops that leave an identical canvas are collapsed -- for a
+   full-canvas frame, disposing to background and to previous both give a blank
+   canvas -- so the real branching is well under three.
+   Swept over the corpus at -3: width 1 (the greedy) 14444094 bytes, 2
+   14442884, 3 14421422, 4 14420540, 6 14315890, 8 14315128 -- so it saturates
+   at 6, for 2.2% more CPU (483s -> 494s over the corpus), because the search
+   runs on the cheap proxy and the real encoding of the frames dwarfs it. Most
+   of that is one 12-frame photographic animation where the greedy chain goes
+   badly wrong and the beam saves 8.4%; the rest is 0.03% to 0.33% each.
+
+   A live path costs a canvas, and up to three per surviving path exist at once
+   while the next level is built, so the width is cut back on animations whose
+   canvas is large enough for that to matter. */
+const unsigned kDisposeBeam = 6;
+const size_t kMaxBeamBytes = (size_t)192 << 20;
+
+unsigned DisposeBeam(size_t canvas_bytes) {
+  size_t fits = kMaxBeamBytes / (canvas_bytes * 3 + 1);
+  if (fits < 1) fits = 1;
+  return fits < kDisposeBeam ? (unsigned)fits : kDisposeBeam;
+}
+
+/* The canvas frame k leaves behind under dispose op `d`, given the canvas it
+   drew onto (`before`), what it displayed, and the box it covered. */
+void PostDispose(unsigned char d, const std::vector<unsigned char>& before,
+                 const std::vector<unsigned char>& shown, unsigned cw,
+                 unsigned x, unsigned y, unsigned w, unsigned h,
+                 std::vector<unsigned char>* post) {
+  if (d == DISPOSE_PREVIOUS) {
+    *post = before;
+    return;
+  }
+  *post = shown;
+  if (d == DISPOSE_BACKGROUND) ClearRect(&(*post)[0], cw, x, y, w, h);
+}
+
 /* Re-derives every frame's region, blend op and dispose op from the displayed
    canvas sequence. */
 void DeriveFrames(const Animation& a, const std::vector<std::vector<unsigned char> >& displayed,
@@ -799,58 +846,106 @@ void DeriveFrames(const Animation& a, const std::vector<std::vector<unsigned cha
   CollapseSequence(displayed, a.frames, &slots);
 
   ProxyScorer scorer;
-  std::vector<unsigned char> dst(pixels * 4, 0), before;
-  std::vector<unsigned char> post[3];
-  Candidate cur, next;
-  out->clear();
-  out->reserve(slots.size());
+  const unsigned beam = DisposeBeam(pixels * 4);
 
-  DeriveFrame(&dst[0], &displayed[slots[0].src][0], cw, ch, a.default_in_anim, false, &scorer, &cur);
+  /* A live path: the canvas its next frame draws onto, the cost of everything
+     before that, and where it came from. */
+  struct State {
+    std::vector<unsigned char> dst;
+    size_t cost;
+    int parent;          // index into hist[k - 1]
+    unsigned char op;    // dispose op that produced dst
+    Candidate cand;
+  };
+  struct Hist { int parent; unsigned char op; };
+  std::vector<std::vector<Hist> > hist(slots.size());
+
+  std::vector<State> level(1);
+  level[0].dst.assign(pixels * 4, 0);
+  level[0].cost = 0;
+  level[0].parent = -1;
+  level[0].op = DISPOSE_NONE;
 
   for (size_t k = 0; k < slots.size(); k++) {
+    const unsigned char* target = &displayed[slots[k].src][0];
+    for (size_t i = 0; i < level.size(); i++) {
+      DeriveFrame(&level[i].dst[0], target, cw, ch, !k && a.default_in_anim, k != 0,
+                  &scorer, &level[i].cand);
+      level[i].cost += level[i].cand.cost;
+    }
+    /* Prune to the beam. Only now can the ops that produced these states be
+       told apart: they all cost the same until the frame after them exists. */
+    for (size_t i = 1; i < level.size(); i++) {
+      for (size_t j = i; j && level[j].cost < level[j - 1].cost; j--) std::swap(level[j], level[j - 1]);
+    }
+    if (level.size() > beam) level.resize(beam);
+    hist[k].resize(level.size());
+    for (size_t i = 0; i < level.size(); i++) {
+      hist[k][i].parent = level[i].parent;
+      hist[k][i].op = level[i].op;
+    }
+    if (k + 1 == slots.size()) break;
+
+    std::vector<State> next;
+    for (size_t i = 0; i < level.size(); i++) {
+      State& s = level[i];
+      for (unsigned char d = 0; d < 3; d++) {
+        if (!k && d == DISPOSE_PREVIOUS) continue;  // remapped to background by the spec
+        std::vector<unsigned char> post;
+        PostDispose(d, s.dst, displayed[slots[k].src], cw, s.cand.x, s.cand.y, s.cand.w, s.cand.h, &post);
+        size_t j = 0;
+        for (; j < next.size(); j++) {
+          if (next[j].dst == post) break;
+        }
+        if (j < next.size()) {
+          if (s.cost < next[j].cost) {
+            next[j].cost = s.cost;
+            next[j].parent = (int)i;
+            next[j].op = d;
+          }
+          continue;
+        }
+        next.push_back(State());
+        next.back().dst.swap(post);
+        next.back().cost = s.cost;
+        next.back().parent = (int)i;
+        next.back().op = d;
+      }
+    }
+    level.swap(next);
+  }
+
+  /* Cheapest surviving path, walked back to the op each frame carries. */
+  std::vector<unsigned char> ops(slots.size(), DISPOSE_NONE);
+  int cur_hist = 0;
+  for (size_t k = slots.size(); k-- > 1;) {
+    ops[k - 1] = hist[k][cur_hist].op;
+    cur_hist = hist[k][cur_hist].parent;
+  }
+
+  /* Replay it to build the frames. The derivation depends only on the canvas
+     drawn onto, so following the chosen ops reproduces the searched path. */
+  std::vector<unsigned char> dst(pixels * 4, 0), before;
+  Candidate cur;
+  out->clear();
+  out->reserve(slots.size());
+  for (size_t k = 0; k < slots.size(); k++) {
+    DeriveFrame(&dst[0], &displayed[slots[k].src][0], cw, ch, !k && a.default_in_anim, k != 0,
+                &scorer, &cur);
     before.swap(dst);
-    dst = displayed[slots[k].src];  // the frame reproduces its target exactly, by construction
 
     OutFrame f;
     f.x = cur.x; f.y = cur.y; f.w = cur.w; f.h = cur.h;
     f.blend_op = cur.blend_op;
     f.delay_num = slots[k].delay_num;
     f.delay_den = slots[k].delay_den;
-    f.dispose_op = DISPOSE_NONE;
+    f.dispose_op = ops[k];
     f.pixels.swap(cur.rgba);
 
     if (k + 1 < slots.size()) {
-      /* A dispose op says nothing about its own frame: it decides what the
-         next frame has to diff against. So it is chosen by deriving the next
-         frame against each of the three canvases it could leave behind. It can
-         flip that frame from SOURCE to OVER by clearing the area underneath
-         it, which is worth much more than the box it saves. */
-      post[DISPOSE_NONE] = dst;
-      post[DISPOSE_BACKGROUND] = dst;
-      ClearRect(&post[DISPOSE_BACKGROUND][0], cw, f.x, f.y, f.w, f.h);
-      post[DISPOSE_PREVIOUS] = before;
-      size_t bestcost = (size_t)-1;
-      unsigned char bestop = DISPOSE_NONE;
-      Candidate best;
-      for (unsigned char d = 0; d < 3; d++) {
-        if (!k && d == DISPOSE_PREVIOUS) continue;  // remapped to background by the spec
-        if (d == DISPOSE_BACKGROUND && post[d] == post[DISPOSE_NONE]) continue;
-        if (d == DISPOSE_PREVIOUS && (post[d] == post[DISPOSE_NONE] || post[d] == post[DISPOSE_BACKGROUND])) continue;
-        DeriveFrame(&post[d][0], &displayed[slots[k + 1].src][0], cw, ch, false, true, &scorer, &next);
-        if (next.cost < bestcost) {
-          bestcost = next.cost;
-          bestop = d;
-          best.x = next.x; best.y = next.y; best.w = next.w; best.h = next.h;
-          best.blend_op = next.blend_op;
-          best.rgba.swap(next.rgba);
-        }
-      }
-      f.dispose_op = bestop;
-      dst.swap(post[bestop]);
-      cur.x = best.x; cur.y = best.y; cur.w = best.w; cur.h = best.h;
-      cur.blend_op = best.blend_op;
-      cur.rgba.swap(best.rgba);
+      PostDispose(f.dispose_op, before, displayed[slots[k].src], cw, f.x, f.y, f.w, f.h, &dst);
     } else {
+      dst = displayed[slots[k].src];
       /* The last frame's disposal is what a second play would start from, and
          the specification does not say whether a viewer clears the canvas
          between loops. Reproducing the original's post-disposal canvas exactly

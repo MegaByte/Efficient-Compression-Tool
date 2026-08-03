@@ -17,7 +17,7 @@ replace anything; frames it cannot reproduce exactly — 16-bit samples, or an
 `OVER` blend with partial alpha, whose result is decoder-dependent — keep
 their original layout and pixels and only have their streams recompressed.
 
-Over a 23-file, 20MB corpus of real APNGs at `-3`, this saves 29.6% where the
+Over a 23-file, 20MB corpus of real APNGs at `-3`, this saves 30.3% where the
 previous release saved 1.2%. `--strict` keeps the hidden RGB of fully
 transparent pixels byte for byte and saves 24.9%. Animations are optimized at
 `-2` or above; `-1` has no zopfli backend to rebuild frames with, so it uses
