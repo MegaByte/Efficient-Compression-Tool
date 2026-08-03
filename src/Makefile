@@ -35,6 +35,13 @@ libz.a:
 	$(CC) $(UCFLAGS) -c adler32.c crc32.c deflate.c inffast.c inflate.c inftrees.c trees.c zutil.c gzlib.c gzread.c adler32_simd.c crc32_simd.c; \
 	ar rcs ../libz.a adler32.o crc32.o deflate.o inffast.o inflate.o inftrees.o trees.o zutil.o gzlib.o gzread.o adler32_simd.o crc32_simd.o
 libpng:
+	@for p in patches/libpng/*.patch; do \
+	  [ -e "$$p" ] || continue; \
+	  (cd libpng && git apply --reverse --check "../$$p" >/dev/null 2>&1) \
+	    && echo "patch $$p: already applied" \
+	    || (cd libpng && git apply "../$$p" && echo "patch $$p: applied") \
+	    || echo "patch $$p: DID NOT APPLY"; \
+	done
 	cp pngusr.h libpng/pngusr.h
 	make -C libpng/ -f scripts/makefile.linux CC="$(CC)" CFLAGS="$(UCFLAGS) -DPNG_USER_CONFIG -Wno-macro-redefined" libpng.a
 mozjpeg:

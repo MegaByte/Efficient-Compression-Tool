@@ -161,6 +161,12 @@ set(LIBDEFLATE_BUILD_GZIP OFF CACHE BOOL "" FORCE)
 set(LIBDEFLATE_BUILD_TESTS OFF CACHE BOOL "" FORCE)
 add_subdirectory(libdeflate EXCLUDE_FROM_ALL)
 add_subdirectory(zopfli EXCLUDE_FROM_ALL)
+# Fixes to the vendored submodules, which cannot be committed to them from
+# here. See src/cmake/ECTPatch.cmake and src/patches/.
+include(${CMAKE_SOURCE_DIR}/cmake/ECTPatch.cmake)
+ect_apply_patches(libpng "${CMAKE_SOURCE_DIR}/libpng" "${CMAKE_SOURCE_DIR}/patches/libpng")
+ect_apply_patches(mozjpeg "${CMAKE_SOURCE_DIR}/mozjpeg" "${CMAKE_SOURCE_DIR}/patches/mozjpeg")
+
 file(COPY ${CMAKE_SOURCE_DIR}/pngusr.h DESTINATION ${CMAKE_SOURCE_DIR}/libpng/)
 add_subdirectory(optipng EXCLUDE_FROM_ALL)
 # Mozjpeg changes the install prefix if it thinks the current is defaulted

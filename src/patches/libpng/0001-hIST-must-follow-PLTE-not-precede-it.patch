@@ -1,0 +1,28 @@
+hIST must follow PLTE, not precede it
+
+libpng's chunk table gives each chunk a pos_before mask (chunks it must appear
+before) and a pos_after mask (chunks it must appear after). The row for hIST
+has them the wrong way round: it asks for the chunk before PLTE, when the
+format requires it after PLTE and before IDAT -- the same shape as bKGD on the
+line above, which is written hIDAT/hIHDR.
+
+The result is that every spec-valid hIST is rejected with "out of place", so
+libpng refuses to read any PNG carrying a palette histogram. libpng's own
+handler disagrees with its table: png_handle_hIST validates the chunk length
+against png_ptr->num_palette, which is only known once PLTE has been read.
+
+Reported upstream; drop this patch once the submodule moves past the fix.
+
+diff --git a/pngrutil.c b/pngrutil.c
+index 3a35fe9de..44899a44c 100644
+--- a/pngrutil.c
++++ b/pngrutil.c
+@@ -3062,7 +3062,7 @@ read_chunks[PNG_INDEX_unknown] =
+ #  define CDiTXt  NoCheck,    6U,      0, hIHDR,        1
+       /* Allocates 'length+1'; checked in the handler */
+ #  define CDbKGD       6U,    1U,  hIDAT, hIHDR,        0
+-#  define CDhIST    1024U,    0U,  hPLTE, hIHDR,        0
++#  define CDhIST    1024U,    0U,  hIDAT, hPLTE,        0
+ #  define CDpHYs       9U,    9U,  hIDAT, hIHDR,        0
+ #  define CDsPLT  NoCheck,    3U,  hIDAT, hIHDR,        1
+       /* Allocates 'length+1'; checked in the handler */
