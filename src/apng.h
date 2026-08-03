@@ -28,6 +28,8 @@ struct ECTFrameParams {
   unsigned clean_alpha;
   /* Replace an embedded ICC profile with the sRGB chunk when it is sRGB. */
   unsigned srgb_substitution;
+  /* Keep the gAMA/cHRM an sRGB chunk makes redundant. */
+  unsigned keep_srgb_hints;
 };
 
 /* Encode one frame's raw pixels as a standalone PNG with the colour mode
@@ -61,6 +63,7 @@ struct APNGOptions {
   unsigned palette_sort;
   bool strip;
   bool strict;
+  bool srgb_compat;
   bool allfilters;
   bool allfiltersbrute;
   bool allfilterscheap;

@@ -1196,6 +1196,7 @@ ECTFrameParams FrameParams(const APNGOptions& opt, unsigned threads, unsigned cl
   p.extreme = opt.extreme;
   p.clean_alpha = clean_alpha;
   p.srgb_substitution = !opt.strict;
+  p.keep_srgb_hints = opt.strict || opt.srgb_compat;
   return p;
 }
 

@@ -60,6 +60,12 @@ checked for what it does rather than what it is called — its colorants and all
 three tone curves have to match sRGB — because a profile can carry sRGB's exact
 primaries and still render differently. `--strict` keeps the profile.
 
+An `sRGB` chunk also makes `gAMA` and `cHRM` redundant, since a decoder that
+understands it must ignore them, so those are dropped as well — but only when
+they agree with sRGB. A file whose `gAMA` says something else is contradicting
+itself, and dropping would quietly pick a side. `--srgb-compat` keeps them for
+decoders that do not understand `sRGB`.
+
 ### Testing
 `make check-apng` (or `test/apng/run.sh <path-to-ect> [options]`) optimizes a
 set of hand-built animations and checks each result against its input with a

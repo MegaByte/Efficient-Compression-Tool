@@ -65,6 +65,9 @@ struct ZopfliPNGOptions {
   // is off under --strict.
   bool srgb_substitution;
 
+  // Keep the gAMA and cHRM chunks that an sRGB chunk makes redundant.
+  bool keep_srgb_hints;
+
   //Use per block multithreading
   unsigned multithreading;
 
@@ -94,6 +97,7 @@ ZopfliPNGOptions::ZopfliPNGOptions()
 , strip(false)
 , keep_color(false)
 , srgb_substitution(false)
+, keep_srgb_hints(false)
 , threads(1)
 , extreme(0)
 {
@@ -1180,6 +1184,38 @@ static void RecompressChunks(std::vector<std::vector<unsigned char> > chunks[3],
       }
     }
   }
+
+  /* An sRGB chunk defines the transfer function and the primaries, and a
+     decoder that understands it is required to ignore gAMA and cHRM. They are
+     kept in the format for decoders that do not, which is what --srgb-compat
+     is for; by default they go, because for everything that does understand
+     sRGB they are 56 bytes saying nothing.
+     Only when they agree with sRGB, though. A file whose gAMA or cHRM says
+     something else is contradicting itself, and the two kinds of decoder are
+     already seeing different images -- dropping the chunks would quietly pick
+     a side, so those are left exactly as they were. */
+  if (have_srgb && !png_options->keep_srgb_hints) {
+    static const unsigned char kSRGBGama[4] = {0, 0, 0xb1, 0x8f};  /* 45455 */
+    static const unsigned kSRGBChrm[8] = {31270, 32900, 64000, 33000, 30000, 60000, 15000, 6000};
+    for (int loc = 0; loc < 3; loc++) {
+      for (size_t i = 0; i < chunks[loc].size(); i++) {
+        std::vector<unsigned char>& chunk = chunks[loc][i];
+        if (chunk.size() < 12 || lodepng_chunk_length(&chunk[0]) + 12 != chunk.size()) continue;
+        const unsigned char* data = &chunk[8];
+        size_t datasize = chunk.size() - 12;
+        if (lodepng_chunk_type_equals(&chunk[0], "gAMA")) {
+          if (datasize == 4 && !memcmp(data, kSRGBGama, 4)) chunk.clear();
+        } else if (lodepng_chunk_type_equals(&chunk[0], "cHRM")) {
+          if (datasize != 32) continue;
+          bool same = true;
+          for (int k = 0; k < 8; k++) {
+            if (ICCRead32(data + k * 4) != kSRGBChrm[k]) { same = false; break; }
+          }
+          if (same) chunk.clear();
+        }
+      }
+    }
+  }
 }
 
 /* Same pass, for the APNG system: an animation carries the identical ancillary
@@ -1193,6 +1229,7 @@ void ECTRecompressChunks(std::vector<std::vector<unsigned char> > chunks[3], con
   png_options.stagnations = p.stagnations;
   png_options.ultra = p.ultra;
   png_options.srgb_substitution = p.srgb_substitution;
+  png_options.keep_srgb_hints = p.keep_srgb_hints;
   RecompressChunks(chunks, &png_options);
 }
 
@@ -1263,7 +1300,7 @@ static unsigned ZopfliPNGOptimize(const char * Infile, const std::vector<unsigne
   return 0;
 }
 
-int Zopflipng(bool strip, const char * Infile, bool strict, unsigned Mode, int filter, unsigned multithreading, unsigned quiet, unsigned iterations, unsigned stagnations, unsigned ultra, std::vector<unsigned char>& filter_bank, int filter_index, unsigned threads, unsigned extreme) {
+int Zopflipng(bool strip, const char * Infile, bool strict, unsigned Mode, int filter, unsigned multithreading, unsigned quiet, unsigned iterations, unsigned stagnations, unsigned ultra, std::vector<unsigned char>& filter_bank, int filter_index, unsigned threads, unsigned extreme, bool srgb_compat) {
   ZopfliPNGOptions png_options;
   png_options.Mode = Mode;
   png_options.threads = threads;
@@ -1277,6 +1314,7 @@ int Zopflipng(bool strip, const char * Infile, bool strict, unsigned Mode, int f
   filter &= 0xFF;
   png_options.lossy_transparent = !strict && filter != 6;
   png_options.srgb_substitution = !strict;
+  png_options.keep_srgb_hints = strict || srgb_compat;
   png_options.strip = strip;
   png_options.iterations = iterations;
   png_options.stagnations = stagnations;
@@ -1347,7 +1385,7 @@ int Zopflipng(bool strip, const char * Infile, bool strict, unsigned Mode, int f
    or the first trial failed, matching the sequential ladder which only checks
    the first call), 0 if the file was replaced, 1 if no trial beat the input. */
 int ZopflipngBatch(bool strip, const char * Infile, bool strict, unsigned Mode, const int* trial_filters, unsigned n_trials, unsigned threads, unsigned multithreading, unsigned quiet,
-                   unsigned iterations, unsigned stagnations, unsigned ultra, std::vector<unsigned char>& filter_bank, int first_filter_index, unsigned extreme) {
+                   unsigned iterations, unsigned stagnations, unsigned ultra, std::vector<unsigned char>& filter_bank, int first_filter_index, unsigned extreme, bool srgb_compat) {
   std::vector<unsigned char> origpng;
   if (lodepng::load_file(origpng, Infile)) {
     fprintf(stderr, "Could not load PNG %s\n", Infile);
@@ -1409,6 +1447,7 @@ int ZopflipngBatch(bool strip, const char * Infile, bool strict, unsigned Mode, 
       png_options.quiet = quiet;
       png_options.lossy_transparent = !strict && filter != 6 && !apng;
       png_options.srgb_substitution = !strict;
+      png_options.keep_srgb_hints = strict || srgb_compat;
       png_options.strip = strip;
       png_options.iterations = iterations;
       png_options.stagnations = stagnations;
@@ -1460,6 +1499,7 @@ int ZopflipngBatch(bool strip, const char * Infile, bool strict, unsigned Mode, 
     png_options.stagnations = stagnations;
     png_options.ultra = ultra;
     png_options.srgb_substitution = !strict;
+    png_options.keep_srgb_hints = strict || srgb_compat;
     std::vector<std::string> names[3];
     std::vector<std::vector<unsigned char> > chunks[3];
     lodepng::getChunks(names, chunks, origpng);
