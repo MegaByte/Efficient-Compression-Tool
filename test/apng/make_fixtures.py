@@ -272,6 +272,22 @@ def main(outdir):
     b.add(0, 0, W, H, enc(same, W, H), dn=65535, dd=1)
     b.build(f'{outdir}/bigdelay.png')
 
+    # 15c. An animation carrying an ICC profile that is sRGB: the profile
+    # should come out replaced by the one-byte sRGB chunk, and the animation
+    # should be untouched by that.
+    srgb = None
+    for cand in ('/System/Library/ColorSync/Profiles/sRGB Profile.icc',
+                 '/usr/share/color/icc/sRGB.icc'):
+        if os.path.exists(cand):
+            srgb = open(cand, 'rb').read()
+            break
+    if srgb:
+        b = Builder(W, H)
+        b.extra = [(0, chunk('iCCP', b'icc\0\0' + zlib.compress(srgb, 9)))]
+        for i in range(3):
+            b.add(0, 0, W, H, enc(gradient(W, H, i), W, H))
+        b.build(f'{outdir}/iccp_srgb.png')
+
     # 16. 1x1 canvas.
     b = Builder(1, 1)
     for i in range(3):

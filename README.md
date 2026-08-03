@@ -54,6 +54,12 @@ File: enwik8, 100,000,000 bytes, compressed into gzip format
 To build ECT, you need to recursively clone it, just downloading isn’t enough, i. e. `git clone --recursive https://github.com/fhanau/Efficient-Compression-Tool.git`  
 You may also need to install `nasm` if it is not available already.
 
+An embedded ICC profile that *is* sRGB is replaced by the one-byte `sRGB`
+chunk, which says the same thing for a few hundred bytes less. The profile is
+checked for what it does rather than what it is called — its colorants and all
+three tone curves have to match sRGB — because a profile can carry sRGB's exact
+primaries and still render differently. `--strict` keeps the profile.
+
 ### Testing
 `make check-apng` (or `test/apng/run.sh <path-to-ect> [options]`) optimizes a
 set of hand-built animations and checks each result against its input with a

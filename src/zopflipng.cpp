@@ -22,6 +22,7 @@
 
 #include <cstdio>
 #include <cassert>
+#include <cmath>
 #include <limits.h>
 #include <set>
 #include <unordered_set>
@@ -59,6 +60,11 @@ struct ZopfliPNGOptions {
   // Required for APNG: fdAT frames are raw scanlines in the original mode.
   bool keep_color;
 
+  // Replace an embedded ICC profile with the sRGB chunk when the profile is
+  // sRGB. Colour is preserved exactly; the profile's own text is not, so this
+  // is off under --strict.
+  bool srgb_substitution;
+
   //Use per block multithreading
   unsigned multithreading;
 
@@ -87,6 +93,7 @@ ZopfliPNGOptions::ZopfliPNGOptions()
 , lossy_8bit(false)
 , strip(false)
 , keep_color(false)
+, srgb_substitution(false)
 , threads(1)
 , extreme(0)
 {
@@ -941,9 +948,161 @@ static void RecompressChunkTail(std::vector<unsigned char>& chunk, const char* t
   BuildChunk(chunk, type, newdata);
 }
 
+// ---- iCCP -> sRGB ------------------------------------------------------
+//
+// An embedded ICC profile that IS sRGB says nothing the one-byte sRGB chunk
+// does not, and costs a few hundred bytes to say it. Substituting is only safe
+// if the profile really is sRGB, and "named sRGB" is not good enough: the
+// system ITU-709 profile carries byte-identical colorants and white point to
+// sRGB and differs only in its transfer function, so anything that stops at
+// the primaries would silently regrade every such image.
+//
+// So the profile is checked for what it does, not what it is called: RGB data
+// in an XYZ connection space, the three colorants matching sRGB's D50-adapted
+// primaries, and all three tone curves tracking the sRGB transfer function
+// across their whole range. Profiles that merely approximate sRGB -- a plain
+// gamma 2.2 curve, say, which departs by more than the tolerance in the
+// shadows -- fail the check and are left alone.
+//
+// The white point is deliberately not checked: v2 profiles in the wild store
+// D65 there (the system sRGB profile does) and v4 ones store D50, and both are
+// sRGB. The colorants are what pin the primaries down.
+
+static unsigned ICCRead32(const unsigned char* p) {
+  return ((unsigned)p[0] << 24) | ((unsigned)p[1] << 16) | ((unsigned)p[2] << 8) | p[3];
+}
+
+static double ICCs15Fixed16(const unsigned char* p) {
+  return (double)(int)ICCRead32(p) / 65536.0;
+}
+
+// Locates a tag in the profile's tag table, bounds-checked against the profile.
+static bool ICCFindTag(const unsigned char* p, size_t n, const char* sig, size_t* off, size_t* size) {
+  if (n < 132) return false;
+  unsigned count = ICCRead32(p + 128);
+  if (count > (n - 132) / 12) return false;
+  for (unsigned i = 0; i < count; i++) {
+    const unsigned char* e = p + 132 + (size_t)i * 12;
+    if (memcmp(e, sig, 4)) continue;
+    size_t o = ICCRead32(e + 4), s = ICCRead32(e + 8);
+    if (o > n || s > n - o) return false;
+    *off = o;
+    *size = s;
+    return true;
+  }
+  return false;
+}
+
+// The XYZ triple of a colorant tag.
+static bool ICCColorant(const unsigned char* p, size_t n, const char* sig, double xyz[3]) {
+  size_t off, size;
+  if (!ICCFindTag(p, n, sig, &off, &size) || size < 20 || memcmp(p + off, "XYZ ", 4)) return false;
+  for (int i = 0; i < 3; i++) xyz[i] = ICCs15Fixed16(p + off + 8 + i * 4);
+  return true;
+}
+
+/* Evaluates a tone curve at x in [0,1]. Returns false for a curve type this
+   does not understand, which is then treated as "not sRGB" rather than as a
+   match. */
+static bool ICCCurveEval(const unsigned char* p, size_t off, size_t size, double x, double* y) {
+  if (size < 12) return false;
+  if (!memcmp(p + off, "curv", 4)) {
+    unsigned count = ICCRead32(p + off + 8);
+    if (!count) { *y = x; return true; }                     /* identity */
+    if (count == 1) {                                        /* u8Fixed8 gamma */
+      if (size < 14) return false;
+      double g = (double)((p[off + 12] << 8) | p[off + 13]) / 256.0;
+      *y = pow(x, g);
+      return true;
+    }
+    if (size < 12 + (size_t)count * 2) return false;
+    double pos = x * (count - 1);
+    size_t i = (size_t)pos;
+    if (i >= count - 1) { i = count - 2; }
+    double frac = pos - (double)i;
+    const unsigned char* t = p + off + 12;
+    double a = (double)((t[i * 2] << 8) | t[i * 2 + 1]) / 65535.0;
+    double b = (double)((t[i * 2 + 2] << 8) | t[i * 2 + 3]) / 65535.0;
+    *y = a + (b - a) * frac;
+    return true;
+  }
+  if (!memcmp(p + off, "para", 4)) {
+    if (size < 12) return false;
+    unsigned type = ((unsigned)p[off + 8] << 8) | p[off + 9];
+    static const unsigned counts[5] = {1, 3, 4, 5, 7};
+    if (type > 4) return false;
+    unsigned np = counts[type];
+    if (size < 12 + (size_t)np * 4) return false;
+    double v[7];
+    for (unsigned i = 0; i < np; i++) v[i] = ICCs15Fixed16(p + off + 12 + i * 4);
+    double g = v[0];
+    switch (type) {
+      case 0: *y = pow(x, g); return true;
+      case 1: *y = (v[1] * x + v[2] >= 0.0) ? pow(v[1] * x + v[2], g) : 0.0; return true;
+      case 2: *y = ((v[1] * x + v[2] >= 0.0) ? pow(v[1] * x + v[2], g) : 0.0) + v[3]; return true;
+      case 3: *y = (x >= v[4]) ? pow(v[1] * x + v[2], g) : v[3] * x; return true;
+      case 4: *y = (x >= v[4]) ? pow(v[1] * x + v[2], g) + v[5] : v[3] * x + v[6]; return true;
+    }
+  }
+  return false;
+}
+
+// The sRGB transfer function, encoded value to linear light.
+static double SRGBTransfer(double x) {
+  return x <= 0.04045 ? x / 12.92 : pow((x + 0.055) / 1.055, 2.4);
+}
+
+static bool ICCCurveIsSRGB(const unsigned char* p, size_t n, const char* sig) {
+  size_t off, size;
+  if (!ICCFindTag(p, n, sig, &off, &size)) return false;
+  /* 33 samples across the range, which catches both a wrong exponent and a
+     wrong toe -- a plain gamma 2.2 curve matches in the midtones and misses
+     here in the shadows. */
+  for (int i = 0; i <= 32; i++) {
+    double x = i / 32.0, y = 0.0;
+    if (!ICCCurveEval(p, off, size, x, &y)) return false;
+    double want = SRGBTransfer(x);
+    double d = y - want;
+    if (d < 0) d = -d;
+    if (d > 0.002) return false;
+  }
+  return true;
+}
+
+static bool IsSRGBProfile(const unsigned char* p, size_t n) {
+  if (n < 132) return false;
+  if (memcmp(p + 16, "RGB ", 4) || memcmp(p + 20, "XYZ ", 4)) return false;
+  /* sRGB's primaries, chromatically adapted to the D50 connection space. The
+     two system profiles that are sRGB sit within 3e-4 of these; the nearest
+     profile that is not (ITU-709, same primaries) is separated by its curve,
+     and every other RGB profile on the machine is orders of magnitude away. */
+  static const double kSRGB[3][3] = {
+    {0.4360747, 0.2225045, 0.0139322},
+    {0.3850649, 0.7168786, 0.0971045},
+    {0.1430804, 0.0606169, 0.7141733},
+  };
+  static const char* kTags[3] = {"rXYZ", "gXYZ", "bXYZ"};
+  for (int c = 0; c < 3; c++) {
+    double xyz[3];
+    if (!ICCColorant(p, n, kTags[c], xyz)) return false;
+    for (int i = 0; i < 3; i++) {
+      double d = xyz[i] - kSRGB[c][i];
+      if (d < 0) d = -d;
+      if (d > 0.001) return false;
+    }
+  }
+  return ICCCurveIsSRGB(p, n, "rTRC") && ICCCurveIsSRGB(p, n, "gTRC") && ICCCurveIsSRGB(p, n, "bTRC");
+}
+
 // Rewrites compressed ancillary chunks (iCCP, zTXt, iTXt) with zopfli and
 // converts large tEXt chunks to zTXt, whenever that makes the file smaller.
 static void RecompressChunks(std::vector<std::vector<unsigned char> > chunks[3], const ZopfliPNGOptions* png_options) {
+  bool have_srgb = false;
+  for (int loc = 0; loc < 3; loc++) {
+    for (size_t i = 0; i < chunks[loc].size(); i++) {
+      if (chunks[loc][i].size() >= 12 && lodepng_chunk_type_equals(&chunks[loc][i][0], "sRGB")) have_srgb = true;
+    }
+  }
   for (int loc = 0; loc < 3; loc++) {
     for (size_t i = 0; i < chunks[loc].size(); i++) {
       std::vector<unsigned char>& chunk = chunks[loc][i];
@@ -956,6 +1115,29 @@ static void RecompressChunks(std::vector<std::vector<unsigned char> > chunks[3],
         size_t nul = 0;
         while (nul < datasize && data[nul]) nul++;
         if (!nul || nul > 79 || nul + 2 >= datasize || data[nul + 1] != 0) continue;
+        if (png_options->srgb_substitution && lodepng_chunk_type_equals(&chunk[0], "iCCP")) {
+          std::vector<unsigned char> profile;
+          if (!InflateZlib(data + nul + 2, datasize - nul - 2, profile) && !profile.empty()
+              && IsSRGBProfile(&profile[0], profile.size())) {
+            if (have_srgb) {
+              // A file saying sRGB twice is not legal, and the chunk already
+              // there says everything this one did.
+              chunk.clear();
+            } else {
+              // The profile's own rendering intent, which is the same 0..3
+              // enumeration the PNG chunk uses.
+              unsigned char intent = profile.size() > 67 ? profile[67] : 0;
+              if (intent > 3) intent = 0;
+              std::vector<unsigned char> newchunk, payload(1, intent);
+              BuildChunk(newchunk, "sRGB", payload);
+              if (newchunk.size() < chunk.size()) {
+                chunk.swap(newchunk);
+                have_srgb = true;
+              }
+            }
+            continue;
+          }
+        }
         char type[5];
         lodepng_chunk_type(type, &chunk[0]);
         RecompressChunkTail(chunk, type, data, datasize, nul + 2, png_options);
@@ -1010,6 +1192,7 @@ void ECTRecompressChunks(std::vector<std::vector<unsigned char> > chunks[3], con
   png_options.iterations = p.iterations;
   png_options.stagnations = p.stagnations;
   png_options.ultra = p.ultra;
+  png_options.srgb_substitution = p.srgb_substitution;
   RecompressChunks(chunks, &png_options);
 }
 
@@ -1093,6 +1276,7 @@ int Zopflipng(bool strip, const char * Infile, bool strict, unsigned Mode, int f
   unsigned palette_filter = ((unsigned)filter) >> 8;
   filter &= 0xFF;
   png_options.lossy_transparent = !strict && filter != 6;
+  png_options.srgb_substitution = !strict;
   png_options.strip = strip;
   png_options.iterations = iterations;
   png_options.stagnations = stagnations;
@@ -1224,6 +1408,7 @@ int ZopflipngBatch(bool strip, const char * Infile, bool strict, unsigned Mode, 
       png_options.multithreading = trial_mt;
       png_options.quiet = quiet;
       png_options.lossy_transparent = !strict && filter != 6 && !apng;
+      png_options.srgb_substitution = !strict;
       png_options.strip = strip;
       png_options.iterations = iterations;
       png_options.stagnations = stagnations;
@@ -1274,6 +1459,7 @@ int ZopflipngBatch(bool strip, const char * Infile, bool strict, unsigned Mode, 
     png_options.iterations = iterations;
     png_options.stagnations = stagnations;
     png_options.ultra = ultra;
+    png_options.srgb_substitution = !strict;
     std::vector<std::string> names[3];
     std::vector<std::vector<unsigned char> > chunks[3];
     lodepng::getChunks(names, chunks, origpng);

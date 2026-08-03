@@ -26,6 +26,8 @@ struct ECTFrameParams {
   /* Let the filter search pick the hidden RGB of fully transparent pixels.
      lodepng ignores it unless the encoding colour mode is 8-bit RGBA. */
   unsigned clean_alpha;
+  /* Replace an embedded ICC profile with the sRGB chunk when it is sRGB. */
+  unsigned srgb_substitution;
 };
 
 /* Encode one frame's raw pixels as a standalone PNG with the colour mode
