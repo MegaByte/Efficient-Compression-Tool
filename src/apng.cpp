@@ -283,15 +283,34 @@ void WrapFrame(const Animation& a, unsigned w, unsigned h, const std::vector<uns
   PushChunk(*out, "IEND", 0, 0);
 }
 
+/* Canvases are RGBA at the animation's own sample width: four bytes a pixel
+   for everything up to 8 bits, eight for a 16-bit animation, whose samples
+   cannot be narrowed without losing them. Sixteen-bit samples are big-endian,
+   as PNG stores them, so a pixel's alpha is its last one or two bytes. */
+unsigned PixelBytes(const Animation& a) { return a.bitdepth == 16 ? 8 : 4; }
+
+inline bool PxOpaque(const unsigned char* p, unsigned pb) {
+  return pb == 4 ? p[3] == 255 : (p[6] == 255 && p[7] == 255);
+}
+
+inline bool PxClear(const unsigned char* p, unsigned pb) {
+  return pb == 4 ? !p[3] : !(p[6] | p[7]);
+}
+
+/* `bd` is the width to decode to, which is not always the animation's own: a
+   16-bit animation whose samples all fit in 8 bits is legitimately re-encoded
+   as an 8-bit one, and comparing the two then has to happen at the wider of
+   the two or the canvases are not even the same size. */
 unsigned DecodeFrameRGBA(const Animation& a, unsigned w, unsigned h, const std::vector<unsigned char>& zdata,
-                         std::vector<unsigned char>* rgba) {
+                         std::vector<unsigned char>* rgba, unsigned bd) {
+  const unsigned pb = bd == 16 ? 8 : 4;
   std::vector<unsigned char> png;
   WrapFrame(a, w, h, zdata, &png);
   unsigned char* buf = 0;
   size_t bufsize = 0;
   unsigned gw = 0, gh = 0;
-  unsigned error = lodepng::decode(&buf, bufsize, gw, gh, &png[0], png.size(), LCT_RGBA, 8);
-  if (!error && (gw != w || gh != h || bufsize != (size_t)w * h * 4)) error = 1;
+  unsigned error = lodepng::decode(&buf, bufsize, gw, gh, &png[0], png.size(), LCT_RGBA, bd);
+  if (!error && (gw != w || gh != h || bufsize != (size_t)w * h * pb)) error = 1;
   if (!error) rgba->assign(buf, buf + bufsize);
   free(buf);
   return error;
@@ -324,9 +343,9 @@ unsigned DecodeFrameNative(const Animation& a, unsigned w, unsigned h, const std
 // ---------------------------------------------------------------------------
 
 void BlitSource(unsigned char* canvas, unsigned cw, const unsigned char* sub,
-                unsigned x, unsigned y, unsigned w, unsigned h) {
+                unsigned x, unsigned y, unsigned w, unsigned h, unsigned pb) {
   for (unsigned r = 0; r < h; r++) {
-    memcpy(canvas + (((size_t)(y + r) * cw + x) * 4), sub + ((size_t)r * w * 4), (size_t)w * 4);
+    memcpy(canvas + (((size_t)(y + r) * cw + x) * pb), sub + ((size_t)r * w * pb), (size_t)w * pb);
   }
 }
 
@@ -347,22 +366,23 @@ void BlitSource(unsigned char* canvas, unsigned cw, const unsigned char* sub,
    re-encoded safely. Returns false when a frame needs it; the caller drops to
    conservative mode, which never has to composite anything. */
 bool BlitOver(unsigned char* canvas, unsigned cw, const unsigned char* sub,
-              unsigned x, unsigned y, unsigned w, unsigned h) {
+              unsigned x, unsigned y, unsigned w, unsigned h, unsigned pb) {
   for (unsigned r = 0; r < h; r++) {
-    unsigned char* d = canvas + (((size_t)(y + r) * cw + x) * 4);
-    const unsigned char* s = sub + ((size_t)r * w * 4);
-    for (unsigned c = 0; c < w; c++, d += 4, s += 4) {
-      if (!s[3]) continue;
-      if (s[3] == 255 || !d[3]) memcpy(d, s, 4);
+    unsigned char* d = canvas + (((size_t)(y + r) * cw + x) * pb);
+    const unsigned char* s = sub + ((size_t)r * w * pb);
+    for (unsigned c = 0; c < w; c++, d += pb, s += pb) {
+      if (PxClear(s, pb)) continue;
+      if (PxOpaque(s, pb) || PxClear(d, pb)) memcpy(d, s, pb);
       else return false;
     }
   }
   return true;
 }
 
-void ClearRect(unsigned char* canvas, unsigned cw, unsigned x, unsigned y, unsigned w, unsigned h) {
+void ClearRect(unsigned char* canvas, unsigned cw, unsigned x, unsigned y, unsigned w, unsigned h,
+               unsigned pb) {
   for (unsigned r = 0; r < h; r++) {
-    memset(canvas + (((size_t)(y + r) * cw + x) * 4), 0, (size_t)w * 4);
+    memset(canvas + (((size_t)(y + r) * cw + x) * pb), 0, (size_t)w * pb);
   }
 }
 
@@ -372,9 +392,11 @@ void ClearRect(unsigned char* canvas, unsigned cw, unsigned x, unsigned y, unsig
    comparisons below exact rather than conservative, which is what lets frames
    be dropped and pixels be turned transparent. Skipped under --strict, the
    flag that means "do not touch hidden data". */
-void ZeroHiddenRGB(unsigned char* canvas, size_t pixels) {
+void ZeroHiddenRGB(unsigned char* canvas, size_t pixels, unsigned pb) {
+  const unsigned colour = pb - pb / 4;  // everything but the alpha sample
   for (size_t p = 0; p < pixels; p++) {
-    if (!canvas[p * 4 + 3]) canvas[p * 4] = canvas[p * 4 + 1] = canvas[p * 4 + 2] = 0;
+    unsigned char* q = canvas + p * pb;
+    if (PxClear(q, pb)) memset(q, 0, colour);
   }
 }
 
@@ -396,10 +418,11 @@ void ZeroHiddenRGB(unsigned char* canvas, size_t pixels) {
 class StepWalker {
  public:
   StepWalker(const Animation& a, const std::vector<unsigned char>& start, bool zero_hidden,
-             bool limit16 = false)
-      : a_(a), zero_hidden_(zero_hidden), limit16_(limit16), i_(0), pending_(false), failed_(false) {
+             bool limit16, unsigned pb)
+      : a_(a), zero_hidden_(zero_hidden), limit16_(limit16), pb_(pb),
+        i_(0), pending_(false), failed_(false) {
     size_t pixels = (size_t)a.w * a.h;
-    if (start.empty()) canvas_.assign(pixels * 4, 0);
+    if (start.empty()) canvas_.assign(pixels * pb_, 0);
     else canvas_ = start;
   }
 
@@ -409,18 +432,18 @@ class StepWalker {
     size_t pixels = (size_t)a_.w * a_.h;
     for (; i_ < a_.frames.size(); i_++) {
       const Frame& f = a_.frames[i_];
-      if (DecodeFrameRGBA(a_, f.w, f.h, f.zdata, &sub_)) { failed_ = true; return false; }
+      if (DecodeFrameRGBA(a_, f.w, f.h, f.zdata, &sub_, pb_ == 8 ? 16 : 8)) { failed_ = true; return false; }
       unsigned char dispose = f.dispose_op;
       // "If the first frame uses DISPOSE_OP_PREVIOUS it should be treated as
       // DISPOSE_OP_BACKGROUND."
       if (!i_ && dispose == DISPOSE_PREVIOUS) dispose = DISPOSE_BACKGROUND;
       if (dispose == DISPOSE_PREVIOUS) saved_ = canvas_;
       if (f.blend_op == BLEND_OVER) {
-        if (!BlitOver(&canvas_[0], a_.w, &sub_[0], f.x, f.y, f.w, f.h)) { failed_ = true; return false; }
+        if (!BlitOver(&canvas_[0], a_.w, &sub_[0], f.x, f.y, f.w, f.h, pb_)) { failed_ = true; return false; }
       } else {
-        BlitSource(&canvas_[0], a_.w, &sub_[0], f.x, f.y, f.w, f.h);
+        BlitSource(&canvas_[0], a_.w, &sub_[0], f.x, f.y, f.w, f.h, pb_);
       }
-      if (zero_hidden_) ZeroHiddenRGB(&canvas_[0], pixels);
+      if (zero_hidden_) ZeroHiddenRGB(&canvas_[0], pixels, pb_);
 
       /* This frame extends the step being built when it shows the same canvas
          -- and, for the derivation, only when the summed delay can still be
@@ -449,7 +472,7 @@ class StepWalker {
         pending_ = true;
       }
 
-      if (dispose == DISPOSE_BACKGROUND) ClearRect(&canvas_[0], a_.w, f.x, f.y, f.w, f.h);
+      if (dispose == DISPOSE_BACKGROUND) ClearRect(&canvas_[0], a_.w, f.x, f.y, f.w, f.h, pb_);
       else if (dispose == DISPOSE_PREVIOUS) canvas_.swap(saved_);
 
       if (emit) {
@@ -477,6 +500,7 @@ class StepWalker {
  private:
   const Animation& a_;
   bool zero_hidden_, limit16_;
+  unsigned pb_;
   size_t i_;
   bool pending_, failed_;
   unsigned long long num_, den_;
@@ -490,8 +514,8 @@ class StepWalker {
    would start from. */
 bool SameAnimation(const Animation& a, const std::vector<unsigned char>& start_a,
                    const Animation& b, const std::vector<unsigned char>& start_b, bool zero_hidden,
-                   std::vector<unsigned char>* end_b = 0) {
-  StepWalker wa(a, start_a, zero_hidden), wb(b, start_b, zero_hidden);
+                   unsigned pb, std::vector<unsigned char>* end_b = 0) {
+  StepWalker wa(a, start_a, zero_hidden, false, pb), wb(b, start_b, zero_hidden, false, pb);
   for (;;) {
     std::vector<unsigned char>*ca, *cb;
     unsigned long long na, da, nb, db;
@@ -521,8 +545,8 @@ class ProxyScorer {
   ProxyScorer() : c_(libdeflate_alloc_compressor(6)) {}
   ~ProxyScorer() { if (c_) libdeflate_free_compressor(c_); }
 
-  size_t Score(const unsigned char* rgba, unsigned w, unsigned h) {
-    size_t linebytes = (size_t)w * 4;
+  size_t Score(const unsigned char* rgba, unsigned w, unsigned h, unsigned pb) {
+    size_t linebytes = (size_t)w * pb;
     if (!c_) return linebytes * h;
     filtered_.resize((linebytes + 1) * h);
     const unsigned char* prev = 0;
@@ -534,13 +558,13 @@ class ProxyScorer {
       for (unsigned char type = 0; type < 5; type++) {
         unsigned long long sum = 0;
         for (size_t k = 0; k < linebytes && sum < bestsum; k++) {
-          unsigned char v = Residual(line, prev, k, type);
+          unsigned char v = Residual(line, prev, k, type, pb);
           sum += v < 128 ? v : 256u - v;
         }
         if (sum < bestsum) { bestsum = sum; best = type; }
       }
       out[0] = best;
-      for (size_t k = 0; k < linebytes; k++) out[1 + k] = Residual(line, prev, k, best);
+      for (size_t k = 0; k < linebytes; k++) out[1 + k] = Residual(line, prev, k, best, pb);
       prev = line;
     }
     size_t bound = libdeflate_deflate_compress_bound(c_, filtered_.size());
@@ -550,11 +574,11 @@ class ProxyScorer {
   }
 
  private:
-  static const size_t kBpp = 4;
-  static unsigned char Residual(const unsigned char* line, const unsigned char* prev, size_t k, unsigned char type) {
-    unsigned a = k >= kBpp ? line[k - kBpp] : 0;
+  static unsigned char Residual(const unsigned char* line, const unsigned char* prev, size_t k,
+                                unsigned char type, size_t bpp) {
+    unsigned a = k >= bpp ? line[k - bpp] : 0;
     unsigned b = prev ? prev[k] : 0;
-    unsigned c = (prev && k >= kBpp) ? prev[k - kBpp] : 0;
+    unsigned c = (prev && k >= bpp) ? prev[k - bpp] : 0;
     switch (type) {
       case 1: return (unsigned char)(line[k] - a);
       case 2: return (unsigned char)(line[k] - b);
@@ -588,19 +612,19 @@ struct Candidate {
 
 // The smallest box outside which `target` and `dst` agree.
 bool DiffBox(const unsigned char* dst, const unsigned char* target, unsigned cw, unsigned ch,
-             unsigned* x0, unsigned* y0, unsigned* x1, unsigned* y1) {
+             unsigned pb, unsigned* x0, unsigned* y0, unsigned* x1, unsigned* y1) {
   unsigned minx = cw, miny = ch, maxx = 0, maxy = 0;
   for (unsigned r = 0; r < ch; r++) {
-    const unsigned char* d = dst + (size_t)r * cw * 4;
-    const unsigned char* t = target + (size_t)r * cw * 4;
-    if (!memcmp(d, t, (size_t)cw * 4)) continue;
+    const unsigned char* d = dst + (size_t)r * cw * pb;
+    const unsigned char* t = target + (size_t)r * cw * pb;
+    if (!memcmp(d, t, (size_t)cw * pb)) continue;
     if (r < miny) miny = r;
     maxy = r;
     for (unsigned c = 0; c < minx; c++) {
-      if (memcmp(d + c * 4, t + c * 4, 4)) { minx = c; break; }
+      if (memcmp(d + c * pb, t + c * pb, pb)) { minx = c; break; }
     }
     for (unsigned c = cw; c > maxx; c--) {
-      if (memcmp(d + (c - 1) * 4, t + (c - 1) * 4, 4)) { maxx = c - 1; break; }
+      if (memcmp(d + (c - 1) * pb, t + (c - 1) * pb, pb)) { maxx = c - 1; break; }
     }
   }
   if (miny > maxy) return false;
@@ -628,12 +652,12 @@ bool DiffBox(const unsigned char* dst, const unsigned char* target, unsigned cw,
    more in a poorer shared mode than the better blend choice bought back. The
    proxy decides. */
 void DeriveFrame(const unsigned char* dst, const unsigned char* target, unsigned cw, unsigned ch,
-                 bool force_full, bool allow_over, ProxyScorer* scorer, Candidate* out) {
+                 unsigned pb, bool force_full, bool allow_over, ProxyScorer* scorer, Candidate* out) {
   unsigned x0, y0, x1, y1;
   /* Nothing changed: the frame still has to exist, because it carries the
      delay, but a zero-sized one is illegal. One transparent pixel is the
      smallest frame that displays nothing. */
-  if (!DiffBox(dst, target, cw, ch, &x0, &y0, &x1, &y1)) x0 = y0 = x1 = y1 = 0;
+  if (!DiffBox(dst, target, cw, ch, pb, &x0, &y0, &x1, &y1)) x0 = y0 = x1 = y1 = 0;
   if (force_full) { x0 = y0 = 0; x1 = cw - 1; y1 = ch - 1; }
   unsigned w = x1 - x0 + 1, h = y1 - y0 + 1;
   out->x = x0; out->y = y0; out->w = w; out->h = h;
@@ -641,21 +665,21 @@ void DeriveFrame(const unsigned char* dst, const unsigned char* target, unsigned
   std::vector<unsigned char> over;
   bool over_ok = allow_over;
   if (over_ok) {
-    over.resize((size_t)w * h * 4);
+    over.resize((size_t)w * h * pb);
     for (unsigned r = 0; r < h && over_ok; r++) {
-      const unsigned char* d = dst + (((size_t)(y0 + r) * cw + x0) * 4);
-      const unsigned char* t = target + (((size_t)(y0 + r) * cw + x0) * 4);
-      unsigned char* s = &over[(size_t)r * w * 4];
+      const unsigned char* d = dst + (((size_t)(y0 + r) * cw + x0) * pb);
+      const unsigned char* t = target + (((size_t)(y0 + r) * cw + x0) * pb);
+      unsigned char* s = &over[(size_t)r * w * pb];
       /* Mirrors BlitOver exactly: a transparent source keeps the destination,
          so unchanged pixels cost nothing; an opaque one, or any one landing on
          a transparent destination, is written through. A target that is itself
          transparent but differs from the destination cannot be expressed at
          all -- OVER has no way to erase, or to replace hidden RGB. */
-      for (unsigned c = 0; c < w; c++, d += 4, t += 4, s += 4) {
-        if (!memcmp(d, t, 4)) {
-          s[0] = s[1] = s[2] = s[3] = 0;
-        } else if (t[3] == 255 || (t[3] && !d[3])) {
-          memcpy(s, t, 4);
+      for (unsigned c = 0; c < w; c++, d += pb, t += pb, s += pb) {
+        if (!memcmp(d, t, pb)) {
+          memset(s, 0, pb);
+        } else if (PxOpaque(t, pb) || (!PxClear(t, pb) && PxClear(d, pb))) {
+          memcpy(s, t, pb);
         } else {
           over_ok = false;
           break;
@@ -664,9 +688,9 @@ void DeriveFrame(const unsigned char* dst, const unsigned char* target, unsigned
     }
   }
 
-  std::vector<unsigned char> plain((size_t)w * h * 4);
+  std::vector<unsigned char> plain((size_t)w * h * pb);
   for (unsigned r = 0; r < h; r++) {
-    memcpy(&plain[(size_t)r * w * 4], target + (((size_t)(y0 + r) * cw + x0) * 4), (size_t)w * 4);
+    memcpy(&plain[(size_t)r * w * pb], target + (((size_t)(y0 + r) * cw + x0) * pb), (size_t)w * pb);
   }
 
   /* Whether an unchanged pixel is left out is a per-pixel choice, not a
@@ -683,19 +707,20 @@ void DeriveFrame(const unsigned char* dst, const unsigned char* target, unsigned
   if (over_ok) {
     mixed = over;
     for (unsigned r = 0; r < h; r++) {
-      const unsigned char* d = dst + (((size_t)(y0 + r) * cw + x0) * 4);
-      const unsigned char* t = target + (((size_t)(y0 + r) * cw + x0) * 4);
-      unsigned char* s = &mixed[(size_t)r * w * 4];
+      const unsigned char* d = dst + (((size_t)(y0 + r) * cw + x0) * pb);
+      const unsigned char* t = target + (((size_t)(y0 + r) * cw + x0) * pb);
+      unsigned char* s = &mixed[(size_t)r * w * pb];
       unsigned c = 0;
       while (c < w) {
-        if (memcmp(d + c * 4, t + c * 4, 4)) { c++; continue; }
+        if (memcmp(d + c * pb, t + c * pb, pb)) { c++; continue; }
         unsigned run = c, fillable = 1;
-        while (run < w && !memcmp(d + run * 4, t + run * 4, 4)) {
-          if (t[run * 4 + 3] && t[run * 4 + 3] != 255) fillable = 0;
+        while (run < w && !memcmp(d + run * pb, t + run * pb, pb)) {
+          const unsigned char* q = t + (size_t)run * pb;
+          if (!PxClear(q, pb) && !PxOpaque(q, pb)) fillable = 0;
           run++;
         }
         if (fillable && run - c <= kKeepRun) {
-          memcpy(s + c * 4, t + c * 4, (size_t)(run - c) * 4);
+          memcpy(s + (size_t)c * pb, t + (size_t)c * pb, (size_t)(run - c) * pb);
           mixed_ok = true;
         }
         c = run;
@@ -703,14 +728,14 @@ void DeriveFrame(const unsigned char* dst, const unsigned char* target, unsigned
     }
   }
 
-  size_t plain_cost = scorer->Score(&plain[0], w, h);
+  size_t plain_cost = scorer->Score(&plain[0], w, h, pb);
   size_t best_cost = plain_cost;
   int best = 0;
   if (over_ok) {
-    size_t over_cost = scorer->Score(&over[0], w, h);
+    size_t over_cost = scorer->Score(&over[0], w, h, pb);
     if (over_cost <= best_cost) { best_cost = over_cost; best = 1; }
     if (mixed_ok) {
-      size_t mixed_cost = scorer->Score(&mixed[0], w, h);
+      size_t mixed_cost = scorer->Score(&mixed[0], w, h, pb);
       if (mixed_cost < best_cost) { best_cost = mixed_cost; best = 2; }
     }
   }
@@ -774,14 +799,14 @@ unsigned DisposeBeam(size_t canvas_bytes) {
    drew onto (`before`), what it displayed, and the box it covered. */
 void PostDispose(unsigned char d, const std::vector<unsigned char>& before,
                  const std::vector<unsigned char>& shown, unsigned cw,
-                 unsigned x, unsigned y, unsigned w, unsigned h,
+                 unsigned x, unsigned y, unsigned w, unsigned h, unsigned pb,
                  std::vector<unsigned char>* post) {
   if (d == DISPOSE_PREVIOUS) {
     *post = before;
     return;
   }
   *post = shown;
-  if (d == DISPOSE_BACKGROUND) ClearRect(&(*post)[0], cw, x, y, w, h);
+  if (d == DISPOSE_BACKGROUND) ClearRect(&(*post)[0], cw, x, y, w, h, pb);
 }
 
 /* Re-derives every frame's region, blend op and dispose op from the canvases
@@ -793,8 +818,9 @@ bool DeriveFrames(const Animation& a, bool zero_hidden, std::vector<OutFrame>* o
                   std::vector<unsigned char>* after_last) {
   const unsigned cw = a.w, ch = a.h;
   const size_t pixels = (size_t)cw * ch;
+  const unsigned pb = PixelBytes(a);
   ProxyScorer scorer;
-  const unsigned beam = DisposeBeam(pixels * 4);
+  const unsigned beam = DisposeBeam(pixels * pb);
 
   /* A live path: the canvas its next frame draws onto, the cost of everything
      before that, and where it came from. */
@@ -809,18 +835,18 @@ bool DeriveFrames(const Animation& a, bool zero_hidden, std::vector<OutFrame>* o
   std::vector<std::vector<Hist> > hist;
 
   std::vector<State> level(1);
-  level[0].dst.assign(pixels * 4, 0);
+  level[0].dst.assign(pixels * pb, 0);
   level[0].cost = 0;
   level[0].parent = -1;
   level[0].op = DISPOSE_NONE;
 
   {
-    StepWalker w(a, std::vector<unsigned char>(), zero_hidden, true);
+    StepWalker w(a, std::vector<unsigned char>(), zero_hidden, true, pb);
     std::vector<unsigned char>* target;
     unsigned long long dn, dd;
     for (size_t k = 0; w.Next(&target, &dn, &dd); k++) {
       for (size_t i = 0; i < level.size(); i++) {
-        DeriveFrame(&level[i].dst[0], &(*target)[0], cw, ch, !k && a.default_in_anim, k != 0,
+        DeriveFrame(&level[i].dst[0], &(*target)[0], cw, ch, pb, !k && a.default_in_anim, k != 0,
                     &scorer, &level[i].cand);
         level[i].cost += level[i].cand.cost;
       }
@@ -845,7 +871,7 @@ bool DeriveFrames(const Animation& a, bool zero_hidden, std::vector<OutFrame>* o
         for (unsigned char d = 0; d < 3; d++) {
           if (!k && d == DISPOSE_PREVIOUS) continue;  // remapped to background by the spec
           std::vector<unsigned char> post;
-          PostDispose(d, s.dst, *target, cw, s.cand.x, s.cand.y, s.cand.w, s.cand.h, &post);
+          PostDispose(d, s.dst, *target, cw, s.cand.x, s.cand.y, s.cand.w, s.cand.h, pb, &post);
           size_t j = 0;
           for (; j < next.size(); j++) {
             if (next[j].dst == post) break;
@@ -885,16 +911,16 @@ bool DeriveFrames(const Animation& a, bool zero_hidden, std::vector<OutFrame>* o
 
   /* Replay it to build the frames. The derivation depends only on the canvas
      drawn onto, so following the chosen ops reproduces the searched path. */
-  std::vector<unsigned char> dst(pixels * 4, 0), before;
+  std::vector<unsigned char> dst(pixels * pb, 0), before;
   Candidate cur;
   out->clear();
   out->reserve(n);
   size_t derived_pixels = 0;
-  StepWalker w2(a, std::vector<unsigned char>(), zero_hidden, true);
+  StepWalker w2(a, std::vector<unsigned char>(), zero_hidden, true, pb);
   std::vector<unsigned char>* target;
   unsigned long long dn, dd;
   for (size_t k = 0; w2.Next(&target, &dn, &dd); k++) {
-    DeriveFrame(&dst[0], &(*target)[0], cw, ch, !k && a.default_in_anim, k != 0, &scorer, &cur);
+    DeriveFrame(&dst[0], &(*target)[0], cw, ch, pb, !k && a.default_in_anim, k != 0, &scorer, &cur);
     before.swap(dst);
 
     OutFrame f;
@@ -911,7 +937,7 @@ bool DeriveFrames(const Animation& a, bool zero_hidden, std::vector<OutFrame>* o
     if (derived_pixels > kMaxFramePixels) return false;
 
     if (k + 1 < n) {
-      PostDispose(f.dispose_op, before, *target, cw, f.x, f.y, f.w, f.h, &dst);
+      PostDispose(f.dispose_op, before, *target, cw, f.x, f.y, f.w, f.h, pb, &dst);
     } else {
       dst = *target;
       /* The last frame's disposal is what a second play would start from, and
@@ -921,8 +947,8 @@ bool DeriveFrames(const Animation& a, bool zero_hidden, std::vector<OutFrame>* o
       for (unsigned char d = 0; d < 3; d++) {
         if (!k && d == DISPOSE_PREVIOUS) continue;
         std::vector<unsigned char> p = (d == DISPOSE_PREVIOUS) ? before : dst;
-        if (d == DISPOSE_BACKGROUND) ClearRect(&p[0], cw, f.x, f.y, f.w, f.h);
-        if (zero_hidden) ZeroHiddenRGB(&p[0], pixels);
+        if (d == DISPOSE_BACKGROUND) ClearRect(&p[0], cw, f.x, f.y, f.w, f.h, pb);
+        if (zero_hidden) ZeroHiddenRGB(&p[0], pixels, pb);
         if (p == *after_last) { f.dispose_op = d; break; }
       }
     }
@@ -948,7 +974,7 @@ bool DeriveFrames(const Animation& a, bool zero_hidden, std::vector<OutFrame>* o
    out of state.out_mode. Rows short of the atlas width repeat their last
    pixel, which introduces neither a colour nor an edge that was not there. */
 bool BuildAtlas(const std::vector<OutFrame>& frames, const std::vector<unsigned char>& still,
-                unsigned still_w, unsigned still_h,
+                unsigned still_w, unsigned still_h, unsigned pb,
                 std::vector<unsigned char>* atlas, unsigned* aw, unsigned* ah) {
   unsigned width = still.empty() ? 0 : still_w;
   size_t height = still.empty() ? 0 : still_h;
@@ -958,7 +984,7 @@ bool BuildAtlas(const std::vector<OutFrame>& frames, const std::vector<unsigned 
   }
   if (!width || !height || height > 0x7fffffffu) return false;
   if ((size_t)width * height > kMaxAtlasPixels) return false;
-  atlas->assign((size_t)width * height * 4, 0);
+  atlas->assign((size_t)width * height * pb, 0);
   size_t row = 0;
   for (size_t i = 0; i <= frames.size(); i++) {
     const unsigned char* src;
@@ -974,9 +1000,9 @@ bool BuildAtlas(const std::vector<OutFrame>& frames, const std::vector<unsigned 
       fh = still_h;
     }
     for (unsigned r = 0; r < fh; r++, row++) {
-      unsigned char* d = &(*atlas)[row * width * 4];
-      memcpy(d, src + (size_t)r * fw * 4, (size_t)fw * 4);
-      for (unsigned c = fw; c < width; c++) memcpy(d + c * 4, d + (fw - 1) * 4, 4);
+      unsigned char* d = &(*atlas)[row * width * pb];
+      memcpy(d, src + (size_t)r * fw * pb, (size_t)fw * pb);
+      for (unsigned c = fw; c < width; c++) memcpy(d + c * pb, d + (fw - 1) * pb, pb);
     }
   }
   *aw = width;
@@ -999,7 +1025,14 @@ bool SetPalette(LodePNGColorMode* mode, const unsigned char* rgba, size_t count)
 /* The fallback when the atlas is too large to build: derive the mode from
    statistics accumulated frame by frame, which needs no extra memory. */
 bool ModeFromStats(const LodePNGColorStats& stats, LodePNGColorMode* mode) {
-  if (stats.bits == 16) return false;
+  if (stats.bits == 16) {
+    /* A PLTE entry is 8-bit, so a palette is not on offer, and anything
+       narrower than 16 would drop samples. */
+    mode->colortype = stats.colored ? (stats.alpha ? LCT_RGBA : LCT_RGB)
+                                    : (stats.alpha ? LCT_GREY_ALPHA : LCT_GREY);
+    mode->bitdepth = 16;
+    return true;
+  }
   if (stats.numcolors <= 256) {
     if (!SetPalette(mode, stats.palette, stats.numcolors)) return false;
     mode->colortype = LCT_PALETTE;
@@ -1040,16 +1073,18 @@ unsigned SelectionDeflate(unsigned char** out, size_t* outsize, const unsigned c
 }
 
 bool ChooseColorMode(const std::vector<OutFrame>& frames, const std::vector<unsigned char>& still,
-                     unsigned still_w, unsigned still_h, const APNGOptions& opt, LodePNGColorMode* mode) {
+                     unsigned still_w, unsigned still_h, unsigned pb, const APNGOptions& opt,
+                     LodePNGColorMode* mode) {
   std::vector<unsigned char> atlas;
   unsigned aw = 0, ah = 0;
   bool have = false;
-  if (BuildAtlas(frames, still, still_w, still_h, &atlas, &aw, &ah)) {
+  if (BuildAtlas(frames, still, still_w, still_h, pb, &atlas, &aw, &ah)) {
     lodepng::State s;
     /* out_mode is outside what lodepng_state_init sets up; an auto_convert
        encode inits it before writing, but it has to be valid beforehand in
        case an encode fails earlier than that. */
     lodepng_color_mode_init(&s.out_mode);
+    s.info_raw.bitdepth = pb == 8 ? 16 : 8;  // the atlas is in the animation's own samples
     s.encoder.zlibsettings.custom_deflate = SelectionDeflate;
     s.encoder.auto_convert = 1;
     s.encoder.quiet = 1;
@@ -1115,6 +1150,7 @@ bool ChooseColorMode(const std::vector<OutFrame>& frames, const std::vector<unsi
       s8.encoder.auto_convert = 0;
       s8.encoder.quiet = 1;
       s8.encoder.filter_strategy = LFS_INCREMENTAL;
+      s8.info_raw.bitdepth = pb == 8 ? 16 : 8;
       s8.div = bestdiv;
       lodepng_color_mode_copy(&s8.info_png.color, mode);
       s8.info_png.color.bitdepth = 8;
@@ -1131,13 +1167,14 @@ bool ChooseColorMode(const std::vector<OutFrame>& frames, const std::vector<unsi
   if (!have) {
     LodePNGColorStats stats;
     lodepng_color_stats_init(&stats);
-    LodePNGColorMode rgba8;
-    lodepng_color_mode_init(&rgba8);
+    LodePNGColorMode raw;
+    lodepng_color_mode_init(&raw);
+    raw.bitdepth = pb == 8 ? 16 : 8;
     for (size_t i = 0; i < frames.size(); i++) {
-      lodepng_compute_color_stats(&stats, &frames[i].pixels[0], frames[i].w, frames[i].h, &rgba8);
+      lodepng_compute_color_stats(&stats, &frames[i].pixels[0], frames[i].w, frames[i].h, &raw);
     }
-    if (!still.empty()) lodepng_compute_color_stats(&stats, &still[0], still_w, still_h, &rgba8);
-    lodepng_color_mode_cleanup(&rgba8);
+    if (!still.empty()) lodepng_compute_color_stats(&stats, &still[0], still_w, still_h, &raw);
+    lodepng_color_mode_cleanup(&raw);
     have = ModeFromStats(stats, mode);
   }
   return have;
@@ -1556,13 +1593,12 @@ int OptimizeAPNG(const char* Infile, const APNGOptions& opt) {
      for the frames to be kept as they are, which rules the whole path out. */
   std::vector<unsigned char> after_last;
   std::vector<OutFrame> frames;
-  bool diffable = !opt.reuse && a.bitdepth != 16 &&
-                  DeriveFrames(a, zero_hidden, &frames, &after_last);
+  bool diffable = !opt.reuse && DeriveFrames(a, zero_hidden, &frames, &after_last);
 
   std::vector<unsigned char> still_rgba;
   if (diffable && !a.default_in_anim) {
-    if (DecodeFrameRGBA(a, a.w, a.h, a.still, &still_rgba)) diffable = false;
-    else if (zero_hidden) ZeroHiddenRGB(&still_rgba[0], pixels);
+    if (DecodeFrameRGBA(a, a.w, a.h, a.still, &still_rgba, a.bitdepth == 16 ? 16 : 8)) diffable = false;
+    else if (zero_hidden) ZeroHiddenRGB(&still_rgba[0], pixels, PixelBytes(a));
   }
 
   std::vector<unsigned char> result;
@@ -1571,12 +1607,13 @@ int OptimizeAPNG(const char* Infile, const APNGOptions& opt) {
   if (diffable) {
     LodePNGColorMode mode;
     lodepng_color_mode_init(&mode);
-    if (ChooseColorMode(frames, still_rgba, a.w, a.h, opt, &mode)) {
-      LodePNGColorMode rgba8;
-      lodepng_color_mode_init(&rgba8);
+    if (ChooseColorMode(frames, still_rgba, a.w, a.h, PixelBytes(a), opt, &mode)) {
+      LodePNGColorMode raw;
+      lodepng_color_mode_init(&raw);
+      raw.bitdepth = a.bitdepth == 16 ? 16 : 8;
       unsigned clean = zero_hidden && mode.colortype == LCT_RGBA && mode.bitdepth == 8;
       std::vector<std::vector<unsigned char> > pngs;
-      if (EncodeAll(frames, still_rgba, a.w, a.h, &rgba8, &mode, opt, threads, clean, &pngs)) {
+      if (EncodeAll(frames, still_rgba, a.w, a.h, &raw, &mode, opt, threads, clean, &pngs)) {
         std::vector<unsigned char> plte, trns, idat, still;
         for (size_t k = 0; k < pngs.size(); k++) {
           SplitFramePNG(pngs[k], &plte, &trns, &idat);
@@ -1587,7 +1624,7 @@ int OptimizeAPNG(const char* Infile, const APNGOptions& opt) {
                   opt.strip, &result);
         have_result = true;
       }
-      lodepng_color_mode_cleanup(&rgba8);
+      lodepng_color_mode_cleanup(&raw);
     }
     lodepng_color_mode_cleanup(&mode);
   }
@@ -1600,9 +1637,12 @@ int OptimizeAPNG(const char* Infile, const APNGOptions& opt) {
   if (have_result) {
     Animation b;
     std::vector<unsigned char> none, b_after_last;
+    /* Compared at the original's sample width: the rewrite may legitimately
+       have narrowed 16-bit samples that all fit in 8, and never widens. */
+    const unsigned vpb = PixelBytes(a);
     bool good = ParseAPNG(result, &b) && b.w == a.w && b.h == a.h && b.num_plays == a.num_plays &&
-                SameAnimation(a, none, b, none, zero_hidden, &b_after_last);
-    if (good) good = SameAnimation(a, after_last, b, b_after_last, zero_hidden);
+                SameAnimation(a, none, b, none, zero_hidden, vpb, &b_after_last);
+    if (good) good = SameAnimation(a, after_last, b, b_after_last, zero_hidden, vpb);
     if (!good) {
       if (!opt.quiet) {
         fprintf(stderr, "%s: APNG frame rewrite did not verify, keeping the original frame layout\n", Infile);

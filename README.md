@@ -13,9 +13,11 @@ that display nothing new, choosing one colour mode from all frames at once,
 and re-encoding every frame's data stream with the same filter search and
 zopfli backend it uses for still PNGs. The result is decoded and composited
 again and compared against the original animation before it is allowed to
-replace anything; frames it cannot reproduce exactly — 16-bit samples, or an
-`OVER` blend with partial alpha, whose result is decoder-dependent — keep
-their original layout and pixels and only have their streams recompressed.
+replace anything; anything it cannot reproduce exactly — an `OVER` blend with
+partial alpha over partial alpha, whose result is decoder-dependent — keeps its
+original layout and pixels and only has its streams recompressed. 16-bit
+animations are optimized like any other, and are re-encoded as 8-bit ones when
+every sample turns out to fit.
 
 Over a 23-file, 20MB corpus of real APNGs at `-3`, this saves 30.3% where the
 previous release saved 1.2%. `--strict` keeps the hidden RGB of fully
