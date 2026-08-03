@@ -184,6 +184,33 @@ static int ECTGzip(const char * Infile, const unsigned Mode, unsigned char multi
     }
 }
 
+//A dSIG chunk signs the bytes of the file, so any optimization invalidates it.
+//Leaving one in place beside rewritten data is the worst of the three options:
+//the file still claims to be signed and no longer verifies. So a signed file is
+//left alone, unless -strip was asked for -- that is the explicit request to
+//drop metadata, and it takes the signature with it and optimizes the rest.
+//optipng refuses signed files too, but as an error, and errors from it are no
+//longer a reason to abandon a file, so the refusal has to be made here.
+static bool HasDigitalSignature(const char * Infile){
+    FILE* fp = fopen(Infile, "rb");
+    if (!fp) {return false;}
+    static const unsigned char sig[8] = {137, 80, 78, 71, 13, 10, 26, 10};
+    unsigned char buf[8];
+    bool found = false;
+    if (fread(buf, 1, 8, fp) == 8 && !memcmp(buf, sig, 8)) {
+        //dSIG brackets the data, so one of the pair sits after IDAT: read the
+        //whole chunk list rather than stopping at the image.
+        while (fread(buf, 1, 8, fp) == 8) {
+            if (!memcmp(buf + 4, "dSIG", 4)) {found = true; break;}
+            if (!memcmp(buf + 4, "IEND", 4)) {break;}
+            unsigned len = ((unsigned)buf[0] << 24) | ((unsigned)buf[1] << 16) | ((unsigned)buf[2] << 8) | buf[3];
+            if (len > 0x7fffffffu || fseek(fp, (long)len + 4, SEEK_CUR)) {break;}
+        }
+    }
+    fclose(fp);
+    return found;
+}
+
 static unsigned char OptimizePNG(const char * Infile, const ECTOptions& Options){
     unsigned _mode = Options.Mode;
     unsigned mode = (Options.Mode % 10000) > 9 ? 9 : (Options.Mode % 10000);
@@ -218,6 +245,13 @@ static unsigned char OptimizePNG(const char * Infile, const ECTOptions& Options)
     if(size < 0){
         printf("Can't read from %s\n", Infile);
         return 1;
+    }
+
+    if (!Options.strip && HasDigitalSignature(Infile)) {
+        if (Options.SavingsCounter) {
+            fprintf(stderr, "%s: digitally signed, left alone (use -strip to drop the signature and optimize)\n", Infile);
+        }
+        return 0;
     }
 
     //An animation is optimized as an animation: its frames are the file, and
