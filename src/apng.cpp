@@ -74,12 +74,15 @@ const size_t kFrameOverhead = 54;
    load-bearing. */
 const unsigned kKeepRun = 8;
 
-/* Bounds the one buffer that scales with both dimensions of the problem: the
-   sequence of displayed canvases the frame derivation diffs against, at four
-   bytes per pixel per frame. Animations past it are handled conservatively,
-   which needs one frame in memory at a time. (Verification does not add to
-   this -- see StepWalker.) */
+/* One canvas, for the parse to reject something absurd early. The displayed
+   sequence is never materialised -- see StepWalker -- so the number of frames
+   does not enter into it. */
 const size_t kMaxCanvasPixels = (size_t)128 << 20;
+
+/* The derived frames do have to be held all at once, because the colour mode
+   is chosen from all of them before any is encoded. Past this an animation is
+   handled conservatively, which needs one frame in memory at a time. */
+const size_t kMaxFramePixels = (size_t)128 << 20;
 
 /* The colour-mode search stacks every frame into one image so lodepng's own
    colour analysis and palette ordering see the whole animation. Past this the
@@ -375,54 +378,26 @@ void ZeroHiddenRGB(unsigned char* canvas, size_t pixels) {
   }
 }
 
-/* Composites an animation into the canvas sequence a viewer displays. `start`
-   is the canvas the first frame draws onto: fully transparent for a normal
-   play, and the last frame's disposed canvas when checking what a viewer that
-   does not clear between loops would see. */
-bool Composite(const Animation& a, const std::vector<unsigned char>& start, bool zero_hidden,
-               std::vector<std::vector<unsigned char> >* displayed, std::vector<unsigned char>* final_canvas) {
-  size_t pixels = (size_t)a.w * a.h;
-  std::vector<unsigned char> canvas;
-  if (start.empty()) canvas.assign(pixels * 4, 0);
-  else canvas = start;
-  std::vector<unsigned char> saved, sub;
-  if (displayed) displayed->resize(a.frames.size());
-  for (size_t i = 0; i < a.frames.size(); i++) {
-    const Frame& f = a.frames[i];
-    if (DecodeFrameRGBA(a, f.w, f.h, f.zdata, &sub)) return false;
-    unsigned char dispose = f.dispose_op;
-    // "If the first frame uses DISPOSE_OP_PREVIOUS it should be treated as
-    // DISPOSE_OP_BACKGROUND."
-    if (!i && dispose == DISPOSE_PREVIOUS) dispose = DISPOSE_BACKGROUND;
-    if (dispose == DISPOSE_PREVIOUS) saved = canvas;
-    if (f.blend_op == BLEND_OVER) {
-      if (!BlitOver(&canvas[0], a.w, &sub[0], f.x, f.y, f.w, f.h)) return false;
-    } else {
-      BlitSource(&canvas[0], a.w, &sub[0], f.x, f.y, f.w, f.h);
-    }
-    if (zero_hidden) ZeroHiddenRGB(&canvas[0], pixels);
-    if (displayed) (*displayed)[i] = canvas;
-    if (dispose == DISPOSE_BACKGROUND) ClearRect(&canvas[0], a.w, f.x, f.y, f.w, f.h);
-    else if (dispose == DISPOSE_PREVIOUS) canvas.swap(saved);
-  }
-  if (final_canvas) final_canvas->swap(canvas);
-  return true;
-}
+/* The sequence of canvases an animation displays, and how long each is shown
+   for. Consecutive frames displaying an unchanged canvas are one step, since
+   that is what makes a redundant frame droppable and its delay foldable into
+   the frame before it.
 
-/* Two animations are interchangeable when a viewer cannot tell them apart: the
-   same canvases in the same order, each shown for the same length of time.
-   Consecutive frames displaying an unchanged canvas are one step, so dropping
-   a redundant frame reads as equal rather than as a difference.
+   Steps come out one at a time rather than as a list. Materialising the whole
+   sequence is four bytes per pixel per frame, and everything that consumes it
+   -- comparing two animations, and deriving the new frames -- only ever looks
+   at one step at a time, so a fixed handful of canvases is enough however long
+   the animation is. That is what lets a long or large animation be optimized
+   properly instead of falling back to recompressing its streams.
 
-   The steps are produced one at a time rather than as a list, because
-   comparing two animations otherwise means holding both canvas sequences --
-   four bytes per pixel per frame, twice -- for the length of the comparison.
-   Merging only ever looks at the step being built, so a fixed handful of
-   canvases is enough however long the animation is. */
+   `limit16` refuses a merge whose summed delay will not fit the 16-bit fcTL
+   fields, which the derivation needs because it has to write the result back
+   out; the comparison does not, and merges freely on both sides. */
 class StepWalker {
  public:
-  StepWalker(const Animation& a, const std::vector<unsigned char>& start, bool zero_hidden)
-      : a_(a), zero_hidden_(zero_hidden), i_(0), pending_(false), failed_(false) {
+  StepWalker(const Animation& a, const std::vector<unsigned char>& start, bool zero_hidden,
+             bool limit16 = false)
+      : a_(a), zero_hidden_(zero_hidden), limit16_(limit16), i_(0), pending_(false), failed_(false) {
     size_t pixels = (size_t)a.w * a.h;
     if (start.empty()) canvas_.assign(pixels * 4, 0);
     else canvas_ = start;
@@ -447,21 +422,31 @@ class StepWalker {
       }
       if (zero_hidden_) ZeroHiddenRGB(&canvas_[0], pixels);
 
-      bool emit = pending_ && canvas_ != pending_canvas_;
+      /* This frame extends the step being built when it shows the same canvas
+         -- and, for the derivation, only when the summed delay can still be
+         written into an fcTL. */
+      bool same = pending_ && canvas_ == pending_canvas_;
+      unsigned long long mn = 0, md = 0;
+      if (same) {
+        mn = num_ * f.delay_den + (unsigned long long)f.delay_num * den_;
+        md = den_ * f.delay_den;
+        unsigned long long g = Gcd(mn, md);
+        mn /= g;
+        md /= g;
+        if (limit16_ && (mn > 65535 || md > 65535)) same = false;
+      }
+      bool emit = pending_ && !same;
       if (emit) emit_canvas_.swap(pending_canvas_);
       unsigned long long en = num_, ed = den_;
-      if (!pending_ || emit) {
+      if (same) {
+        num_ = mn;
+        den_ = md;
+      } else {
         pending_canvas_ = canvas_;
         unsigned long long g = Gcd(f.delay_num, f.delay_den);
         num_ = f.delay_num / g;
         den_ = f.delay_den / g;
         pending_ = true;
-      } else {
-        unsigned long long n = num_ * f.delay_den + (unsigned long long)f.delay_num * den_;
-        unsigned long long d = den_ * f.delay_den;
-        unsigned long long g = Gcd(n, d);
-        num_ = n / g;
-        den_ = d / g;
       }
 
       if (dispose == DISPOSE_BACKGROUND) ClearRect(&canvas_[0], a_.w, f.x, f.y, f.w, f.h);
@@ -491,7 +476,7 @@ class StepWalker {
 
  private:
   const Animation& a_;
-  bool zero_hidden_;
+  bool zero_hidden_, limit16_;
   size_t i_;
   bool pending_, failed_;
   unsigned long long num_, den_;
@@ -752,42 +737,6 @@ struct OutFrame {
   std::vector<unsigned char> zdata;   // the encoded stream afterwards
 };
 
-/* Collapses the display sequence: a frame whose canvas equals the one before
-   it shows nothing new, so it is dropped and its delay is added to the frame
-   before. That is invisible to a viewer because disposal happens after a
-   frame's delay elapses, not during it. Returns, for each surviving step, the
-   index of the canvas it displays and how long for. */
-struct Slot {
-  size_t src;
-  unsigned delay_num, delay_den;
-};
-
-void CollapseSequence(const std::vector<std::vector<unsigned char> >& displayed,
-                      const std::vector<Frame>& frames, std::vector<Slot>* slots) {
-  slots->clear();
-  for (size_t i = 0; i < displayed.size(); i++) {
-    if (!slots->empty() && displayed[slots->back().src] == displayed[i]) {
-      Slot& s = slots->back();
-      unsigned long long n = (unsigned long long)s.delay_num * frames[i].delay_den +
-                             (unsigned long long)frames[i].delay_num * s.delay_den;
-      unsigned long long d = (unsigned long long)s.delay_den * frames[i].delay_den;
-      unsigned long long g = Gcd(n, d);
-      n /= g; d /= g;
-      if (n <= 65535 && d <= 65535) {
-        s.delay_num = (unsigned)n;
-        s.delay_den = (unsigned)d;
-        continue;
-      }
-    }
-    Slot s;
-    s.src = i;
-    unsigned long long g = Gcd(frames[i].delay_num, frames[i].delay_den);
-    s.delay_num = (unsigned)(frames[i].delay_num / g);
-    s.delay_den = (unsigned)(frames[i].delay_den / g);
-    slots->push_back(s);
-  }
-}
-
 /* Which dispose op a frame carries says nothing about that frame -- it decides
    what the NEXT frame has to diff against, and it can flip that frame from
    SOURCE to OVER by clearing the area underneath it, which is worth far more
@@ -835,16 +784,15 @@ void PostDispose(unsigned char d, const std::vector<unsigned char>& before,
   if (d == DISPOSE_BACKGROUND) ClearRect(&(*post)[0], cw, x, y, w, h);
 }
 
-/* Re-derives every frame's region, blend op and dispose op from the displayed
-   canvas sequence. */
-void DeriveFrames(const Animation& a, const std::vector<std::vector<unsigned char> >& displayed,
-                  const std::vector<unsigned char>& after_last, bool zero_hidden,
-                  std::vector<OutFrame>* out) {
+/* Re-derives every frame's region, blend op and dispose op from the canvases
+   the animation displays, which are walked twice rather than held: once to
+   search the dispose chain, once to build the frames along the chain that won.
+   Returns false if a frame cannot be decoded or composited, or if the frames
+   it derives would not fit in memory. */
+bool DeriveFrames(const Animation& a, bool zero_hidden, std::vector<OutFrame>* out,
+                  std::vector<unsigned char>* after_last) {
   const unsigned cw = a.w, ch = a.h;
   const size_t pixels = (size_t)cw * ch;
-  std::vector<Slot> slots;
-  CollapseSequence(displayed, a.frames, &slots);
-
   ProxyScorer scorer;
   const unsigned beam = DisposeBeam(pixels * 4);
 
@@ -858,7 +806,7 @@ void DeriveFrames(const Animation& a, const std::vector<std::vector<unsigned cha
     Candidate cand;
   };
   struct Hist { int parent; unsigned char op; };
-  std::vector<std::vector<Hist> > hist(slots.size());
+  std::vector<std::vector<Hist> > hist;
 
   std::vector<State> level(1);
   level[0].dst.assign(pixels * 4, 0);
@@ -866,86 +814,106 @@ void DeriveFrames(const Animation& a, const std::vector<std::vector<unsigned cha
   level[0].parent = -1;
   level[0].op = DISPOSE_NONE;
 
-  for (size_t k = 0; k < slots.size(); k++) {
-    const unsigned char* target = &displayed[slots[k].src][0];
-    for (size_t i = 0; i < level.size(); i++) {
-      DeriveFrame(&level[i].dst[0], target, cw, ch, !k && a.default_in_anim, k != 0,
-                  &scorer, &level[i].cand);
-      level[i].cost += level[i].cand.cost;
-    }
-    /* Prune to the beam. Only now can the ops that produced these states be
-       told apart: they all cost the same until the frame after them exists. */
-    for (size_t i = 1; i < level.size(); i++) {
-      for (size_t j = i; j && level[j].cost < level[j - 1].cost; j--) std::swap(level[j], level[j - 1]);
-    }
-    if (level.size() > beam) level.resize(beam);
-    hist[k].resize(level.size());
-    for (size_t i = 0; i < level.size(); i++) {
-      hist[k][i].parent = level[i].parent;
-      hist[k][i].op = level[i].op;
-    }
-    if (k + 1 == slots.size()) break;
-
-    std::vector<State> next;
-    for (size_t i = 0; i < level.size(); i++) {
-      State& s = level[i];
-      for (unsigned char d = 0; d < 3; d++) {
-        if (!k && d == DISPOSE_PREVIOUS) continue;  // remapped to background by the spec
-        std::vector<unsigned char> post;
-        PostDispose(d, s.dst, displayed[slots[k].src], cw, s.cand.x, s.cand.y, s.cand.w, s.cand.h, &post);
-        size_t j = 0;
-        for (; j < next.size(); j++) {
-          if (next[j].dst == post) break;
-        }
-        if (j < next.size()) {
-          if (s.cost < next[j].cost) {
-            next[j].cost = s.cost;
-            next[j].parent = (int)i;
-            next[j].op = d;
-          }
-          continue;
-        }
-        next.push_back(State());
-        next.back().dst.swap(post);
-        next.back().cost = s.cost;
-        next.back().parent = (int)i;
-        next.back().op = d;
+  {
+    StepWalker w(a, std::vector<unsigned char>(), zero_hidden, true);
+    std::vector<unsigned char>* target;
+    unsigned long long dn, dd;
+    for (size_t k = 0; w.Next(&target, &dn, &dd); k++) {
+      for (size_t i = 0; i < level.size(); i++) {
+        DeriveFrame(&level[i].dst[0], &(*target)[0], cw, ch, !k && a.default_in_anim, k != 0,
+                    &scorer, &level[i].cand);
+        level[i].cost += level[i].cand.cost;
       }
+      /* Prune to the beam. Only now can the ops that produced these states be
+         told apart: they all cost the same until the frame after them exists. */
+      for (size_t i = 1; i < level.size(); i++) {
+        for (size_t j = i; j && level[j].cost < level[j - 1].cost; j--) std::swap(level[j], level[j - 1]);
+      }
+      if (level.size() > beam) level.resize(beam);
+      hist.push_back(std::vector<Hist>(level.size()));
+      for (size_t i = 0; i < level.size(); i++) {
+        hist.back()[i].parent = level[i].parent;
+        hist.back()[i].op = level[i].op;
+      }
+
+      /* Expand. Whether a step follows is not known until the walker is asked
+         again, so the last expansion is thrown away -- one level of canvases,
+         once per animation. */
+      std::vector<State> next;
+      for (size_t i = 0; i < level.size(); i++) {
+        State& s = level[i];
+        for (unsigned char d = 0; d < 3; d++) {
+          if (!k && d == DISPOSE_PREVIOUS) continue;  // remapped to background by the spec
+          std::vector<unsigned char> post;
+          PostDispose(d, s.dst, *target, cw, s.cand.x, s.cand.y, s.cand.w, s.cand.h, &post);
+          size_t j = 0;
+          for (; j < next.size(); j++) {
+            if (next[j].dst == post) break;
+          }
+          if (j < next.size()) {
+            if (s.cost < next[j].cost) {
+              next[j].cost = s.cost;
+              next[j].parent = (int)i;
+              next[j].op = d;
+            }
+            continue;
+          }
+          next.push_back(State());
+          next.back().dst.swap(post);
+          next.back().cost = s.cost;
+          next.back().parent = (int)i;
+          next.back().op = d;
+        }
+      }
+      level.swap(next);
     }
-    level.swap(next);
+    if (w.failed()) return false;
+    *after_last = w.canvas();
   }
+  if (hist.empty()) return false;
 
   /* Cheapest surviving path, walked back to the op each frame carries. */
-  std::vector<unsigned char> ops(slots.size(), DISPOSE_NONE);
+  const size_t n = hist.size();
+  std::vector<unsigned char> ops(n, DISPOSE_NONE);
   int cur_hist = 0;
-  for (size_t k = slots.size(); k-- > 1;) {
+  for (size_t k = n; k-- > 1;) {
     ops[k - 1] = hist[k][cur_hist].op;
     cur_hist = hist[k][cur_hist].parent;
   }
+  std::vector<std::vector<Hist> >().swap(hist);
+  std::vector<State>().swap(level);
 
   /* Replay it to build the frames. The derivation depends only on the canvas
      drawn onto, so following the chosen ops reproduces the searched path. */
   std::vector<unsigned char> dst(pixels * 4, 0), before;
   Candidate cur;
   out->clear();
-  out->reserve(slots.size());
-  for (size_t k = 0; k < slots.size(); k++) {
-    DeriveFrame(&dst[0], &displayed[slots[k].src][0], cw, ch, !k && a.default_in_anim, k != 0,
-                &scorer, &cur);
+  out->reserve(n);
+  size_t derived_pixels = 0;
+  StepWalker w2(a, std::vector<unsigned char>(), zero_hidden, true);
+  std::vector<unsigned char>* target;
+  unsigned long long dn, dd;
+  for (size_t k = 0; w2.Next(&target, &dn, &dd); k++) {
+    DeriveFrame(&dst[0], &(*target)[0], cw, ch, !k && a.default_in_anim, k != 0, &scorer, &cur);
     before.swap(dst);
 
     OutFrame f;
     f.x = cur.x; f.y = cur.y; f.w = cur.w; f.h = cur.h;
     f.blend_op = cur.blend_op;
-    f.delay_num = slots[k].delay_num;
-    f.delay_den = slots[k].delay_den;
-    f.dispose_op = ops[k];
+    f.delay_num = (unsigned)dn;
+    f.delay_den = (unsigned)dd;
+    f.dispose_op = k < n ? ops[k] : DISPOSE_NONE;
     f.pixels.swap(cur.rgba);
 
-    if (k + 1 < slots.size()) {
-      PostDispose(f.dispose_op, before, displayed[slots[k].src], cw, f.x, f.y, f.w, f.h, &dst);
+    /* The frames themselves are the one thing that has to be held all at once,
+       since the colour mode is chosen from all of them before any is encoded. */
+    derived_pixels += (size_t)f.w * f.h;
+    if (derived_pixels > kMaxFramePixels) return false;
+
+    if (k + 1 < n) {
+      PostDispose(f.dispose_op, before, *target, cw, f.x, f.y, f.w, f.h, &dst);
     } else {
-      dst = displayed[slots[k].src];
+      dst = *target;
       /* The last frame's disposal is what a second play would start from, and
          the specification does not say whether a viewer clears the canvas
          between loops. Reproducing the original's post-disposal canvas exactly
@@ -955,7 +923,7 @@ void DeriveFrames(const Animation& a, const std::vector<std::vector<unsigned cha
         std::vector<unsigned char> p = (d == DISPOSE_PREVIOUS) ? before : dst;
         if (d == DISPOSE_BACKGROUND) ClearRect(&p[0], cw, f.x, f.y, f.w, f.h);
         if (zero_hidden) ZeroHiddenRGB(&p[0], pixels);
-        if (p == after_last) { f.dispose_op = d; break; }
+        if (p == *after_last) { f.dispose_op = d; break; }
       }
     }
     out->push_back(OutFrame());
@@ -965,6 +933,7 @@ void DeriveFrames(const Animation& a, const std::vector<std::vector<unsigned cha
     dstf.dispose_op = f.dispose_op; dstf.blend_op = f.blend_op;
     dstf.pixels.swap(f.pixels);
   }
+  return !w2.failed() && out->size() == n;
 }
 
 // ---------------------------------------------------------------------------
@@ -1581,16 +1550,14 @@ int OptimizeAPNG(const char* Infile, const APNGOptions& opt) {
      for whichever build path ends up producing the file. */
   if (!opt.strip) ECTRecompressChunks(a.anc, FrameParams(opt, threads, 0));
 
-  /* The animation the file describes today. Everything below is checked
-     against it. 16-bit frames and partial-alpha OVER blends are not something
-     the diff path can reproduce, and Composite reports the latter. */
-  std::vector<std::vector<unsigned char> > displayed;
+  /* Re-derive the frames from what the animation displays. Everything below is
+     checked against the original. A partial-alpha OVER blend cannot be
+     reproduced -- the walker inside reports that by failing -- and --reuse asks
+     for the frames to be kept as they are, which rules the whole path out. */
   std::vector<unsigned char> after_last;
-  /* --reuse asks for the frames to be kept as they are, which rules out
-     re-deriving the layout; only the streams get redone. */
+  std::vector<OutFrame> frames;
   bool diffable = !opt.reuse && a.bitdepth != 16 &&
-                  a.frames.size() * pixels <= kMaxCanvasPixels &&
-                  Composite(a, std::vector<unsigned char>(), zero_hidden, &displayed, &after_last);
+                  DeriveFrames(a, zero_hidden, &frames, &after_last);
 
   std::vector<unsigned char> still_rgba;
   if (diffable && !a.default_in_anim) {
@@ -1602,9 +1569,6 @@ int OptimizeAPNG(const char* Infile, const APNGOptions& opt) {
   bool have_result = false;
 
   if (diffable) {
-    std::vector<OutFrame> frames;
-    DeriveFrames(a, displayed, after_last, zero_hidden, &frames);
-
     LodePNGColorMode mode;
     lodepng_color_mode_init(&mode);
     if (ChooseColorMode(frames, still_rgba, a.w, a.h, opt, &mode)) {
@@ -1634,8 +1598,6 @@ int OptimizeAPNG(const char* Infile, const APNGOptions& opt) {
      between -- the specification does not settle that, so neither reading may
      change. */
   if (have_result) {
-    displayed.clear();
-    displayed.shrink_to_fit();
     Animation b;
     std::vector<unsigned char> none, b_after_last;
     bool good = ParseAPNG(result, &b) && b.w == a.w && b.h == a.h && b.num_plays == a.num_plays &&
