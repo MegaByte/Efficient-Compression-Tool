@@ -54,6 +54,12 @@ File: enwik8, 100,000,000 bytes, compressed into gzip format
 To build ECT, you need to recursively clone it, just downloading isn’t enough, i. e. `git clone --recursive https://github.com/fhanau/Efficient-Compression-Tool.git`  
 You may also need to install `nasm` if it is not available already.
 
+### Testing
+`make check-apng` (or `test/apng/run.sh <path-to-ect> [options]`) optimizes a
+set of hand-built animations and checks each result against its input with a
+compositor that shares no code with ECT, so a rewrite that changes what an
+animation displays fails there. See [test/apng/README.md](test/apng/README.md).
+
 ### Command line
 ECT is built with `cmake`  
 ```bash

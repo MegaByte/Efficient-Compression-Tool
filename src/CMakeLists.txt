@@ -208,4 +208,14 @@ if(ECT_MP3_SUPPORT)
     MP3_SUPPORTED=1)
 endif()
 
+# `make check-apng` optimizes a set of hand-built animations and checks each
+# result against its input with an independent compositor. See test/apng/.
+if(EXISTS "${CMAKE_SOURCE_DIR}/../test/apng/run.sh")
+  add_custom_target(check-apng
+    COMMAND "${CMAKE_SOURCE_DIR}/../test/apng/run.sh" $<TARGET_FILE:ect>
+    DEPENDS ect
+    USES_TERMINAL
+    COMMENT "Verifying APNG output against an independent compositor")
+endif()
+
 install(TARGETS ect RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
