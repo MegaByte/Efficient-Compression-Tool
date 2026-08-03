@@ -99,12 +99,14 @@ ZopfliPNGOptions::ZopfliPNGOptions()
    pass is cheap. Above mode 4 zopfli's iterations win outright, so the race stops there.
    ECT_LDMAX sets the top mode that races libdeflate (default 4; 0 disables).
 
-   This used to be skipped whenever the caller asked for more effort explicitly, on the
-   reasoning that they had already paid for a better answer. They had not: --extreme perturbs
-   where zopfli's search lands, which does not recover what libdeflate wins at these rungs, so
-   skipping it made --extreme come out BIGGER than plain -3 -- 0.32% over 25 still images, one
-   of them by 5427 bytes, and 0.01% over the APNG corpus. Racing keeps the smaller of the two,
-   so it cannot cost anything to run it either way.
+   This used to be skipped whenever the caller asked for more effort explicitly -- --extreme,
+   or an --iterations override -- on the reasoning that they had already paid for a better
+   answer. They had not. Both flags steer zopfli: --extreme perturbs where its search lands
+   and --iterations sets how long it runs, and neither recovers what libdeflate wins at these
+   rungs. Skipping the race made both come out BIGGER than passing nothing at all: --extreme=4
+   by 0.32% over 25 still images (one of them by 5427 bytes) and 0.01% over the APNG corpus,
+   and --iterations=1 by 22480 bytes over the same stills. Racing keeps the smaller of the
+   two, so it cannot cost anything to run whatever else was asked for.
    Returns the length of whatever now sits in zbuf. */
 static size_t RaceLibdeflateLow(const ZopfliPNGOptions* png_options, const unsigned char* in,
                                 size_t insize, unsigned char* zbuf, size_t zsize) {
@@ -112,7 +114,7 @@ static size_t RaceLibdeflateLow(const ZopfliPNGOptions* png_options, const unsig
   if (emode > 9) emode = 9;
   static int ldmax = -2;
   if (ldmax == -2) { const char* e = getenv("ECT_LDMAX"); ldmax = e ? atoi(e) : 4; }
-  if ((int)emode < 2 || (int)emode > ldmax || png_options->iterations != UINT_MAX) return zsize;
+  if ((int)emode < 2 || (int)emode > ldmax) return zsize;
   struct libdeflate_compressor* c = libdeflate_alloc_compressor(12);
   if (!c) return zsize;
   size_t result = zsize;
