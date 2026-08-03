@@ -54,7 +54,8 @@ static void Usage() {
             " -1 to -9          Set compression level (Default: 3)\n"
             " -strip            Strip metadata\n"
             " -progressive      Use progressive encoding for JPEGs\n"
-            " -autorotate       Automatically rotate JPEGs, when perfectly transformable\n"
+            " -autorotate       Automatically rotate JPEGs, when perfectly transformable,\n"
+            "                   and PNGs carrying an eXIf orientation (needs -strip)\n"
             " -autorotate=force Automatically rotate JPEGs, dropping non-transformable edge blocks\n"
 #ifdef FS_SUPPORTED
             " -recurse          Recursively search directories\n"
@@ -256,9 +257,19 @@ static unsigned char OptimizePNG(const char * Infile, const ECTOptions& Options)
         return 0;
     }
 
+    bool animated = ECTIsAnimatedPNG(Infile);
+
+    //-autorotate turns the pixels to match the eXIf orientation, which is worth
+    //doing because support for acting on that tag in PNG is inconsistent -- the
+    //same file looks upright in one viewer and sideways in another. Animations
+    //are left alone: every frame and the canvas would have to turn together.
+    if (Options.Autorotate && !animated) {
+        PNGAutorotate(Infile);
+    }
+
     //An animation is optimized as an animation: its frames are the file, and
     //the still path can only ever touch the default image. See apng.cpp.
-    if (ECTIsAnimatedPNG(Infile)) {
+    if (animated) {
         //Rewriting frames means re-encoding them, and that only exists above
         //mode 1: ZopfliInitOptions returns early below mode 2 and leaves most
         //of ZopfliOptions uninitialized. So an animation is optimized at mode

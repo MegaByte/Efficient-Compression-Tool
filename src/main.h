@@ -52,6 +52,9 @@ struct ECTOptions{
   unsigned Ultra = UINT_MAX;
 };
 
+/* Turns the pixels to match the file's eXIf orientation and resets the tag.
+   Returns 0 if it rotated, 1 if there was nothing to do, -1 on error. */
+int PNGAutorotate(const char* Infile);
 int Optipng(unsigned level, const char * Infile, bool force_no_palette, unsigned clean_alpha);
 /* threads is the budget for the genetic filter search (filter 14); every other
    strategy is single threaded here and ignores it. */

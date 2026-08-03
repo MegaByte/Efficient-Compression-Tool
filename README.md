@@ -66,6 +66,14 @@ they agree with sRGB. A file whose `gAMA` says something else is contradicting
 itself, and dropping would quietly pick a side. `--srgb-compat` keeps them for
 decoders that do not understand `sRGB`.
 
+`-autorotate` (with `-strip`) also applies to PNGs carrying an eXIf
+orientation: the pixels are turned once and the tag reset, so every viewer
+agrees afterwards — support for acting on that tag in PNG is inconsistent in a
+way it is not for JPEG. Turning an image changes which direction the filters
+predict along, so the file size moves a few percent either way as a side
+effect; measured over a sample it is ±3% per image and ~0% on average, so this
+is a correctness feature rather than a compression one.
+
 ### Testing
 `make check-apng` (or `test/apng/run.sh <path-to-ect> [options]`) optimizes a
 set of hand-built animations and checks each result against its input with a

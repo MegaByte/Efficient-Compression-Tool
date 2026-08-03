@@ -952,6 +952,184 @@ static void RecompressChunkTail(std::vector<unsigned char>& chunk, const char* t
   BuildChunk(chunk, type, newdata);
 }
 
+// ---- eXIf orientation ---------------------------------------------------
+//
+// EXIF Orientation says "the stored pixels are rotated; turn them before
+// showing them". Support for acting on that in PNG is patchy in a way it is
+// not for JPEG, so a file can look right in one viewer and sideways in
+// another. --autorotate settles it: the pixels are turned once, the tag is set
+// to 1, and every viewer agrees afterwards.
+//
+// It is not only a correctness fix. PNG filters predict along a scanline and
+// from the row above, so turning an image changes which direction the
+// predictor runs relative to the content, and the same picture can compress
+// differently either way. The rotation happens up front and the ordinary
+// optimizer runs on the result, so whatever that is worth is picked up.
+
+/* A cheap compressor for the rewrite: the real optimizer runs over the result
+   immediately afterwards, so nothing here needs to be small. */
+static unsigned FastDeflate(unsigned char** out, size_t* outsize, const unsigned char* in,
+                            size_t insize, const LodePNGCompressSettings* settings) {
+  struct libdeflate_compressor* c = libdeflate_alloc_compressor(6);
+  if (!c) return 83;
+  size_t bound = libdeflate_deflate_compress_bound(c, insize);
+  unsigned char* buf = (unsigned char*)malloc(bound);
+  if (!buf) { libdeflate_free_compressor(c); return 83; }
+  size_t n = libdeflate_deflate_compress(c, in, insize, buf, bound);
+  libdeflate_free_compressor(c);
+  if (!n) { free(buf); return 83; }
+  *out = buf;
+  *outsize = n;
+  return 0;
+}
+
+/* Finds the Orientation tag in an eXIf payload. Returns 0 if it is not there
+   or the payload does not parse; otherwise the value, with *value_off set to
+   where the two bytes holding it live so they can be reset to 1. */
+static unsigned ExifOrientation(const unsigned char* p, size_t n, size_t* value_off) {
+  if (n < 8) return 0;
+  bool be;
+  if (!memcmp(p, "II", 2)) be = false;
+  else if (!memcmp(p, "MM", 2)) be = true;
+  else return 0;
+  #define RD16(q) (be ? (((unsigned)(q)[0] << 8) | (q)[1]) : (((unsigned)(q)[1] << 8) | (q)[0]))
+  #define RD32(q) (be ? (((unsigned)(q)[0] << 24) | ((unsigned)(q)[1] << 16) | ((unsigned)(q)[2] << 8) | (q)[3]) \
+                      : (((unsigned)(q)[3] << 24) | ((unsigned)(q)[2] << 16) | ((unsigned)(q)[1] << 8) | (q)[0]))
+  if (RD16(p + 2) != 42) return 0;
+  size_t ifd = RD32(p + 4);
+  if (ifd + 2 > n) return 0;
+  unsigned count = RD16(p + ifd);
+  if (count > (n - ifd - 2) / 12) return 0;
+  for (unsigned i = 0; i < count; i++) {
+    const unsigned char* e = p + ifd + 2 + (size_t)i * 12;
+    if (RD16(e) != 0x0112) continue;
+    if (RD16(e + 2) != 3) return 0;          /* must be SHORT */
+    if (RD32(e + 4) != 1) return 0;          /* exactly one of them */
+    unsigned v = RD16(e + 8);                /* count 1 SHORT is stored inline */
+    if (v < 1 || v > 8) return 0;
+    *value_off = (size_t)(e + 8 - p);
+    return v;
+  }
+  #undef RD16
+  #undef RD32
+  return 0;
+}
+
+/* The eight EXIF orientations as a source-pixel lookup. `swap` means the
+   output is the input transposed, so the dimensions exchange. */
+static void OrientMap(unsigned o, bool* swap, bool* flip_x, bool* flip_y) {
+  /* 1 none, 2 mirror, 3 half turn, 4 flip, 5 transpose, 6 quarter turn CW,
+     7 transverse, 8 quarter turn CCW. */
+  static const bool kSwap[9]  = {0,0,0,0,0,1,1,1,1};
+  static const bool kFlipX[9] = {0,0,1,1,0,0,0,1,1};
+  static const bool kFlipY[9] = {0,0,0,1,1,0,1,1,0};
+  *swap = kSwap[o];
+  *flip_x = kFlipX[o];
+  *flip_y = kFlipY[o];
+}
+
+/* Rewrites the file with its pixels turned to match the eXIf orientation and
+   the tag reset to 1. Returns 0 if it rotated, 1 if there was nothing to do,
+   -1 on error. The ordinary optimizer runs afterwards, so this only has to be
+   correct, not small. */
+int PNGAutorotate(const char* Infile) {
+  std::vector<unsigned char> png;
+  if (lodepng::load_file(png, Infile)) return -1;
+
+  std::vector<std::string> names[3];
+  std::vector<std::vector<unsigned char> > chunks[3];
+  if (lodepng::getChunks(names, chunks, png)) return -1;
+
+  unsigned orient = 0;
+  int exif_loc = -1;
+  size_t exif_idx = 0, value_off = 0;
+  for (int loc = 0; loc < 3 && !orient; loc++) {
+    for (size_t i = 0; i < chunks[loc].size(); i++) {
+      std::vector<unsigned char>& c = chunks[loc][i];
+      if (c.size() < 12 || !lodepng_chunk_type_equals(&c[0], "eXIf")) continue;
+      orient = ExifOrientation(&c[8], c.size() - 12, &value_off);
+      if (orient) { exif_loc = loc; exif_idx = i; break; }
+    }
+  }
+  if (orient <= 1) return 1;
+
+  bool swap, flip_x, flip_y;
+  OrientMap(orient, &swap, &flip_x, &flip_y);
+
+  unsigned w, h;
+  lodepng::State inspect;
+  if (lodepng_inspect(&w, &h, &inspect, &png[0], png.size())) return -1;
+  unsigned bd = inspect.info_png.color.bitdepth == 16 ? 16 : 8;
+  unsigned pb = bd == 16 ? 8 : 4;
+
+  unsigned char* img = 0;
+  size_t imgsize = 0;
+  unsigned gw, gh;
+  if (lodepng::decode(&img, imgsize, gw, gh, &png[0], png.size(), LCT_RGBA, bd)) { free(img); return -1; }
+
+  unsigned nw = swap ? h : w, nh = swap ? w : h;
+  std::vector<unsigned char> out((size_t)nw * nh * pb);
+  for (unsigned y = 0; y < nh; y++) {
+    for (unsigned x = 0; x < nw; x++) {
+      unsigned sx = swap ? y : x, sy = swap ? x : y;
+      if (flip_x) sx = w - 1 - sx;
+      if (flip_y) sy = h - 1 - sy;
+      memcpy(&out[((size_t)y * nw + x) * pb], img + ((size_t)sy * w + sx) * pb, pb);
+    }
+  }
+  free(img);
+
+  lodepng::State st;
+  st.encoder.zlibsettings.custom_deflate = FastDeflate;
+  st.encoder.auto_convert = 1;
+  st.encoder.quiet = 1;
+  st.info_raw.bitdepth = bd;
+  st.div = 3;
+  LodePNGPaletteSettings pal;
+  pal.order = LPOS_NONE;
+  pal.dedup = 0;
+  lodepng_color_mode_init(&st.out_mode);
+  std::vector<unsigned char> result;
+  unsigned error = lodepng::encode(result, &out[0], out.size(), nw, nh, st, pal);
+  lodepng_color_mode_cleanup(&st.out_mode);
+  if (error) return -1;
+
+  /* The tag has been honoured, so it must not be honoured twice. */
+  std::vector<unsigned char>& ex = chunks[exif_loc][exif_idx];
+  std::vector<unsigned char> exdata(ex.begin() + 8, ex.end() - 4);
+  exdata[value_off] = 0;
+  exdata[value_off + 1] = 0;
+  /* SHORT 1, in whichever byte order the payload uses. */
+  if (!memcmp(&exdata[0], "II", 2)) exdata[value_off] = 1;
+  else exdata[value_off + 1] = 1;
+  BuildChunk(ex, "eXIf", exdata);
+
+  /* A quarter turn exchanges the physical axes along with the pixels. */
+  if (swap) {
+    for (int loc = 0; loc < 3; loc++) {
+      for (size_t i = 0; i < chunks[loc].size(); i++) {
+        std::vector<unsigned char>& c = chunks[loc][i];
+        if (c.size() != 21 || !lodepng_chunk_type_equals(&c[0], "pHYs")) continue;
+        std::vector<unsigned char> d(c.begin() + 8, c.end() - 4);
+        for (int k = 0; k < 4; k++) std::swap(d[k], d[k + 4]);
+        BuildChunk(c, "pHYs", d);
+      }
+    }
+  }
+
+  lodepng::insertChunks(result, chunks);
+  std::string tmpname = std::string(Infile) + ".tmp";
+  if (lodepng::save_file(result, tmpname.c_str()) != 0) {
+    remove(tmpname.c_str());
+    return -1;
+  }
+  if (RenameAndReplace(tmpname.c_str(), Infile)) {
+    remove(tmpname.c_str());
+    return -1;
+  }
+  return 0;
+}
+
 // ---- iCCP -> sRGB ------------------------------------------------------
 //
 // An embedded ICC profile that IS sRGB says nothing the one-byte sRGB chunk
