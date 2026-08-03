@@ -58,6 +58,12 @@ unsigned getChunks(std::vector<std::string> names[3],
     } else if(name == "sBIT") {
     } else if(name == "bKGD") {
       //sBIT and bKGD may prevent color type conversion
+    } else if(name == "hIST") {
+      //One frequency per palette entry, in palette order, so it only means
+      //anything alongside the PLTE it was written for. The encoder rebuilds
+      //the palette -- dropping unused entries, reordering it, or leaving the
+      //colour type entirely -- which would leave the histogram pointing at
+      //different colours than it was measured from.
     } else if(name == "IEND") {
       break; // anything after IEND is not part of the PNG or the 3 groups here.
     } else {

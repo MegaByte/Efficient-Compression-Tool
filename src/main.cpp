@@ -278,7 +278,16 @@ static unsigned char OptimizePNG(const char * Infile, const ECTOptions& Options)
     }
 
     if (filter == -1){
-        return 1;
+        //optipng could not read the file. That is not a reason to give up on
+        //it: optipng is consulted for a filter suggestion and for colour-type
+        //reductions that lodepng's auto_convert makes on its own anyway, and
+        //the encoder below decodes the file independently. Anything genuinely
+        //unreadable fails there too and is reported then.
+        //What made this matter: libpng 1.6.58 has the position rule for hIST
+        //inverted -- its table requires the chunk before PLTE when the format
+        //requires it after -- so every spec-valid hIST is rejected and the
+        //whole file was silently passed through untouched.
+        filter = 0;
     }
     if(filter && !Options.Allfilters && Options.Allfilterscheap && !Options.Reuse){
         filter = 15;
