@@ -1220,12 +1220,20 @@ void FilterLadder(const APNGOptions& opt, std::vector<int>* out) {
   if (opt.genetic) { out->push_back(LFS_GENETIC); return; }
   if (opt.allfilterscheap) { out->push_back(LFS_ALL_CHEAP); return; }
   unsigned mode = opt.Mode % 10000;
-  if (mode >= 9) {
+  if (mode >= 7) {
     /* Brute force scores each row's filter by compressing that row, which on
        frames full of transparent runs is a weaker predictor than the cheap
        incremental strategies -- on one palette animation it came out 4.7%
        bigger. It is not dropped, it is raced: a higher level must not be able
-       to produce a worse file than a lower one. */
+       to produce a worse file than a lower one.
+
+       Racing starts here rather than at the top level because, measured
+       against the levels either side of it, the extra filter search buys more
+       than the extra zopfli effort it costs: -7 racing is 14154580 bytes over
+       the corpus for 726s of CPU, against -8 not racing at 14242550 for 722s.
+       It stops short of the faster levels for the opposite reason -- racing at
+       -4 also beats -8 on both counts, but making -4 cost what -8 costs is not
+       what asking for -4 means. */
     out->push_back(LFS_BRUTE_FORCE);
     out->push_back(LFS_ALL_CHEAP);
   } else if (mode >= 3) {
