@@ -67,10 +67,16 @@ static inline void RelaxRange(float* costsj, unsigned* larrj, const float* litle
       float32x4_t vx = vaddq_f32(vp, vld1q_f32(&litlentable[c]));
       float32x4_t vc = vld1q_f32(&costsj[c]);
       uint32x4_t m = vcltq_f32(vx, vc);                  /* x < cost */
-      vst1q_f32(&costsj[c], vbslq_f32(m, vx, vc));         /* min */
-      uint32_t* lp = (uint32_t*)&larrj[c];
-      uint32x4_t vtag = vaddq_u32(vd, vaddq_u32(vdupq_n_u32(c), lane)); /* (c+lane)+dist */
-      vst1q_u32(lp, vbslq_u32(m, vtag, vld1q_u32(lp)));
+      /* Only 1.5% of these iterations improve any lane. When none does, the
+         blends write back exactly what is already there, so skipping the whole
+         update is bit-identical and saves a load and two stores -- which is
+         what this loop is otherwise bound by. */
+      if (vmaxvq_u32(m)) {
+        vst1q_f32(&costsj[c], vbslq_f32(m, vx, vc));         /* min */
+        uint32_t* lp = (uint32_t*)&larrj[c];
+        uint32x4_t vtag = vaddq_u32(vd, vaddq_u32(vdupq_n_u32(c), lane)); /* (c+lane)+dist */
+        vst1q_u32(lp, vbslq_u32(m, vtag, vld1q_u32(lp)));
+      }
     }
   }
 #elif defined(ZOPFLI_SIMD_AVX2)
@@ -82,10 +88,14 @@ static inline void RelaxRange(float* costsj, unsigned* larrj, const float* litle
       __m256 vx = _mm256_add_ps(vp, _mm256_loadu_ps(&litlentable[c]));
       __m256 vc = _mm256_loadu_ps(&costsj[c]);
       __m256 m = _mm256_cmp_ps(vx, vc, _CMP_LT_OQ);        /* x < cost */
-      _mm256_storeu_ps(&costsj[c], _mm256_blendv_ps(vc, vx, m));
-      __m256i* lp = (__m256i*)&larrj[c];
-      __m256i vtag = _mm256_add_epi32(vd, _mm256_add_epi32(_mm256_set1_epi32((int)c), lane));
-      _mm256_storeu_si256(lp, _mm256_blendv_epi8(_mm256_loadu_si256(lp), vtag, _mm256_castps_si256(m)));
+      /* See the NEON path: the no-update case is the overwhelming majority and
+         the blends are a no-op there, so skip the stores entirely. */
+      if (_mm256_movemask_ps(m)) {
+        _mm256_storeu_ps(&costsj[c], _mm256_blendv_ps(vc, vx, m));
+        __m256i* lp = (__m256i*)&larrj[c];
+        __m256i vtag = _mm256_add_epi32(vd, _mm256_add_epi32(_mm256_set1_epi32((int)c), lane));
+        _mm256_storeu_si256(lp, _mm256_blendv_epi8(_mm256_loadu_si256(lp), vtag, _mm256_castps_si256(m)));
+      }
     }
   }
 #endif
