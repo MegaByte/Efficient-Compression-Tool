@@ -3960,7 +3960,19 @@ static void applyGenome(unsigned char* dst, const unsigned char* in, const unsig
    so this uses zlib's size-only entry point; one z_stream per caller keeps it
    reentrant. */
 static size_t gaScore(z_stream* stream, const unsigned char* data, size_t size) {
-  deflateTune(stream, 16, 258, 258, 200);
+  /* The GA only needs to rank candidates, not size them, and this scorer does
+     not have to resemble the final encoder to do that: a zlib level-3 deflate
+     ranks filter vectors as well as a low-iteration zopfli does, and better
+     than one. There is, however, a floor. Scoring the filtered bytes by order-0
+     entropy or by the classic sum-of-absolute-differences -- no LZ matching at
+     all -- collapses the search completely: the GA then finds nothing beyond
+     the plain --allfilters result. What filtering buys is repeated byte
+     patterns for LZ77 to match, which an entropy measure cannot see.
+     Above that floor the match search can be cut hard for free: dropping
+     max_chain from 200 to 32 costs nothing in aggregate (it is smaller on four
+     corpora of six and larger on one) and saves 12-16% of the CPU of these
+     modes. */
+  deflateTune(stream, 16, 258, 258, 32);
   stream->next_in = (z_const unsigned char*)data;
   stream->avail_in = size;
   stream->avail_out = UINT_MAX;
