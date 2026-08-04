@@ -74,7 +74,7 @@ static void Usage() {
             " --reuse           Keep PNG filter and colortype\n"
             " --allfilters      Try all PNG filter modes\n"
             " --allfilters-b    Try all PNG filter modes, including brute force strategies\n"
-            " --genetic         Try genetic algorithm filter finder\n"
+            " --genetic         Try all PNG filter modes, then a genetic algorithm filter finder\n"
             " --extreme[=i]     Race i perturbed parses per deflate and keep the smallest\n"
             "                   (default 8, max 64). Runs them in parallel: i times the\n"
             "                   CPU, but little extra wall time on an idle machine\n"
@@ -339,18 +339,6 @@ static unsigned char OptimizePNG(const char * Infile, const ECTOptions& Options)
     }
     if(filter && !Options.Allfilters && Options.Allfilterscheap && !Options.Reuse){
         filter = 15;
-    }
-    //The genetic filter search performs best when seeded with every other
-    //strategy's filter vector. --allfilters-b populates the bank from its
-    //full-quality sweep; for --genetic alone, run a fast mode-2 strategy
-    //sweep first so the GA does not start from random genomes. (Filter
-    //selection is independent of the final deflate effort, so cheap encodes
-    //yield the same seed vectors; any smaller intermediate result is kept.)
-    if (filter == 14 && !Options.Allfilters && mode != 1) {
-        static const unsigned char seed_strategies[] = {0, 5, 1, 2, 3, 4, 7, 8, 11, 12, 13, 9, 10};
-        for (unsigned k = 0; k < sizeof(seed_strategies); k++) {
-            Zopflipng(Options.strip, Infile, Options.Strict, 2, seed_strategies[k], Options.DeflateMultithreading, quiet, UINT_MAX, 0, Options.Ultra, filter_bank, ++attempt);
-        }
     }
     if (mode != 1){
         if (Options.Allfilters){
@@ -793,7 +781,7 @@ int main(int argc, const char * argv[]) {
             else if (strcmp(argv[i], "--allfilters") == 0) {Options.Allfilters = true;}
             else if (strcmp(argv[i], "--allfilters-b") == 0) {Options.Allfiltersbrute = Options.Allfilters = true;}
             else if (strcmp(argv[i], "--allfilters-c") == 0) {Options.Allfilterscheap = true;}
-            else if (strcmp(argv[i], "--genetic") == 0) {Options.Genetic = true;}
+            else if (strcmp(argv[i], "--genetic") == 0) {Options.Genetic = Options.Allfilters = true;}
             else if (strcmp(argv[i], "--extreme") == 0) {Options.Extreme = 8;}
             else if (strncmp(argv[i], "--extreme=", 10) == 0) {
                 Options.Extreme = atoi(argv[i] + 10);
