@@ -89,6 +89,9 @@ struct ZopfliPNGOptions {
   // How many differently-seeded parses to race for each deflate. 0/1 is the
   // ordinary single attempt.
   unsigned extreme;
+
+  // Which tuning the genetic filter finder's scoring deflate uses.
+  unsigned ga_scorer_variant;
 };
 
 ZopfliPNGOptions::ZopfliPNGOptions()
@@ -100,6 +103,7 @@ ZopfliPNGOptions::ZopfliPNGOptions()
 , keep_srgb_hints(false)
 , threads(1)
 , extreme(0)
+, ga_scorer_variant(0)
 {
 }
 
@@ -656,6 +660,7 @@ static unsigned TryOptimize(unsigned char* image, size_t imagesize, unsigned w, 
      500 stagnations. Use --stagnations to bound the GA. */
   state.encoder.ga.number_of_generations = UINT_MAX;
   if (png_options->stagnations > 0) state.encoder.ga.number_of_stagnations = png_options->stagnations;
+  state.encoder.ga.scorer_variant = png_options->ga_scorer_variant;
 
   ZopfliOptions dummyoptions;
   ZopfliInitOptions(&dummyoptions, png_options->Mode, 0, 0, png_options->iterations, png_options->stagnations, png_options->ultra);
@@ -1535,7 +1540,25 @@ int Zopflipng(bool strip, const char * Infile, bool strict, unsigned Mode, int f
     }
   }
   std::vector<unsigned char> resultpng;
-  if (ZopfliPNGOptimize(Infile, origpng, png_options, &resultpng, filter, filters, palette_filter, filter_bank, filter_index)) {return -1;}
+  if (filter == 14) {
+    /* Race the genome scorer. The GA ranks candidates with a cut-down deflate,
+       and which tuning ranks them best is file-dependent: over 18 mixed files
+       each of the three wins on some file and none dominates. Racing has
+       to happen here, from one in-memory input: running the passes as
+       successive Zopflipng calls chains them through the file on disk, so each
+       pass reseeds genome 0 from the previous winner's filters and the result
+       is path-dependent rather than a race (that recovered 34 bytes of 224).
+       Each variant's filters go to its own bank slot so a later trial can seed
+       from any of them. */
+    for (unsigned g = 0; g < 3; g++) {
+      ZopfliPNGOptions o = png_options;
+      o.ga_scorer_variant = g;
+      std::vector<unsigned char> trial;
+      if (ZopfliPNGOptimize(Infile, origpng, o, &trial, filter, filters, palette_filter, filter_bank, filter_index + (int)g)) {return -1;}
+      if (resultpng.empty() || trial.size() < resultpng.size()) {resultpng.swap(trial);}
+    }
+  }
+  else if (ZopfliPNGOptimize(Infile, origpng, png_options, &resultpng, filter, filters, palette_filter, filter_bank, filter_index)) {return -1;}
   if (resultpng.size() >= origpng.size()) {return 1;}
   /* Write to a temp file and rename over the input (as the gzip path does) so
      an interrupted write cannot destroy the original. */

@@ -3959,7 +3959,7 @@ static void applyGenome(unsigned char* dst, const unsigned char* in, const unsig
 /* GA fitness: the compressed size of a filtered image. Only the size is wanted,
    so this uses zlib's size-only entry point; one z_stream per caller keeps it
    reentrant. */
-static size_t gaScore(z_stream* stream, const unsigned char* data, size_t size) {
+static size_t gaScore(z_stream* stream, const unsigned char* data, size_t size, unsigned variant) {
   /* The GA only needs to rank candidates, not size them, and this scorer does
      not have to resemble the final encoder to do that: a zlib level-3 deflate
      ranks filter vectors as well as a low-iteration zopfli does, and better
@@ -3972,7 +3972,13 @@ static size_t gaScore(z_stream* stream, const unsigned char* data, size_t size) 
      max_chain from 200 to 32 costs nothing in aggregate (it is smaller on four
      corpora of six and larger on one) and saves 12-16% of the CPU of these
      modes. */
-  deflateTune(stream, 16, 258, 258, 32);
+  /* Tunings for the scoring deflate, default first. None dominates: over 18
+     mixed files each of the three wins on some file, so callers may race them. */
+  static const unsigned short tune[3][4] = {
+    {16, 258, 258, 32}, {16, 258, 258, 200}, {8, 64, 64, 8},
+  };
+  const unsigned short* t = tune[variant < 3 ? variant : 0];
+  deflateTune(stream, t[0], t[1], t[2], t[3]);
   stream->next_in = (z_const unsigned char*)data;
   stream->avail_in = size;
   stream->avail_out = UINT_MAX;
@@ -4585,7 +4591,7 @@ static unsigned filter(unsigned char* out, const unsigned char* in, unsigned w, 
           }
           applyGenome(wk.buf, in, genome, h, linebytes, bytewidth, clean,
                       wk.linebuf, wk.prevlinebuf);
-          unsigned sc = gaScore(&wk.stream, wk.buf, outsize);
+          unsigned sc = gaScore(&wk.stream, wk.buf, outsize, settings->ga.scorer_variant);
           size[slot[k]] = sc;
           {
             std::lock_guard<std::mutex> lock(ga_memo_mx);
@@ -4662,7 +4668,7 @@ static unsigned filter(unsigned char* out, const unsigned char* in, unsigned w, 
           population[popcnt++] = out[k];
         }
         applyGenome(out, in, &population[g * h], h, linebytes, bytewidth, clean, linebuf, prevlinebuf);
-        size[g] = gaScore(&workers[0].stream, out, outsize);
+        size[g] = gaScore(&workers[0].stream, out, outsize, settings->ga.scorer_variant);
         total_size += size[g];
         ranking[g] = g;
       }
@@ -5134,6 +5140,7 @@ void lodepng_encoder_settings_init(LodePNGEncoderSettings* settings) {
   settings->ga.number_of_stagnations = 500;
   settings->ga.population_size = 19;
   settings->ga.tournament_size = 2;
+  settings->ga.scorer_variant = 0;
 }
 
 #endif /*LODEPNG_COMPILE_ENCODER*/

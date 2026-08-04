@@ -529,6 +529,10 @@ typedef struct GeneticAlgorithmSettings
   float crossover_probability;
   unsigned number_of_offspring;
   unsigned tournament_size;
+  /*Which tuning the genome-scoring deflate uses. Only the ranking matters, so
+  it can sit far below a real encode; which tuning ranks best is file-dependent,
+  so callers may race them. 0 is the default.*/
+  unsigned scorer_variant;
 } GeneticAlgorithmSettings;
 
 /*Settings for the encoder.*/
