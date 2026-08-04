@@ -27,6 +27,7 @@ Author: jyrki.alakuijala@gmail.com (Jyrki Alakuijala)
 #include "deflate.h"
 #include "zopfli.h"
 #include "zlib_container.h"
+#include "../unaligned.h"
 #include "../main.h"
 #include <time.h>
 
@@ -180,7 +181,7 @@ static void ZopfliGzipCompress(unsigned mode, unsigned multithreading,
   (*out)[*outsize] = has_name << 3; (*outsize)++; /* FLG */
 
   /* MTIME */
-  *(unsigned*)(&(*out)[*outsize]) = time & UINT_MAX; (*outsize) += 4;
+  ECTStoreLE32(&(*out)[*outsize], (uint32_t)time); (*outsize) += 4;
 
   (*out)[*outsize] = 2; (*outsize)++;  /* XFL, 2 indicates best compression. */
   (*out)[*outsize] = 3; (*outsize)++;  /* OS follows Unix conventions. */
@@ -201,10 +202,10 @@ static void ZopfliGzipCompress(unsigned mode, unsigned multithreading,
   }
 
   /* CRC */
-  *(unsigned*)(&(*out)[*outsize]) = crcvalue; (*outsize) += 4;
+  ECTStoreLE32(&(*out)[*outsize], crcvalue); (*outsize) += 4;
 
   /* ISIZE is the input size mod 2^32; "% UINT_MAX" would be mod 2^32-1. */
-  *(unsigned*)(&(*out)[*outsize]) = (unsigned)(insize & 0xFFFFFFFFu); (*outsize) += 4;
+  ECTStoreLE32(&(*out)[*outsize], (uint32_t)insize); (*outsize) += 4;
 }
 
 static void LoadFile(const char* filename, unsigned char** out, long long* outsize);
@@ -493,4 +494,3 @@ void ZopfliBuffer(unsigned mode, unsigned multithreading, const unsigned char* i
   unsigned char bp = 0;
   ZopfliDeflate(&options, 1, in, insize, &bp, out, outsize);
 }
-

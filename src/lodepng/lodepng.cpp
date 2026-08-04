@@ -36,6 +36,7 @@ Rename this file to lodepng.cpp to use it for C++, or to lodepng.c to use it for
 #include "lodepng.h"
 #include "../zlib/zlib.h"
 #include "../libdeflate/libdeflate.h"
+#include "../unaligned.h"
 
 /* defined below, used by both genetic algorithms */
 static size_t GADeflateSize(const unsigned char* in, size_t insize, int level);
@@ -1594,11 +1595,11 @@ unsigned lodepng_convert(unsigned char* out, const unsigned char* in,
     } else if(mode_out->bitdepth == 8 && mode_out->colortype == LCT_RGB) {
       getPixelColorsRGB8(out, numpixels, in, mode_in);
     } else if(mode_out->bitdepth == 8 && mode_out->colortype == LCT_PALETTE && mode_in->bitdepth == 8 && mode_in->colortype == LCT_RGBA) {
-      unsigned match = (*(unsigned*)in) + 1;
+      unsigned match = numpixels ? ECTLoadU32(in) + 1 : 0;
       unsigned char prevbyte = 0;
 
       for(i = 0; i != numpixels; ++i) {
-        unsigned m = *(unsigned*)(in + 4 * i);
+        unsigned m = ECTLoadU32(in + 4 * i);
         if(m == match) {
           out[i] = prevbyte;
         } else {
@@ -1969,7 +1970,6 @@ static void optimize_palette(LodePNGColorMode* mode_out, const uint32_t* image,
     const unsigned char* c = (unsigned char*)&image[i];
     if(color_tree_inc(&tree, c[0], c[1], c[2], c[3]) == 0) ++count;
   }
-  //Silence clang static analyzer warnings
   if(count == 0) return;
 
   /*sortfield format:
@@ -1978,7 +1978,7 @@ static void optimize_palette(LodePNGColorMode* mode_out, const uint32_t* image,
     bit 40-47: order score
     bit 48-62: unused
     bit 63:    transparency flag*/
-  uint64_t* sortfield = (uint64_t*)lodepng_malloc(count << 4);
+  uint64_t* sortfield = (uint64_t*)lodepng_malloc(count * sizeof(*sortfield));
   for(i = 0; i != count; ++i) sortfield[i] = i;
   uint32_t* palette_in = (uint32_t*)(mode_out->palette);
   for(i = 0; i != count; ++i) { /*all priority values will run through this for loop*/
@@ -3798,7 +3798,7 @@ static void filterScanline2(unsigned char* scanline, const unsigned char* prevli
   if(!filterType) {
     for(size_t i = 0; i < length; i+=4) {
       if(!scanline[i + 3]) {
-        *(unsigned*)&scanline[i] = 0;
+        ECTStoreU32(&scanline[i], 0);
       }
     }
   }
@@ -3806,7 +3806,7 @@ static void filterScanline2(unsigned char* scanline, const unsigned char* prevli
     if(!prevline) {
       for(size_t i = 0; i < length; i+=4) {
         if(!scanline[i + 3]) {
-          *(unsigned*)&scanline[i] = 0;
+          ECTStoreU32(&scanline[i], 0);
         }
       }
     } else {
@@ -3821,7 +3821,7 @@ static void filterScanline2(unsigned char* scanline, const unsigned char* prevli
   } else if(filterType == 3) {
     if(!prevline) {
       if(!scanline[3]) {
-        *(unsigned*)scanline = 0;
+        ECTStoreU32(scanline, 0);
       }
       for(size_t i = 4; i < length; i+=4) {
         if(!scanline[i + 3]) {

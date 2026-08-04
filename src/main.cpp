@@ -551,8 +551,7 @@ unsigned zipHandler(std::vector<int> args, const char * argv[], int files, const
                 zipfilename = zipfilename.substr(0, zipfilename.find_last_of("."));
             }
         } else {
-            // Work around relative directory names ending in '.' or '..'
-            // TODO: Implement a proper file name parser and use the absolute path in all cases.
+            // Canonicalize relative directory names ending in '.' or '..'.
 #ifndef _WIN32
             char abs_path[PATH_MAX];
             if (!realpath(argv[args[0]], abs_path)) {

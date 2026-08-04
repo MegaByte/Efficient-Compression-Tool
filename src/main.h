@@ -13,8 +13,7 @@
 #include <vector>
 #include <climits>
 
-//Compile support for folder input. Requires std::filesystem introduced in C++17.
-// TODO(cleanup): This is now supported unconditionally, we can clean up the define.
+/* Folder input uses std::filesystem and requires C++17. */
 #define FS_SUPPORTED
 #include <filesystem>
 

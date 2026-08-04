@@ -24,6 +24,7 @@ Author: jyrki.alakuijala@gmail.com (Jyrki Alakuijala)
 #include "blocksplitter.h"
 #include "lz77.h"
 #include "squeeze.h"
+#include "../unaligned.h"
 #include "katajainen.h"
 
 #include <assert.h>
@@ -56,14 +57,11 @@ static void AddBit(int bit,
 
 static void AddBits(unsigned symbol, unsigned length,
                     unsigned char* bp, unsigned char* out, size_t* outsize) {
-//Needs:
-  //1. 32-bit arch
-  //2. 32-bit unaligned read/write
-  //3. Little endian architecture
-//As this code is not that much faster it should be ok to only enable it on x86 with MSVC, GCC and clang
+/* The fast writer requires little-endian 32-bit loads and stores. */
 #if defined(__i386__) || defined(_M_IX86) || defined(__x86_64__) || defined(_M_X64) || defined(__aarch64__) || defined(_M_ARM64)
   //Length must be nonzero.
-    *(unsigned*)(&(out[*outsize - (!!(*bp))])) |= (symbol << (*bp));
+    unsigned char* dst = &out[*outsize - (!!(*bp))];
+    ECTStoreU32(dst, ECTLoadU32(dst) | (symbol << (*bp)));
     (*outsize) += ((*bp) + length - 1) / 8 + (!(*bp));
     *bp = (((*bp) + length) & 7);
 }
@@ -74,7 +72,7 @@ static void AddBits2(unsigned symbol, unsigned length,
   //Length may be zero.
   unsigned pos = (*bits) >> 3;
   unsigned char bitties = ((*bits) & 7);
-  *(unsigned*)(&(out[pos])) |= (symbol << bitties);
+  ECTStoreU32(&out[pos], ECTLoadU32(&out[pos]) | (symbol << bitties));
   (*bits) += length;
 
 #else
@@ -672,7 +670,6 @@ Adds all lit/len and dist codes from the lists as huffman symbols. Does not add
 end code 256. expected_data_size is the uncompressed block size, used for
 assert, but you can set it to 0 to not do the assertion.
 */
-//TODO: Rewrite for x86_64 where bitbuffer is refilled once per len/dist pair
 static void AddLZ77Data(const unsigned short* litlens,
                         const unsigned short* dists,
                         size_t lstart, size_t lend,
@@ -1123,7 +1120,7 @@ static double ZopfliCalculateEntropy2(const size_t* count, size_t n, unsigned* l
      means the symbol will appear at least once anyway, so give it the cost as if
      its count is 1.*/
     float val;
-    if (!count[i]) val = log2sum;//TODO: log2sum for ENWIK, 0 for PNG. Makes a big difference
+    if (!count[i]) val = log2sum;
     else {
       val = log2sum - log2f(count[i]);
     }
@@ -1187,8 +1184,6 @@ double ZopfliCalculateBlockSize(const unsigned short* litlens,
   unsigned ll_lengths[288];
   unsigned d_lengths[32];
   unsigned dummy;
-  //TODO: Better for PNG, worse for enwik
-  //result += GetAdvancedLengths(litlens, dists, lstart, lend, ll_lengths, d_lengths, symbols);
   result += GetDynamicLengths(litlens, dists, lstart, lend, ll_lengths, d_lengths, symbols);
   result += CalculateTreeSize(ll_lengths, d_lengths, hq, &dummy);
   return result;
@@ -1327,7 +1322,7 @@ static void AddLZ77Block(int btype, int final,
         }
       }
       else{
-        //TODO: This may make compression worse due to bigger huffman headers.
+        /* Recompute lengths because replacements can enlarge the Huffman header. */
         outpred = 3;
         outpred += GetDynamicLengths(litlens, dists, 0, lend, ll_lengths, d_lengths, 0);
         if (replaceCodes - i < 3 || advanced){
@@ -1457,8 +1452,8 @@ static void DeflateDynamicBlock(const ZopfliOptions* options, int final,
   }
   else{
     ZopfliLZ77Optimal2(options, in, instart, inend, &store, *costmodelnotinited, statsp, mfinexport);
+    *costmodelnotinited = 0;
   }
-  *costmodelnotinited = 0;
 
   /* For small block, encoding with fixed tree can be smaller. For large block,
   don't bother doing this expensive test, dynamic tree will be better.*/
@@ -2429,7 +2424,6 @@ static void ZopfliDeflatePart(const ZopfliOptions* options, int final,
   DeflateSplittingFirst(options, final, in, instart, inend, bp, out, outsize, costmodelnotinited, twiceMode, twiceStore);
 }
 
-/*TODO: in needs to be alloc'd 8 bytes past inend. This may cause crashes if code is modified and nonstandard alloc function is used for allocation of in*/
 void ZopfliDeflate(const ZopfliOptions* options, int final,
                    const unsigned char* in, size_t insize,
                    unsigned char* bp, unsigned char** out, size_t* outsize) {

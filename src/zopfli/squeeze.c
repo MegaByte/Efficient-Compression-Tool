@@ -234,11 +234,11 @@ typedef struct
 } LZ3HC_Data_Structure;
 
 #ifdef CRC_INTRINSIC
-static U32 LZ4HC_hashPtr3(const void* ptr) { return CRC_INTRINSIC(0, (*(unsigned*)ptr) & 0xFFFFFF) >> (32-HASH_LOG3); }
+static U32 LZ4HC_hashPtr3(const void* ptr) { return CRC_INTRINSIC(0, ECTLoadLE24(ptr)) >> (32-HASH_LOG3); }
 #else
 #define HASH_FUNCTION3(i)       (((i) * 2654435761U) >> (32-HASH_LOG3))
 
-static U32 LZ4HC_hashPtr3(const void* ptr) { return HASH_FUNCTION3((*(unsigned*)ptr) & 0xFFFFFF); }
+static U32 LZ4HC_hashPtr3(const void* ptr) { return HASH_FUNCTION3(ECTLoadLE24(ptr)); }
 #endif
 
 static void LZ4HC_init3 (LZ3HC_Data_Structure* hc4, const BYTE* start)
@@ -304,8 +304,8 @@ static int LZ4HC_InsertAndFindBestMatch3 (LZ3HC_Data_Structure* hc4,   /* Index 
     else {
       dsym = ZopfliGetDistSymbol(ip - match);
     }
-    if (dsym == last_dsym && (last_match == max_match || *(unsigned*)&ip[last_match - 3] != *(unsigned*)&match[last_match - 3])) {matchIndex -= chainTable[matchIndex & MAX_DISTANCE3]; continue;}
-    size_t mlt = GetMatch(ip, match, iLimit, iLimit - 8) - ip;
+    if (dsym == last_dsym && (last_match == max_match || ECTLoadU32(&ip[last_match - 3]) != ECTLoadU32(&match[last_match - 3]))) {matchIndex -= chainTable[matchIndex & MAX_DISTANCE3]; continue;}
+    size_t mlt = GetMatch(ip, match, iLimit) - ip;
 
     if (likely(mlt >= 3)) {
       if (dsym != last_dsym) {
@@ -326,7 +326,7 @@ static void GetBestLengths2(const unsigned char* in, size_t instart, size_t inen
                            SymbolStats* costcontext, unsigned* length_array, LZCache* c, unsigned char exact_run) {
   size_t i;
 
-  /*TODO: Put this in separate function*/
+  /* Build literal/length and distance price tables. */
   float litlentable [259];
   float* disttable = (float*)malloc(ZOPFLI_WINDOW_SIZE * sizeof(float));
   float* literals = costcontext->ll_symbols;
@@ -398,7 +398,7 @@ static void GetBestLengths2(const unsigned char* in, size_t instart, size_t inen
     if (match_type == ML_RLE) {
       /* If we're in a long repetition of the same character and have more than
        ZOPFLI_MAX_MATCH characters after our position. */
-      const unsigned char* match_end = GetMatch(&in[i], &in[i - 1], &in[inend], &in[inend] - 8);
+      const unsigned char* match_end = GetMatch(&in[i], &in[i - 1], &in[inend]);
       if (match_end >= &in[i] + ZOPFLI_MAX_MATCH) {
         unsigned match = match_end - &in[i] - ZOPFLI_MAX_MATCH + 1;
 
@@ -479,7 +479,7 @@ static void GetBestLengths2(const unsigned char* in, size_t instart, size_t inen
     float newCost = costs[j] + literals[in[i]];
     if (newCost < costs[j + 1]) {
       costs[j + 1] = newCost;
-      length_array[j + 1] = 1U + (in[i] << 24);
+      length_array[j + 1] = 1U + ((uint32_t)in[i] << 24);
     }
   }
 
@@ -493,7 +493,7 @@ static void GetBestLengths(const ZopfliOptions* options, const unsigned char* in
                            SymbolStats* costcontext, unsigned* length_array, unsigned char storeincache, LZCache* c, unsigned mfinexport, unsigned char exact_run) {
   size_t i;
 
-  /*TODO: Put this in separate function*/
+  /* Build literal/length and distance price tables. */
   float litlentable [259];
   float* disttable = (float*)malloc(ZOPFLI_WINDOW_SIZE * sizeof(float));
   float* literals;
@@ -635,7 +635,7 @@ static void GetBestLengths(const ZopfliOptions* options, const unsigned char* in
     if (match_type == ML_RLE) {
       /* If we're in a long repetition of the same character and have more than
        ZOPFLI_MAX_MATCH characters after our position. */
-      const unsigned char* match_end = GetMatch(&in[i], &in[i - 1], &in[inend], &in[inend] - 8);
+      const unsigned char* match_end = GetMatch(&in[i], &in[i - 1], &in[inend]);
       if (match_end >= &in[i] + ZOPFLI_MAX_MATCH) {
         unsigned match = match_end - &in[i] - ZOPFLI_MAX_MATCH + 1;
 
@@ -774,7 +774,7 @@ static void GetBestLengths(const ZopfliOptions* options, const unsigned char* in
     float newCost = costs[j] + literals[in[i]];
     if (newCost < costs[j + 1]) {
       costs[j + 1] = newCost;
-      length_array[j + 1] = 1U + (in[i] << 24);
+      length_array[j + 1] = 1U + ((uint32_t)in[i] << 24);
     }
 
     if (i == inend - ZOPFLI_MAX_MATCH - 1 && mfinexport & 2){
@@ -853,7 +853,7 @@ static void GetBestLengthsultra2(const unsigned char* in, size_t instart, size_t
     unsigned newCost = costs[j] + literals[in[i]];
     if (newCost < costs[j + 1]) {
       costs[j + 1] = newCost;
-      length_array[j + 1] = 1U + (in[i] << 24);
+      length_array[j + 1] = 1U + ((uint32_t)in[i] << 24);
     }
   }
 
@@ -892,10 +892,12 @@ static void TraceBackwards(size_t size, const unsigned* length_array,
         (*pathsize)++;
         size -= (length_array[size] & 511);
 #ifdef __GNUC__
-        __builtin_prefetch (&length_array[size - 102]);
-        __builtin_prefetch (&length_array[size - 86]);
-        __builtin_prefetch (&length_array[size - 70]);
-        __builtin_prefetch (&length_array[size - 54]);
+        if (size >= 102) {
+          __builtin_prefetch(&length_array[size - 102]);
+          __builtin_prefetch(&length_array[size - 86]);
+          __builtin_prefetch(&length_array[size - 70]);
+          __builtin_prefetch(&length_array[size - 54]);
+        }
 #endif
       }
       space -= 64;
@@ -1060,8 +1062,7 @@ static void ZopfliLZ77Optimal(const ZopfliOptions* options,
   }
 
   if (options->isPNG && options->numiterations < 9){
-    /*TODO:Corrections for cost model inaccuracies. There is still much potential here
-     Enable this in Mode 4 too, though less aggressive*/
+    /* Bias short PNG runs to compensate for cost-model inaccuracies. */
     for (unsigned i = 0; i < 256; i++){
       stats.ll_symbols[i] -= .2;
     }
@@ -1120,8 +1121,8 @@ static void ZopfliLZ77Optimal(const ZopfliOptions* options,
     ZopfliCleanLZ77Store(&currentstore);
     ZopfliInitLZ77Store(&currentstore);
 
-    //TODO: This is very powerful and needs additional tuning.
-    if ((i == options->numiterations - 1 && options->numiterations > 5)|| (i == 5) || (i == 9/* && !options->ultra*/) || i == 30){//TODO:Disabling this helps with high iters, also with enwik -6
+    if ((i == options->numiterations - 1 && options->numiterations > 5)
+        || i == 5 || i == 9 || i == 30) {
       unsigned bl[288];
 
       OptimizeHuffmanCountsForRle(32, beststats.dists);
@@ -1284,14 +1285,12 @@ void ZopfliLZ77Optimal2(const ZopfliOptions* options,
     return;
   }
 
-  //TODO: Test this for PNG if last two cost models similar
   if (costmodelnotinited || (!options->reuse_costmodel)){
     SymbolStats fromBlocksplitting = *statsp;
     CopyStats(&fromBlocksplitting, &stats);
 
     if (options->isPNG){
-      /*TODO:Corrections for cost model inaccuracies. There is still much potential here
-       Enable this in Mode 4 too, though less aggressive*/
+      /* Bias the one-pass PNG model to compensate for header inaccuracies. */
       for (unsigned i = 0; i < 256; i++){
         stats.ll_symbols[i] -= .2;
       }

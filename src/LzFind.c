@@ -61,7 +61,7 @@ static unsigned short * GetMatches(UInt32 lenLimit, UInt32 curMatch, UInt32 pos,
       ++len;
       if (pb[len] == cur[len])
       {
-        len = GetMatch(&cur[len], &pb[len], cur + lenLimit, cur + lenLimit - 8) - cur;
+        len = GetMatch(&cur[len], &pb[len], cur + lenLimit) - cur;
       }
 
       if (maxLen < len)
@@ -118,7 +118,7 @@ static unsigned short * GetMatches3(UInt32 curMatch, UInt32 pos, const Byte *cur
       ++len;
       if (pb[len] == cur[len])
       {
-        len = GetMatch(&cur[len], &pb[len], cur + ZOPFLI_MAX_MATCH, cur + ZOPFLI_MAX_MATCH - 8) - cur;
+        len = GetMatch(&cur[len], &pb[len], cur + ZOPFLI_MAX_MATCH) - cur;
       }
 
       if (maxLen < len)
@@ -157,7 +157,7 @@ static unsigned short * GetMatches2(UInt32 lenLimit, UInt32 curMatch, UInt32 pos
   UInt32 *ptr1 = son + (_cyclicBufferPos << 1);
   UInt32 len0 = 0, len1 = 0;
   UInt32 *pair = son + (((_cyclicBufferPos + ZOPFLI_WINDOW_SIZE - 1) & 32767) << 1);
-  UInt32 rle_len = GetMatch(cur, cur - 1, cur + lenLimit, cur + lenLimit - 8) - cur;
+  UInt32 rle_len = GetMatch(cur, cur - 1, cur + lenLimit) - cur;
   UInt32 maxLen = rle_len;
   *distances++ = rle_len;
   *distances++ = 1;
@@ -182,7 +182,7 @@ static unsigned short * GetMatches2(UInt32 lenLimit, UInt32 curMatch, UInt32 pos
     len0 = rle_len;
   }
   unsigned char ref_byte = *cur;
-  unsigned starter = *(unsigned*)(cur - 1);
+  unsigned starter = ECTLoadU32(cur - 1);
   uint64_t starter_full = (uint64_t)starter + (((uint64_t)starter) << 32);
 
   const unsigned char* min = pos > 65535 ? cur - 32767 : cur - (pos - 32768);
@@ -202,7 +202,7 @@ static unsigned short * GetMatches2(UInt32 lenLimit, UInt32 curMatch, UInt32 pos
       ++len;
       if (pb[len] == cur[len])
       {
-        len = GetMatch(&cur[len], &pb[len], cur + lenLimit, cur + lenLimit - 8) - cur;
+        len = GetMatch(&cur[len], &pb[len], cur + lenLimit) - cur;
       }
 
       if (maxLen < len)
@@ -238,7 +238,7 @@ static unsigned short * GetMatches2(UInt32 lenLimit, UInt32 curMatch, UInt32 pos
     const unsigned char* _min = min;
     unsigned cnt = 0;
     if (_min < pb - (rle_len - len)) {_min = pb - (rle_len - len);}
-    while (rle_pos > _min && *(uint64_t*)(rle_pos - 8) == starter_full) {rle_pos-=8; cnt+=8;}
+    while (rle_pos > _min && ECTLoadU64(rle_pos - 8) == starter_full) {rle_pos-=8; cnt+=8;}
     if (cnt) {
       if (cnt + len > rle_len - 1) {cnt = rle_len - 1 - len;}
       curMatch_rle -= cnt;
@@ -286,7 +286,7 @@ static void SkipMatches(UInt32 lenLimit, UInt32 curMatch, UInt32 pos, const Byte
     UInt32 len = (len0 < len1 ? len0 : len1);
     if (pb[len] == cur[len])
     {
-      len = GetMatch(&cur[len], &pb[len], cur + lenLimit, cur + lenLimit - 8) - cur;
+      len = GetMatch(&cur[len], &pb[len], cur + lenLimit) - cur;
 
       if (len == lenLimit)
       {
@@ -322,7 +322,7 @@ static void SkipMatches2(UInt32 *son, UInt32 _cyclicBufferPos)
 }
 
 #ifdef CRC_INTRINSIC
-#define HASH(cur) unsigned v = 0xffffff & *(const unsigned*)cur; UInt32 hashValue = CRC_INTRINSIC(0, v) & LZFIND_HASH_MASK;
+#define HASH(cur) unsigned v = ECTLoadLE24(cur); UInt32 hashValue = CRC_INTRINSIC(0, v) & LZFIND_HASH_MASK;
 #else
 #define HASH(cur) UInt32 hashValue = ((cur[2] | ((UInt32)cur[0] << 8)) ^ crc[cur[1]]) & LZFIND_HASH_MASK;
 #endif
