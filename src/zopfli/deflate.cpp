@@ -1740,7 +1740,8 @@ static float RepartitionRun(const unsigned char* in, size_t pos, size_t span,
    exactly and reverts if it did not pay. */
 static unsigned char RepartitionRuns(const unsigned char* in, size_t instart,
                                      ZopfliLZ77Store* store,
-                                     const unsigned* ll_lengths, const unsigned* d_lengths) {
+                                     const unsigned* ll_lengths, const unsigned* d_lengths,
+                                     unsigned forbid_ls = 0) {
   std::vector<unsigned short> outll, outdd;
   outll.reserve(store->size);
   outdd.reserve(store->size);
@@ -1753,6 +1754,10 @@ static unsigned char RepartitionRuns(const unsigned char* in, size_t instart,
   for (unsigned len = ZOPFLI_MIN_MATCH; len <= ZOPFLI_MAX_MATCH; len++) {
     unsigned ls = ZopfliGetLengthSymbol(len);
     lcost[len] = (float)((ll_lengths[ls] ? ll_lengths[ls] : 15) + ZopfliGetLengthExtraBits(len));
+    /* Price a targeted symbol out of the search. The DP sees only per-token
+       costs under a fixed tree, so it cannot notice that dropping a symbol's
+       last use shrinks the header; forbidding it puts that option in front. */
+    if (forbid_ls && ls == forbid_ls) lcost[len] = 1e9f;
   }
   float litcost[256];
   for (unsigned c = 0; c < 256; c++) litcost[c] = (float)(ll_lengths[c] ? ll_lengths[c] : 15);
@@ -1782,6 +1787,15 @@ static unsigned char RepartitionRuns(const unsigned char* in, size_t instart,
        whose matches all share one distance essentially never improves
        (6 wins in 6190). */
     unsigned char skip = run - k < 3 || run - k > 6 || ndist < 2 || span > REPART_MAX_SPAN;
+    /* Those bounds are win rates for the ordinary objective. Matches using a
+       rare length are usually isolated, and even a single-distance run can
+       shed one by splitting a match or spelling a tail as literals, so a
+       targeted run is looked at whatever its shape. */
+    if (forbid_ls && span <= REPART_MAX_SPAN){
+      for (size_t j = k; j < run; j++){
+        if (ZopfliGetLengthSymbol(store->litlens[j]) == forbid_ls){ skip = 0; break; }
+      }
+    }
     float dcost[REPART_MAX_DISTS];
     float now = 0;
     if (!skip) {
@@ -2252,6 +2266,113 @@ static void MergeAndEmitBlocks(const ZopfliOptions* options, int final,
   bstart = &fstart[0];
   btypes = &fbtypes[0];
   { double* oldcost = cost; cost = &fcost[0]; free(oldcost); }
+
+  /* Joint refinement of the split blocks.
+     Two things make this different from the passes above, and both were needed
+     before it stopped costing more than it found:
+
+     1. It runs AFTER the boundaries are settled. Doing it earlier changes the
+        tokens the re-split then sees, and the two searches -- each accepting
+        under its own model -- came out net worse.
+     2. It accepts on what the emitter WRITES, not on ZopfliCalculateBlockSize.
+        AddLZ77Block runs its own tree search (replaceCodes/advanced) that the
+        cost model does not describe, and at the one-or-two-byte margin this
+        search works at, the model's ranking inverts against the emitted bytes
+        often enough to grow files that it had scored as improvements.
+
+     The lever is a length symbol used once or twice: dropping its last use
+     pays in the header, which no per-token cost can express, so the search is
+     re-run with that symbol priced out and the result kept only if the block
+     really does come out shorter. */
+  for (size_t i = 0; i < fstores.size(); i++){
+    if (fstores[i].symbols || fstores[i].size < 2) continue;
+    size_t bspan = (i + 1 < fstart.size() ? fstart[i + 1] : inend) - fstart[i];
+
+    /* AddLZ77Block takes ownership of the token arrays when replaceCodes is
+       set (it frees them, which is why the emit loop below only cleans the
+       store when it is not), so measuring costs a throwaway copy. */
+    auto emitbits = [&](const ZopfliLZ77Store* st, int bt) {
+      unsigned short* cl = (unsigned short*)malloc(st->size * sizeof(unsigned short));
+      unsigned short* cd = (unsigned short*)malloc(st->size * sizeof(unsigned short));
+      if (!cl || !cd) exit(1);
+      memcpy(cl, st->litlens, st->size * sizeof(unsigned short));
+      memcpy(cd, st->dists, st->size * sizeof(unsigned short));
+      unsigned char tbp = 0;
+      unsigned char* tout = 0;
+      size_t tsize = 0;
+      AddLZ77Block(bt, 0, cl, cd, st->size, bspan, &tbp, &tout, &tsize,
+                   options->searchext, in, fstart[i], options->replaceCodes,
+                   options->advanced);
+      double bits = (double)tsize * 8 - (tbp ? 8 - tbp : 0);
+      free(tout);
+      if (!options->replaceCodes){ free(cl); free(cd); }
+      return bits;
+    };
+    auto emitcost = [&](const ZopfliLZ77Store* st, int* bt) {
+      double d = emitbits(st, 2);
+      *bt = 2;
+      if (st->size < options->trystatic){
+        double f = emitbits(st, 1);
+        if (f < d){ d = f; *bt = 1; }
+      }
+      return d;
+    };
+
+    for (unsigned round = 0; round < 2; round++){
+      unsigned ll_lengths[288], d_lengths[32];
+      GetDynamicLengths(fstores[i].litlens, fstores[i].dists, 0, fstores[i].size,
+                        ll_lengths, d_lengths, 0);
+
+      size_t lsfreq[288];
+      memset(lsfreq, 0, sizeof(lsfreq));
+      for (size_t t = 0; t < fstores[i].size; t++){
+        if (fstores[i].dists[t]) lsfreq[ZopfliGetLengthSymbol(fstores[i].litlens[t])]++;
+      }
+      unsigned targets[4];
+      unsigned ntarget = 0;
+      for (unsigned ls = 257; ls < 286 && ntarget < 4; ls++){
+        if (lsfreq[ls] && lsfreq[ls] <= 2) targets[ntarget++] = ls;
+      }
+      if (!ntarget) break;
+
+      int basebt = fbtypes[i];
+      double best = emitcost(&fstores[i], &basebt);
+      int bestbt = basebt;
+      ZopfliLZ77Store keep;
+      keep.litlens = 0;
+      keep.dists = 0;
+      keep.size = 0;
+
+      for (unsigned t = 0; t < ntarget; t++){
+        ZopfliLZ77Store trial = fstores[i];
+        trial.litlens = (unsigned short*)malloc(trial.size * sizeof(unsigned short));
+        trial.dists = (unsigned short*)malloc(trial.size * sizeof(unsigned short));
+        if (!trial.litlens || !trial.dists) exit(1);
+        memcpy(trial.litlens, fstores[i].litlens, trial.size * sizeof(unsigned short));
+        memcpy(trial.dists, fstores[i].dists, trial.size * sizeof(unsigned short));
+
+        if (RepartitionRuns(in, fstart[i], &trial, ll_lengths, d_lengths, targets[t])){
+          int tb;
+          double c = emitcost(&trial, &tb);
+          if (c + 1e-9 < best){
+            best = c; bestbt = tb;
+            free(keep.litlens); free(keep.dists);
+            keep = trial;
+            continue;
+          }
+        }
+        free(trial.litlens);
+        free(trial.dists);
+      }
+
+      if (!keep.litlens) break;
+      free(fstores[i].litlens);
+      free(fstores[i].dists);
+      fstores[i] = keep;
+      fbtypes[i] = bestbt;
+      fcost[i] = best;
+    }
+  }
 
   for (size_t i = 0; i < nblocks; i++){
     size_t start = bstart[i];
