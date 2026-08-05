@@ -1741,7 +1741,8 @@ static float RepartitionRun(const unsigned char* in, size_t pos, size_t span,
 static unsigned char RepartitionRuns(const unsigned char* in, size_t instart,
                                      ZopfliLZ77Store* store,
                                      const unsigned* ll_lengths, const unsigned* d_lengths,
-                                     unsigned forbid_ls = 0, unsigned forbid_ls2 = 0) {
+                                     unsigned forbid_ls = 0, unsigned forbid_ls2 = 0,
+                                     unsigned char relax_all = 0) {
   std::vector<unsigned short> outll, outdd;
   outll.reserve(store->size);
   outdd.reserve(store->size);
@@ -1791,6 +1792,12 @@ static unsigned char RepartitionRuns(const unsigned char* in, size_t instart,
        rare length are usually isolated, and even a single-distance run can
        shed one by splitting a match or spelling a tail as literals, so a
        targeted run is looked at whatever its shape. */
+    /* Look at every run, not just the shapes that pay under a fixed-tree
+       cost model. The gate above encodes win rates measured with that model;
+       a caller that prices the result by emitting it can afford to ask about
+       runs the model would never have proposed -- a lone match re-spelled as
+       two, or a tail as literals. */
+    if (relax_all && span <= REPART_MAX_SPAN) skip = 0;
     if (forbid_ls && span <= REPART_MAX_SPAN){
       for (size_t j = k; j < run; j++){
         unsigned js = ZopfliGetLengthSymbol(store->litlens[j]);
@@ -2354,9 +2361,15 @@ static void MergeAndEmitBlocks(const ZopfliOptions* options, int final,
          are reserved for -9, which has already bought that kind of
          effort, as the whole-run search above is. */
       unsigned npair = options->searchext >= 3 ? ntarget * (ntarget - 1) / 2 : 0;
-      for (unsigned t = 0; t < ntarget + npair; t++){
-        unsigned f1, f2 = 0;
-        if (t < ntarget) f1 = targets[t];
+      /* One more candidate: the same search with no symbol targeted but every
+         run eligible. That is the case the ordinary pass declines on win rate
+         and this one can judge, because it prices by emitting. */
+      unsigned nrelax = options->searchext >= 3 ? 1 : 0;
+      for (unsigned t = 0; t < ntarget + npair + nrelax; t++){
+        unsigned f1 = 0, f2 = 0;
+        unsigned char relax = 0;
+        if (t >= ntarget + npair) relax = 1;
+        else if (t < ntarget) f1 = targets[t];
         else {
           unsigned q = t - ntarget, a_ = 0, b_ = 1;
           while (q--){ if (++b_ >= ntarget){ a_++; b_ = a_ + 1; } }
@@ -2369,7 +2382,7 @@ static void MergeAndEmitBlocks(const ZopfliOptions* options, int final,
         memcpy(trial.litlens, fstores[i].litlens, trial.size * sizeof(unsigned short));
         memcpy(trial.dists, fstores[i].dists, trial.size * sizeof(unsigned short));
 
-        if (RepartitionRuns(in, fstart[i], &trial, ll_lengths, d_lengths, f1, f2)){
+        if (RepartitionRuns(in, fstart[i], &trial, ll_lengths, d_lengths, f1, f2, relax)){
           int tb;
           double c = emitcost(&trial, &tb);
           if (c + 1e-9 < best){
