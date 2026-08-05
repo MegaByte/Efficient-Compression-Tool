@@ -1741,7 +1741,7 @@ static float RepartitionRun(const unsigned char* in, size_t pos, size_t span,
 static unsigned char RepartitionRuns(const unsigned char* in, size_t instart,
                                      ZopfliLZ77Store* store,
                                      const unsigned* ll_lengths, const unsigned* d_lengths,
-                                     unsigned forbid_ls = 0) {
+                                     unsigned forbid_ls = 0, unsigned forbid_ls2 = 0) {
   std::vector<unsigned short> outll, outdd;
   outll.reserve(store->size);
   outdd.reserve(store->size);
@@ -1757,7 +1757,7 @@ static unsigned char RepartitionRuns(const unsigned char* in, size_t instart,
     /* Price a targeted symbol out of the search. The DP sees only per-token
        costs under a fixed tree, so it cannot notice that dropping a symbol's
        last use shrinks the header; forbidding it puts that option in front. */
-    if (forbid_ls && ls == forbid_ls) lcost[len] = 1e9f;
+    if ((forbid_ls && ls == forbid_ls) || (forbid_ls2 && ls == forbid_ls2)) lcost[len] = 1e9f;
   }
   float litcost[256];
   for (unsigned c = 0; c < 256; c++) litcost[c] = (float)(ll_lengths[c] ? ll_lengths[c] : 15);
@@ -1793,7 +1793,8 @@ static unsigned char RepartitionRuns(const unsigned char* in, size_t instart,
        targeted run is looked at whatever its shape. */
     if (forbid_ls && span <= REPART_MAX_SPAN){
       for (size_t j = k; j < run; j++){
-        if (ZopfliGetLengthSymbol(store->litlens[j]) == forbid_ls){ skip = 0; break; }
+        unsigned js = ZopfliGetLengthSymbol(store->litlens[j]);
+        if (js == forbid_ls || (forbid_ls2 && js == forbid_ls2)){ skip = 0; break; }
       }
     }
     float dcost[REPART_MAX_DISTS];
@@ -2343,7 +2344,24 @@ static void MergeAndEmitBlocks(const ZopfliOptions* options, int final,
       keep.dists = 0;
       keep.size = 0;
 
-      for (unsigned t = 0; t < ntarget; t++){
+      /* Pairs as well as singles. Two rare symbols can be worth dropping
+         together when neither pays alone -- each costs payload, and only the
+         combined header saving covers it. columbo's last byte on one file was
+         exactly that: length symbols 261 and 268 removed in one move. */
+      /* Only at the top rung. Pairs are quadratic in the target count and buy
+         about a tenth of what the singles do -- measured -4 bytes over 34
+         files for 2.7% more CPU, against the singles' -44 for 1.7% -- so they
+         are reserved for -9, which has already bought that kind of
+         effort, as the whole-run search above is. */
+      unsigned npair = options->searchext >= 3 ? ntarget * (ntarget - 1) / 2 : 0;
+      for (unsigned t = 0; t < ntarget + npair; t++){
+        unsigned f1, f2 = 0;
+        if (t < ntarget) f1 = targets[t];
+        else {
+          unsigned q = t - ntarget, a_ = 0, b_ = 1;
+          while (q--){ if (++b_ >= ntarget){ a_++; b_ = a_ + 1; } }
+          f1 = targets[a_]; f2 = targets[b_];
+        }
         ZopfliLZ77Store trial = fstores[i];
         trial.litlens = (unsigned short*)malloc(trial.size * sizeof(unsigned short));
         trial.dists = (unsigned short*)malloc(trial.size * sizeof(unsigned short));
@@ -2351,7 +2369,7 @@ static void MergeAndEmitBlocks(const ZopfliOptions* options, int final,
         memcpy(trial.litlens, fstores[i].litlens, trial.size * sizeof(unsigned short));
         memcpy(trial.dists, fstores[i].dists, trial.size * sizeof(unsigned short));
 
-        if (RepartitionRuns(in, fstart[i], &trial, ll_lengths, d_lengths, targets[t])){
+        if (RepartitionRuns(in, fstart[i], &trial, ll_lengths, d_lengths, f1, f2)){
           int tb;
           double c = emitcost(&trial, &tb);
           if (c + 1e-9 < best){
