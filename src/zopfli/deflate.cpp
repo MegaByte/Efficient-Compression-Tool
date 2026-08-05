@@ -2341,7 +2341,19 @@ static void MergeAndEmitBlocks(const ZopfliOptions* options, int final,
       for (unsigned ls = 257; ls < 286 && ntarget < 4; ls++){
         if (lsfreq[ls] && lsfreq[ls] <= 2) targets[ntarget++] = ls;
       }
-      if (!ntarget) break;
+      /* Pairs as well as singles: two rare symbols can be worth dropping
+         together when neither pays alone, since each costs payload and only
+         the combined header saving covers it. And one candidate with no symbol
+         targeted but every run eligible -- the shapes the ordinary pass
+         declines on win rate, which this pass can judge because it prices by
+         emitting. Both are quadratic-ish or broad, so both are reserved for
+         -9, as the whole-run search above is.
+
+         The relaxed candidate needs no target, so a block with no rare symbol
+         still gets it. */
+      unsigned npair = options->searchext >= 3 ? ntarget * (ntarget - 1) / 2 : 0;
+      unsigned nrelax = options->searchext >= 3 ? 1 : 0;
+      if (!ntarget && !nrelax) break;
 
       int basebt = fbtypes[i];
       double best = emitcost(&fstores[i], &basebt);
@@ -2351,20 +2363,6 @@ static void MergeAndEmitBlocks(const ZopfliOptions* options, int final,
       keep.dists = 0;
       keep.size = 0;
 
-      /* Pairs as well as singles. Two rare symbols can be worth dropping
-         together when neither pays alone -- each costs payload, and only the
-         combined header saving covers it. columbo's last byte on one file was
-         exactly that: length symbols 261 and 268 removed in one move. */
-      /* Only at the top rung. Pairs are quadratic in the target count and buy
-         about a tenth of what the singles do -- measured -4 bytes over 34
-         files for 2.7% more CPU, against the singles' -44 for 1.7% -- so they
-         are reserved for -9, which has already bought that kind of
-         effort, as the whole-run search above is. */
-      unsigned npair = options->searchext >= 3 ? ntarget * (ntarget - 1) / 2 : 0;
-      /* One more candidate: the same search with no symbol targeted but every
-         run eligible. That is the case the ordinary pass declines on win rate
-         and this one can judge, because it prices by emitting. */
-      unsigned nrelax = options->searchext >= 3 ? 1 : 0;
       for (unsigned t = 0; t < ntarget + npair + nrelax; t++){
         unsigned f1 = 0, f2 = 0;
         unsigned char relax = 0;
