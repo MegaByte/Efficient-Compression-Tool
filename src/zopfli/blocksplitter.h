@@ -52,6 +52,15 @@ splitpoints: dynamic array to put the resulting split point coordinates into.
 npoints: pointer to amount of splitpoints, for the dynamic array. The amount of
   blocks is the amount of splitpoitns + 1.
 */
+/*
+Splits an already-materialized LZ77 token sequence. Unlike ZopfliBlockSplit this
+does not parse anything, so it can be run on the optimal-parse tokens after the
+fact. splitpoints are token indices.
+*/
+void ZopfliBlockSplitLZ77(const unsigned short* litlens, const unsigned short* dists,
+                          size_t llsize, size_t** splitpoints, size_t* npoints,
+                          const ZopfliOptions* options, unsigned char symbols);
+
 void ZopfliBlockSplit(const ZopfliOptions* options, const unsigned char* in, size_t instart,
                       size_t inend, size_t** splitpoints, size_t* npoints, SymbolStats** stats, unsigned char twiceMode, ZopfliLZ77Store twiceStore);
 

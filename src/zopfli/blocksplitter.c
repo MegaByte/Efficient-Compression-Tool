@@ -228,7 +228,7 @@ static int FindLargestSplittableBlock(
   return found;
 }
 
-static void ZopfliBlockSplitLZ77(const unsigned short* litlens,
+void ZopfliBlockSplitLZ77(const unsigned short* litlens,
                           const unsigned short* dists,
                           size_t llsize, size_t** splitpoints,
                           size_t* npoints, const ZopfliOptions* options, unsigned char symbols) {

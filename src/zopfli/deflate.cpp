@@ -2159,6 +2159,100 @@ static void MergeAndEmitBlocks(const ZopfliOptions* options, int final,
     }
   }
 
+  /* Re-SPLIT. Everything above only ever removes a boundary (merging) or moves
+     one (sliding); nothing can add one. The split points came from a cheap lazy
+     parse, so where the optimal parse would have wanted a boundary that the
+     lazy parse did not put one, no later pass could create it -- columbo, which
+     re-splits the finished stream, found exactly that: one 4293-token block of
+     ours priced 18020 bits, and cut in two it prices 6700 + 11262 = 17962.
+
+     Run the split search on the tokens that are actually being encoded, price
+     each candidate exactly, and take it only on a strict improvement. Repeat
+     until a pass changes nothing, since a new half can itself be splittable. */
+  std::vector<ZopfliLZ77Store> fstores(stores, stores + nblocks);
+  std::vector<size_t> fstart(bstart, bstart + nblocks);
+  std::vector<int> fbtypes(btypes, btypes + nblocks);
+  std::vector<double> fcost(cost, cost + nblocks);
+
+  for (unsigned pass = 0; pass < 3; pass++){
+    unsigned char split_any = 0;
+    for (size_t i = 0; i < fstores.size(); i++){
+      size_t n = fstores[i].size;
+      if (n < options->noblocksplitlz * 2) continue;
+
+      size_t* sp = 0;
+      size_t nsp = 0;
+      ZopfliBlockSplitLZ77(fstores[i].litlens, fstores[i].dists, n, &sp, &nsp, options,
+                           fstores[i].symbols);
+      if (!nsp){ free(sp); continue; }
+
+      double best = fcost[i];
+      size_t bestk = 0;
+      int bq0 = 2, bq1 = 2;
+      double bc0 = 0, bc1 = 0;
+      for (size_t t = 0; t < nsp; t++){
+        size_t k = sp[t];
+        if (k == 0 || k >= n) continue;
+        int q0 = 2, q1 = 2;
+        double t0 = ZopfliCalculateBlockSize(fstores[i].litlens, fstores[i].dists, 0, k, 2,
+                                             options->searchext, fstores[i].symbols);
+        if (k < options->trystatic){
+          double f0 = ZopfliCalculateBlockSize(fstores[i].litlens, fstores[i].dists, 0, k, 1,
+                                               options->searchext, fstores[i].symbols);
+          if (f0 <= t0){ t0 = f0; q0 = 1; }
+        }
+        double t1 = ZopfliCalculateBlockSize(fstores[i].litlens, fstores[i].dists, k, n, 2,
+                                             options->searchext, fstores[i].symbols);
+        if (n - k < options->trystatic){
+          double f1 = ZopfliCalculateBlockSize(fstores[i].litlens, fstores[i].dists, k, n, 1,
+                                               options->searchext, fstores[i].symbols);
+          if (f1 <= t1){ t1 = f1; q1 = 1; }
+        }
+        if (t0 + t1 + 1e-9 < best){
+          best = t0 + t1; bestk = k; bq0 = q0; bq1 = q1; bc0 = t0; bc1 = t1;
+        }
+      }
+      free(sp);
+      if (!bestk) continue;
+
+      /* Materialize the two halves. The byte boundary is wherever the first
+         half's tokens decode to. */
+      size_t bytes = 0;
+      for (size_t k = 0; k < bestk; k++) bytes += fstores[i].dists[k] ? fstores[i].litlens[k] : 1;
+
+      ZopfliLZ77Store lo = fstores[i], hi = fstores[i];
+      lo.size = bestk;
+      hi.size = n - bestk;
+      lo.litlens = (unsigned short*)malloc(lo.size * sizeof(unsigned short));
+      lo.dists = (unsigned short*)malloc(lo.size * sizeof(unsigned short));
+      hi.litlens = (unsigned short*)malloc(hi.size * sizeof(unsigned short));
+      hi.dists = (unsigned short*)malloc(hi.size * sizeof(unsigned short));
+      if (!lo.litlens || !lo.dists || !hi.litlens || !hi.dists) exit(1);
+      memcpy(lo.litlens, fstores[i].litlens, lo.size * sizeof(unsigned short));
+      memcpy(lo.dists, fstores[i].dists, lo.size * sizeof(unsigned short));
+      memcpy(hi.litlens, fstores[i].litlens + bestk, hi.size * sizeof(unsigned short));
+      memcpy(hi.dists, fstores[i].dists + bestk, hi.size * sizeof(unsigned short));
+      free(fstores[i].litlens);
+      free(fstores[i].dists);
+
+      fstores[i] = lo;
+      fbtypes[i] = bq0;
+      fcost[i] = bc0;
+      fstores.insert(fstores.begin() + i + 1, hi);
+      fstart.insert(fstart.begin() + i + 1, fstart[i] + bytes);
+      fbtypes.insert(fbtypes.begin() + i + 1, bq1);
+      fcost.insert(fcost.begin() + i + 1, bc1);
+      split_any = 1;
+      i++;  /* the new right half is examined by the next pass */
+    }
+    if (!split_any) break;
+  }
+  nblocks = fstores.size();
+  stores = &fstores[0];
+  bstart = &fstart[0];
+  btypes = &fbtypes[0];
+  { double* oldcost = cost; cost = &fcost[0]; free(oldcost); }
+
   for (size_t i = 0; i < nblocks; i++){
     size_t start = bstart[i];
     size_t end = i + 1 < nblocks ? bstart[i + 1] : inend;
@@ -2175,7 +2269,6 @@ static void MergeAndEmitBlocks(const ZopfliOptions* options, int final,
       ZopfliCleanLZ77Store(&stores[i]);
     }
   }
-  free(cost);
 }
 
 #ifndef NOMULTI
