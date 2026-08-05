@@ -2124,8 +2124,14 @@ static void MergeAndEmitBlocks(const ZopfliOptions* options, int final,
 
   /* Re-cut match runs. The search runs under the block's current code, but
      changing tokens changes that code, so the result is priced exactly and
-     rolled back unless it really is smaller. */
-  for (size_t i = 0; i < nblocks; i++){
+     rolled back unless it really is smaller.
+
+     Modes 8-9 only, and so are the re-split and joint passes below. Measured at
+     -3 the three of them together cost 1.6s to find 280 bytes over a 2.7MB
+     corpus -- 0.01% for 12% of the runtime -- because at low modes there is no
+     long zopfli search for them to hide behind. At -8/-9 the same passes are
+     what puts those modes ahead of origin/master on BOTH size and time. */
+  for (size_t i = 0; i < nblocks && options->searchext >= 2; i++){
     if (stores[i].symbols || stores[i].size < 2) continue;
     for (unsigned round = 0; round < 3; round++){
       unsigned ll_lengths[288], d_lengths[32];
@@ -2181,7 +2187,8 @@ static void MergeAndEmitBlocks(const ZopfliOptions* options, int final,
     }
   }
 
-  /* Re-SPLIT. Everything above only ever removes a boundary (merging) or moves
+  /* Re-SPLIT (modes 8-9 only; see the note on the repartition loop above).
+     Everything above only ever removes a boundary (merging) or moves
      one (sliding); nothing can add one. The split points came from a cheap lazy
      parse, so where the optimal parse would have wanted a boundary that the
      lazy parse did not put one, no later pass could create it -- columbo, which
@@ -2196,7 +2203,7 @@ static void MergeAndEmitBlocks(const ZopfliOptions* options, int final,
   std::vector<int> fbtypes(btypes, btypes + nblocks);
   std::vector<double> fcost(cost, cost + nblocks);
 
-  for (unsigned pass = 0; pass < 3; pass++){
+  for (unsigned pass = 0; pass < 3 && options->searchext >= 2; pass++){
     unsigned char split_any = 0;
     for (size_t i = 0; i < fstores.size(); i++){
       size_t n = fstores[i].size;
@@ -2292,7 +2299,7 @@ static void MergeAndEmitBlocks(const ZopfliOptions* options, int final,
      pays in the header, which no per-token cost can express, so the search is
      re-run with that symbol priced out and the result kept only if the block
      really does come out shorter. */
-  for (size_t i = 0; i < fstores.size(); i++){
+  for (size_t i = 0; i < fstores.size() && options->searchext >= 2; i++){
     if (fstores[i].symbols || fstores[i].size < 2) continue;
     size_t bspan = (i + 1 < fstart.size() ? fstart[i + 1] : inend) - fstart[i];
 

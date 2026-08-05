@@ -112,7 +112,16 @@ ZopfliPNGOptions::ZopfliPNGOptions()
    near-optimal single pass beats it on ~half the images; keeping the min is a strict
    improvement (never worse) worth ~0.6% over this corpus, and libdeflate is fast so the extra
    pass is cheap. Above mode 4 zopfli's iterations win outright, so the race stops there.
-   ECT_LDMAX sets the top mode that races libdeflate (default 4; 0 disables).
+   ECT_LDMAX sets the top mode that races libdeflate (0 disables, which is now the
+   default; set it to 4 to restore the old behaviour).
+
+   DEFAULTED OFF because of what it costs, which the original measurement did not
+   weigh: it runs from the deflate callback, so it fires once per filter TRIAL,
+   and against origin/master it was roughly DOUBLING the runtime of the fast
+   modes -- -2 9.3s vs 4.8s, -3 12.5s vs 8.0s, -4 12.4s vs 8.0s -- to find
+   0.34-0.40%. Those modes exist to be fast. It cannot be made cheap either:
+   libdeflate only beats zopfli's stream at its top levels, and at levels 6, 8
+   and 9 the race returns EXACTLY the race-off size, i.e. it never once wins.
 
    This used to be skipped whenever the caller asked for more effort explicitly -- --extreme,
    or an --iterations override -- on the reasoning that they had already paid for a better
@@ -128,9 +137,14 @@ static size_t RaceLibdeflateLow(const ZopfliPNGOptions* png_options, const unsig
   unsigned emode = png_options->Mode % 10000;
   if (emode > 9) emode = 9;
   static int ldmax = -2;
-  if (ldmax == -2) { const char* e = getenv("ECT_LDMAX"); ldmax = e ? atoi(e) : 4; }
+  if (ldmax == -2) { const char* e = getenv("ECT_LDMAX"); ldmax = e ? atoi(e) : 0; }
   if ((int)emode < 2 || (int)emode > ldmax) return zsize;
-  struct libdeflate_compressor* c = libdeflate_alloc_compressor(12);
+  /* Reused per thread. This runs from the deflate callback, so it fires once
+     per filter TRIAL, not once per image, and a level-12 compressor is not
+     cheap to build -- allocating one each time was most of what the race cost
+     at the low modes. Same pattern as GetChunkDecompressor below. */
+  static thread_local struct libdeflate_compressor* c = nullptr;
+  if (!c) c = libdeflate_alloc_compressor(12);
   if (!c) return zsize;
   size_t result = zsize;
   size_t bound = libdeflate_deflate_compress_bound(c, insize);
@@ -140,7 +154,6 @@ static size_t RaceLibdeflateLow(const ZopfliPNGOptions* png_options, const unsig
     if (n && n < zsize) { memcpy(zbuf, ld, n); result = n; }
     free(ld);
   }
-  libdeflate_free_compressor(c);
   return result;
 }
 
