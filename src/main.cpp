@@ -320,7 +320,16 @@ static unsigned char OptimizePNG(const char * Infile, const ECTOptions& Options)
         //the time for a result that simply running -7 beats on both axes.
         //optipng still runs: its colour-type and bit-depth reductions are
         //wanted, only its filter suggestion is overridden.
-        if (mode >= 9 && filter != -1 && !Options.Reuse && !Options.Genetic){
+        //...but only on files big enough for it to pay. Measured per file over
+        //a 150-file corpus, the override is a few large wins against many small
+        //losses, and which side dominates is a function of size: under 50KB it
+        //costs 11900 bytes over 39 files, from 50-150KB it is a wash (-412),
+        //and above 150KB it returns -17972 over 47. Gating it at 50KB keeps the
+        //win where it exists and stops paying for it where it does not -- and
+        //small files are exactly where -9 was landing BEHIND -8, which is not a
+        //trade-off but an inverted ladder.
+        if (mode >= 9 && filter != -1 && !Options.Reuse && !Options.Genetic
+            && filesize(Infile) >= 50000){
             filter = 5;
         }
     }
