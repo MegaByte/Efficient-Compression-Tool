@@ -2021,8 +2021,13 @@ static void MergeAndEmitBlocks(const ZopfliOptions* options, int final,
 
      Hill-climb on a geometric ladder of offsets: big steps find the basin,
      small ones land in it, and the ladder keeps this to a few dozen exact cost
-     evaluations per boundary instead of one per token. */
-  for (size_t pass = 0; pass < 2; pass++){
+     evaluations per boundary instead of one per token.
+
+     Modes 8-9 only, for the same reason as the passes below: a few dozen exact
+     block costings per boundary is a Huffman build each, and at -3 that is 1.1s
+     -- 13% of the runtime -- to find 686 bytes. Merging, by contrast, is
+     effectively free (0.02s) and stays on everywhere. */
+  for (size_t pass = 0; pass < 2 && options->searchext >= 2; pass++){
     unsigned char moved = 0;
     for (size_t i = 0; i + 1 < nblocks; i++){
       /* Moving a boundary means recomputing where it falls in the INPUT, which
