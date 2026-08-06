@@ -4056,7 +4056,7 @@ static unsigned filter(unsigned char* out, const unsigned char* in, unsigned w, 
        real stream -- prices the cross-row matches instead of just the row.
        Deflate is causal, so the prefix costs the same for all five candidates
        and cancels out of the comparison. */
-    const size_t ctxrows = 2;
+    const size_t ctxrows = settings->ctxrows;
     size_t scratchcap = (ctxrows + 1) * (linebytes + 1);
     unsigned char* scratch = (unsigned char*)lodepng_malloc(scratchcap);
     if(!scratch) return 83;
@@ -5129,6 +5129,7 @@ void lodepng_encoder_settings_init(LodePNGEncoderSettings* settings) {
   settings->clean_alpha = 1;
   settings->force_palette = 0;
   settings->predefined_filters = 0;
+  settings->ctxrows = 2;
 #ifdef LODEPNG_COMPILE_ANCILLARY_CHUNKS
   settings->text_compression = 1;
 #endif /*LODEPNG_COMPILE_ANCILLARY_CHUNKS*/

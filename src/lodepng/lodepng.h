@@ -561,6 +561,12 @@ typedef struct LodePNGEncoderSettings {
   /* filter_style for LFS_BRUTE_FORCE*/
   unsigned short filter_style;
 
+  /*How many rows of already-committed output a filter candidate is priced
+  against when the strategy scores by deflating (brute force). 2 prices the
+  cross-row matches and is worth 0.27% at the top mode; 0 scores the row alone
+  and is much cheaper. Only strategies that deflate each attempt read this.*/
+  unsigned char ctxrows;
+
   unsigned quiet;
 
   /*How many threads the genetic filter finder may use to score candidates in

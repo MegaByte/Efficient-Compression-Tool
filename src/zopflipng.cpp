@@ -634,6 +634,16 @@ unsigned ECTEncodeAPNGFrame(const unsigned char* raw, size_t rawsize, unsigned w
 
   ZopfliOptions dummyoptions;
   ZopfliInitOptions(&dummyoptions, p.Mode, 0, 0, p.iterations, p.stagnations, p.ultra);
+  /* Priced against 2 rows of committed output only where that pays. Scoring by
+     deflate is the expensive filter path, and it is reached by exactly two
+     configurations: -3, whose optipng level suggests brute force, and -9, which
+     overrides to it on files over 50KB. At -9 the context is worth 7386 bytes
+     (0.27%) for 3% more time and stays on. At -3 it was costing 1.5s of a 7s
+     run -- more than a third of everything that mode was still spending over
+     origin/master -- to find 917 bytes, so it scores the row alone there.
+     Every other mode uses a strategy that never deflates a candidate, and is
+     byte-identical either way. */
+  state.encoder.ctxrows = (p.Mode % 10000) >= 8 ? 2 : 0;
   state.encoder.filter_style = dummyoptions.filter_style;
   state.encoder.text_compression = 0;
   state.encoder.filter_strategy = (LodePNGFilterStrategy)filter;
@@ -677,6 +687,8 @@ static unsigned TryOptimize(unsigned char* image, size_t imagesize, unsigned w, 
 
   ZopfliOptions dummyoptions;
   ZopfliInitOptions(&dummyoptions, png_options->Mode, 0, 0, png_options->iterations, png_options->stagnations, png_options->ultra);
+  /* See the note above: 2 rows only where scoring by deflate pays. */
+  state.encoder.ctxrows = (png_options->Mode % 10000) >= 8 ? 2 : 0;
   state.encoder.filter_style = dummyoptions.filter_style;
   state.encoder.text_compression = 0;
   if (bit16) {
