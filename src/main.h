@@ -30,6 +30,9 @@ struct ECTOptions{
   /* Keep the gAMA and cHRM an sRGB chunk makes redundant, for decoders that
      do not understand sRGB. */
   bool SRGBCompat = false;
+  /* How many orientations to encode for real when looking for the one that
+     compresses smallest. 0 disables. */
+  unsigned TryOrientations = 0;
   bool Arithmetic = false;
   bool Gzip = false;
   bool Zip = false;
@@ -54,6 +57,12 @@ struct ECTOptions{
 /* Turns the pixels to match the file's eXIf orientation and resets the tag.
    Returns 0 if it rotated, 1 if there was nothing to do, -1 on error. */
 int PNGAutorotate(const char* Infile);
+/* Writes Infile turned by transform t, tagged so it still displays the same
+   way, and orders the eight transforms cheapest-looking first. */
+int PNGWriteOriented(const char* Infile, const char* Outfile, unsigned t);
+int PNGRankOrientations(const char* Infile, unsigned* order);
+/* Puts the orientation back on a file -strip has just cleaned. */
+int PNGSetOrientation(const char* Infile, unsigned t);
 int Optipng(unsigned level, const char * Infile, bool force_no_palette, unsigned clean_alpha);
 /* threads is the budget for the genetic filter search (filter 14); every other
    strategy is single threaded here and ignores it. */

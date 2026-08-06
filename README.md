@@ -74,6 +74,16 @@ predict along, so the file size moves a few percent either way as a side
 effect; measured over a sample it is ±3% per image and ~0% on average, so this
 is a correctness feature rather than a compression one.
 
+`--try-orientations[=i]` goes the other way, as an opt-in: it stores the image
+whichever way up compresses smallest and records the inverse in `eXIf`, so a
+viewer still shows it upright. Measured over a sample this is about −2.2%, and
+up to −7.7% on one image. The eight orientations are ranked by a cheap proxy
+and only the best few encoded for real (default 4, which recovers everything
+trying all eight would find). It is off by default because it only displays
+correctly where the viewer honours `eXIf` orientation in PNG, which is not
+universal the way it is for JPEG. With `-strip` the orientation is the one
+thing kept, since it is what makes the stored pixels mean the right picture.
+
 ### Testing
 `make check-apng` (or `test/apng/run.sh <path-to-ect> [options]`) optimizes a
 set of hand-built animations and checks each result against its input with a

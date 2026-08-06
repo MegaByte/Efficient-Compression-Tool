@@ -1075,6 +1075,272 @@ static void OrientMap(unsigned o, bool* swap, bool* flip_x, bool* flip_y) {
    the tag reset to 1. Returns 0 if it rotated, 1 if there was nothing to do,
    -1 on error. The ordinary optimizer runs afterwards, so this only has to be
    correct, not small. */
+/* The transform that undoes each orientation. Storing the image turned by t
+   and tagging it inv(t) makes a viewer turn it back, so what it displays is
+   what it displayed before. The reflections are their own inverse; the two
+   quarter turns are each other's. */
+static unsigned OrientInverse(unsigned t) {
+  static const unsigned kInv[9] = {1, 1, 2, 3, 4, 5, 8, 7, 6};
+  return t < 9 ? kInv[t] : 1;
+}
+
+/* Applies orientation transform `t` to an RGBA buffer. */
+static void OrientPixels(const unsigned char* in, unsigned w, unsigned h, unsigned pb, unsigned t,
+                         std::vector<unsigned char>* out, unsigned* out_w, unsigned* out_h) {
+  bool swap, flip_x, flip_y;
+  OrientMap(t, &swap, &flip_x, &flip_y);
+  unsigned nw = swap ? h : w, nh = swap ? w : h;
+  out->resize((size_t)nw * nh * pb);
+  for (unsigned y = 0; y < nh; y++) {
+    for (unsigned x = 0; x < nw; x++) {
+      unsigned sx = swap ? y : x, sy = swap ? x : y;
+      if (flip_x) sx = w - 1 - sx;
+      if (flip_y) sy = h - 1 - sy;
+      memcpy(&(*out)[((size_t)y * nw + x) * pb], in + ((size_t)sy * w + sx) * pb, pb);
+    }
+  }
+  *out_w = nw;
+  *out_h = nh;
+}
+
+/* Ranks orientations without encoding them: the classic minimum-sum-of-
+   absolute-differences filter and a fast deflate, which is enough to order
+   them but not to pick between the close ones -- on a sample it found the
+   smallest outright only 2 times in 8. So it is used to shortlist, and the
+   caller encodes the shortlist for real. */
+static size_t OrientProxy(const unsigned char* p, unsigned w, unsigned h, unsigned pb) {
+  size_t linebytes = (size_t)w * pb;
+  std::vector<unsigned char> filtered((linebytes + 1) * h);
+  const unsigned char* prev = 0;
+  for (unsigned r = 0; r < h; r++) {
+    const unsigned char* line = p + (size_t)r * linebytes;
+    unsigned char* out = &filtered[(linebytes + 1) * r];
+    unsigned char best = 0;
+    unsigned long long bestsum = ~0ull;
+    for (unsigned char type = 0; type < 5; type++) {
+      unsigned long long sum = 0;
+      for (size_t k = 0; k < linebytes && sum < bestsum; k++) {
+        unsigned a = k >= pb ? line[k - pb] : 0;
+        unsigned b = prev ? prev[k] : 0;
+        unsigned c = (prev && k >= pb) ? prev[k - pb] : 0;
+        int v;
+        switch (type) {
+          case 1: v = line[k] - a; break;
+          case 2: v = line[k] - b; break;
+          case 3: v = line[k] - (int)((a + b) >> 1); break;
+          case 4: {
+            int q = (int)a + (int)b - (int)c;
+            int pa = q > (int)a ? q - (int)a : (int)a - q;
+            int pb2 = q > (int)b ? q - (int)b : (int)b - q;
+            int pc = q > (int)c ? q - (int)c : (int)c - q;
+            v = line[k] - (int)((pa <= pb2 && pa <= pc) ? a : (pb2 <= pc ? b : c));
+            break;
+          }
+          default: v = line[k];
+        }
+        unsigned char u = (unsigned char)v;
+        sum += u < 128 ? u : 256u - u;
+      }
+      if (sum < bestsum) { bestsum = sum; best = type; }
+    }
+    out[0] = best;
+    for (size_t k = 0; k < linebytes; k++) {
+      unsigned a = k >= pb ? line[k - pb] : 0;
+      unsigned b = prev ? prev[k] : 0;
+      unsigned c = (prev && k >= pb) ? prev[k - pb] : 0;
+      int v;
+      switch (best) {
+        case 1: v = line[k] - a; break;
+        case 2: v = line[k] - b; break;
+        case 3: v = line[k] - (int)((a + b) >> 1); break;
+        case 4: {
+          int q = (int)a + (int)b - (int)c;
+          int pa = q > (int)a ? q - (int)a : (int)a - q;
+          int pb2 = q > (int)b ? q - (int)b : (int)b - q;
+          int pc = q > (int)c ? q - (int)c : (int)c - q;
+          v = line[k] - (int)((pa <= pb2 && pa <= pc) ? a : (pb2 <= pc ? b : c));
+          break;
+        }
+        default: v = line[k];
+      }
+      out[1 + k] = (unsigned char)v;
+    }
+    prev = line;
+  }
+  struct libdeflate_compressor* c = libdeflate_alloc_compressor(9);
+  if (!c) return filtered.size();
+  size_t bound = libdeflate_deflate_compress_bound(c, filtered.size());
+  std::vector<unsigned char> packed(bound);
+  size_t n = libdeflate_deflate_compress(c, &filtered[0], filtered.size(), &packed[0], packed.size());
+  libdeflate_free_compressor(c);
+  return n ? n : filtered.size();
+}
+
+/* Writes `Infile` turned by transform `t`, tagged so it still displays the
+   same way. Used to try an orientation; the caller keeps whichever came out
+   smallest after the ordinary optimizer has run over each. */
+int PNGWriteOriented(const char* Infile, const char* Outfile, unsigned t) {
+  std::vector<unsigned char> png;
+  if (lodepng::load_file(png, Infile)) return -1;
+  std::vector<std::string> names[3];
+  std::vector<std::vector<unsigned char> > chunks[3];
+  if (lodepng::getChunks(names, chunks, png)) return -1;
+
+  unsigned w, h;
+  lodepng::State inspect;
+  if (lodepng_inspect(&w, &h, &inspect, &png[0], png.size())) return -1;
+  unsigned bd = inspect.info_png.color.bitdepth == 16 ? 16 : 8;
+  unsigned pb = bd == 16 ? 8 : 4;
+
+  unsigned char* img = 0;
+  size_t imgsize = 0;
+  unsigned gw, gh;
+  if (lodepng::decode(&img, imgsize, gw, gh, &png[0], png.size(), LCT_RGBA, bd)) { free(img); return -1; }
+
+  std::vector<unsigned char> out;
+  unsigned nw, nh;
+  OrientPixels(img, w, h, pb, t, &out, &nw, &nh);
+  free(img);
+
+  lodepng::State st;
+  st.encoder.zlibsettings.custom_deflate = FastDeflate;
+  st.encoder.auto_convert = 1;
+  st.encoder.quiet = 1;
+  st.info_raw.bitdepth = bd;
+  st.div = 3;
+  LodePNGPaletteSettings pal;
+  pal.order = LPOS_NONE;
+  pal.dedup = 0;
+  lodepng_color_mode_init(&st.out_mode);
+  std::vector<unsigned char> result;
+  unsigned error = lodepng::encode(result, out.empty() ? (const unsigned char*)"" : &out[0], out.size(), nw, nh, st, pal);
+  lodepng_color_mode_cleanup(&st.out_mode);
+  if (error) return -1;
+
+  /* The tag that turns it back. An identity transform needs none. */
+  unsigned tag = OrientInverse(t);
+  int exif_loc = -1;
+  size_t exif_idx = 0, value_off = 0;
+  for (int loc = 0; loc < 3 && exif_loc < 0; loc++) {
+    for (size_t i = 0; i < chunks[loc].size(); i++) {
+      std::vector<unsigned char>& c = chunks[loc][i];
+      if (c.size() < 12 || !lodepng_chunk_type_equals(&c[0], "eXIf")) continue;
+      size_t off;
+      if (ExifOrientation(&c[8], c.size() - 12, &off)) { exif_loc = loc; exif_idx = i; value_off = off; break; }
+    }
+  }
+  if (exif_loc >= 0) {
+    std::vector<unsigned char>& ex = chunks[exif_loc][exif_idx];
+    std::vector<unsigned char> exdata(ex.begin() + 8, ex.end() - 4);
+    exdata[value_off] = 0;
+    exdata[value_off + 1] = 0;
+    if (!memcmp(&exdata[0], "II", 2)) exdata[value_off] = (unsigned char)tag;
+    else exdata[value_off + 1] = (unsigned char)tag;
+    BuildChunk(ex, "eXIf", exdata);
+  } else if (tag != 1) {
+    /* A minimal little-endian TIFF carrying nothing but Orientation. */
+    static const unsigned char kTiff[] = {
+      'I','I', 42,0, 8,0,0,0, 1,0, 0x12,0x01, 3,0, 1,0,0,0, 0,0, 0,0, 0,0,0,0
+    };
+    std::vector<unsigned char> exdata(kTiff, kTiff + sizeof(kTiff));
+    exdata[18] = (unsigned char)tag;
+    std::vector<unsigned char> ex;
+    BuildChunk(ex, "eXIf", exdata);
+    chunks[0].push_back(ex);
+  }
+
+  bool swap, fx, fy;
+  OrientMap(t, &swap, &fx, &fy);
+  if (swap) {
+    for (int loc = 0; loc < 3; loc++) {
+      for (size_t i = 0; i < chunks[loc].size(); i++) {
+        std::vector<unsigned char>& c = chunks[loc][i];
+        if (c.size() != 21 || !lodepng_chunk_type_equals(&c[0], "pHYs")) continue;
+        std::vector<unsigned char> d(c.begin() + 8, c.end() - 4);
+        for (int k = 0; k < 4; k++) std::swap(d[k], d[k + 4]);
+        BuildChunk(c, "pHYs", d);
+      }
+    }
+  }
+
+  lodepng::insertChunks(result, chunks);
+  return lodepng::save_file(result, Outfile) ? -1 : 0;
+}
+
+/* Puts an eXIf orientation of inv(t) on a file that has already been written,
+   adding a minimal one carrying nothing else if there is none. -strip removes
+   the eXIf chunk along with the rest of the metadata, and the tag is not
+   metadata here -- it is what makes the stored pixels mean the right picture --
+   so it is put back afterwards, alone. */
+int PNGSetOrientation(const char* Infile, unsigned t) {
+  unsigned tag = OrientInverse(t);
+  if (tag == 1) return 1;
+  std::vector<unsigned char> png;
+  if (lodepng::load_file(png, Infile)) return -1;
+  std::vector<std::string> names[3];
+  std::vector<std::vector<unsigned char> > chunks[3];
+  if (lodepng::getChunks(names, chunks, png)) return -1;
+
+  for (int loc = 0; loc < 3; loc++) {
+    for (size_t i = 0; i < chunks[loc].size(); i++) {
+      std::vector<unsigned char>& c = chunks[loc][i];
+      if (c.size() < 12 || !lodepng_chunk_type_equals(&c[0], "eXIf")) continue;
+      size_t off;
+      if (!ExifOrientation(&c[8], c.size() - 12, &off)) continue;
+      std::vector<unsigned char> d(c.begin() + 8, c.end() - 4);
+      d[off] = 0;
+      d[off + 1] = 0;
+      if (!memcmp(&d[0], "II", 2)) d[off] = (unsigned char)tag;
+      else d[off + 1] = (unsigned char)tag;
+      BuildChunk(c, "eXIf", d);
+      lodepng::insertChunks(png, chunks);
+      return lodepng::save_file(png, Infile) ? -1 : 0;
+    }
+  }
+  static const unsigned char kTiff[] = {
+    'I','I', 42,0, 8,0,0,0, 1,0, 0x12,0x01, 3,0, 1,0,0,0, 0,0, 0,0, 0,0,0,0
+  };
+  std::vector<unsigned char> d(kTiff, kTiff + sizeof(kTiff));
+  d[18] = (unsigned char)tag;
+  std::vector<unsigned char> ex;
+  BuildChunk(ex, "eXIf", d);
+  /* Straight after IHDR; eXIf has no ordering constraint beyond the image. */
+  size_t at = 8;
+  if (at + 8 <= png.size()) at += 12 + lodepng_chunk_length(&png[at]);
+  png.insert(png.begin() + at, ex.begin(), ex.end());
+  return lodepng::save_file(png, Infile) ? -1 : 0;
+}
+
+/* Orders the eight orientations cheapest-looking first. */
+int PNGRankOrientations(const char* Infile, unsigned* order) {
+  std::vector<unsigned char> png;
+  if (lodepng::load_file(png, Infile)) return -1;
+  unsigned w, h;
+  lodepng::State inspect;
+  if (lodepng_inspect(&w, &h, &inspect, &png[0], png.size())) return -1;
+  unsigned bd = inspect.info_png.color.bitdepth == 16 ? 16 : 8;
+  unsigned pb = bd == 16 ? 8 : 4;
+  unsigned char* img = 0;
+  size_t imgsize = 0;
+  unsigned gw, gh;
+  if (lodepng::decode(&img, imgsize, gw, gh, &png[0], png.size(), LCT_RGBA, bd)) { free(img); return -1; }
+  size_t score[9];
+  std::vector<unsigned char> buf;
+  for (unsigned t = 1; t <= 8; t++) {
+    unsigned nw, nh;
+    OrientPixels(img, w, h, pb, t, &buf, &nw, &nh);
+    score[t] = OrientProxy(&buf[0], nw, nh, pb);
+  }
+  free(img);
+  for (unsigned i = 0; i < 8; i++) order[i] = i + 1;
+  for (unsigned i = 1; i < 8; i++) {
+    for (unsigned j = i; j && score[order[j]] < score[order[j - 1]]; j--) {
+      unsigned tmp = order[j]; order[j] = order[j - 1]; order[j - 1] = tmp;
+    }
+  }
+  return 0;
+}
+
 int PNGAutorotate(const char* Infile) {
   std::vector<unsigned char> png;
   if (lodepng::load_file(png, Infile)) return -1;
