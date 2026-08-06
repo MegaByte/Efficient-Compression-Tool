@@ -311,27 +311,28 @@ static unsigned char OptimizePNG(const char * Infile, const ECTOptions& Options)
     //int filter = Optipng(Options.Mode, Infile, true, Options.Strict || Options.Mode > 1);
     int filter = 0;
     if (!Options.Allfilters){
-        filter = Options.Reuse ? 6 : Options.Genetic ? 14 : Optipng(mode, Infile, false, Options.Strict || mode > 1);
-        //At the top mode, pick the filters by actually compressing candidate
-        //rows instead of taking optipng's heuristic answer. Measured over the
-        //192-file corpus, -9 sat off its own effort curve: the heuristic's
-        //filter choices cost more than mode 9's extra zopfli iterations were
-        //buying back. Below -9 this does not pay -- forcing it at -3 costs 2.8x
-        //the time for a result that simply running -7 beats on both axes.
-        //optipng still runs: its colour-type and bit-depth reductions are
-        //wanted, only its filter suggestion is overridden.
-        //...but only on files big enough for it to pay. Measured per file over
-        //a 150-file corpus, the override is a few large wins against many small
-        //losses, and which side dominates is a function of size: under 50KB it
-        //costs 11900 bytes over 39 files, from 50-150KB it is a wash (-412),
-        //and above 150KB it returns -17972 over 47. Gating it at 50KB keeps the
-        //win where it exists and stops paying for it where it does not -- and
-        //small files are exactly where -9 was landing BEHIND -8, which is not a
-        //trade-off but an inverted ladder.
-        if (mode >= 9 && filter != -1 && !Options.Reuse && !Options.Genetic
-            && filesize(Infile) >= 50000){
-            filter = 5;
-        }
+        /* optipng is asked at level 3 whatever mode we are in, because above
+           that it answers worse. It runs two trial compressions -- unfiltered
+           against filtered -- and returns a filter only if the filtered one
+           wins; the level sets the compression used for those trials, applies a
+           1.015 bias towards filtering above level 4, and decides WHICH filter
+           constant comes back (5 at level 3, 11 above it, 8 at level 2).
+
+           The decision itself turns out to be identical at every level -- asking
+           at 3 and mapping the answer back to 11 reproduces the old output byte
+           for byte. What differs is only the constant, and 5 beats 11 at every
+           mode from 4 up, by 4000-4800 bytes over a 2.7MB corpus, while also
+           running FASTER at 4-7.
+
+           This also removes the reason for the old 50KB gate at -9 (c3765ef).
+           That gate existed because forcing filter 5 lost on small files -- but
+           that was measured against the LEVEL-9 decision. Under level 3's
+           decision filter 5 wins on small files too, so -9 takes it everywhere
+           and is 4673 bytes smaller over 150 files than the gated version, and
+           finally lands below -8 instead of above it. */
+        filter = Options.Reuse ? 6 : Options.Genetic ? 14
+               : Optipng(mode > 3 ? 3 : mode, Infile, false, Options.Strict || mode > 1);
+
     }
 
     if (filter == -1){
