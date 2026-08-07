@@ -1138,9 +1138,41 @@ static void OrientPixels(const unsigned char* in, unsigned w, unsigned h, unsign
    them but not to pick between the close ones -- on a sample it found the
    smallest outright only 2 times in 8. So it is used to shortlist, and the
    caller encodes the shortlist for real. */
-static size_t OrientProxy(const unsigned char* p, unsigned w, unsigned h, unsigned pb) {
+/* One copy of the per-byte filter math; the scorer and the applier in
+   OrientProxy both call it, so they cannot drift apart. */
+static inline unsigned char OrientFilterByte(unsigned char type, unsigned char x,
+                                             unsigned a, unsigned b, unsigned c) {
+  switch (type) {
+    case 1: return (unsigned char)(x - a);
+    case 2: return (unsigned char)(x - b);
+    case 3: return (unsigned char)(x - ((a + b) >> 1));
+    case 4: {
+      int q = (int)a + (int)b - (int)c;
+      int pa = q > (int)a ? q - (int)a : (int)a - q;
+      int pb2 = q > (int)b ? q - (int)b : (int)b - q;
+      int pc = q > (int)c ? q - (int)c : (int)c - q;
+      return (unsigned char)(x - ((pa <= pb2 && pa <= pc) ? a : (pb2 <= pc ? b : c)));
+    }
+    default: return x;
+  }
+}
+
+/* Scratch reused across the eight orientations of one image: a level-9
+   compressor is not cheap to build, and the buffer capacities only depend on
+   the pixel count, which orientation cannot change. */
+struct OrientScratch {
+  struct libdeflate_compressor* c;
+  std::vector<unsigned char> filtered;
+  std::vector<unsigned char> packed;
+  OrientScratch() : c(libdeflate_alloc_compressor(9)) {}
+  ~OrientScratch() { if (c) libdeflate_free_compressor(c); }
+};
+
+static size_t OrientProxy(const unsigned char* p, unsigned w, unsigned h, unsigned pb,
+                          OrientScratch& sc) {
   size_t linebytes = (size_t)w * pb;
-  std::vector<unsigned char> filtered((linebytes + 1) * h);
+  std::vector<unsigned char>& filtered = sc.filtered;
+  filtered.resize((linebytes + 1) * h);
   const unsigned char* prev = 0;
   for (unsigned r = 0; r < h; r++) {
     const unsigned char* line = p + (size_t)r * linebytes;
@@ -1153,22 +1185,7 @@ static size_t OrientProxy(const unsigned char* p, unsigned w, unsigned h, unsign
         unsigned a = k >= pb ? line[k - pb] : 0;
         unsigned b = prev ? prev[k] : 0;
         unsigned c = (prev && k >= pb) ? prev[k - pb] : 0;
-        int v;
-        switch (type) {
-          case 1: v = line[k] - a; break;
-          case 2: v = line[k] - b; break;
-          case 3: v = line[k] - (int)((a + b) >> 1); break;
-          case 4: {
-            int q = (int)a + (int)b - (int)c;
-            int pa = q > (int)a ? q - (int)a : (int)a - q;
-            int pb2 = q > (int)b ? q - (int)b : (int)b - q;
-            int pc = q > (int)c ? q - (int)c : (int)c - q;
-            v = line[k] - (int)((pa <= pb2 && pa <= pc) ? a : (pb2 <= pc ? b : c));
-            break;
-          }
-          default: v = line[k];
-        }
-        unsigned char u = (unsigned char)v;
+        unsigned char u = OrientFilterByte(type, line[k], a, b, c);
         sum += u < 128 ? u : 256u - u;
       }
       if (sum < bestsum) { bestsum = sum; best = type; }
@@ -1178,90 +1195,118 @@ static size_t OrientProxy(const unsigned char* p, unsigned w, unsigned h, unsign
       unsigned a = k >= pb ? line[k - pb] : 0;
       unsigned b = prev ? prev[k] : 0;
       unsigned c = (prev && k >= pb) ? prev[k - pb] : 0;
-      int v;
-      switch (best) {
-        case 1: v = line[k] - a; break;
-        case 2: v = line[k] - b; break;
-        case 3: v = line[k] - (int)((a + b) >> 1); break;
-        case 4: {
-          int q = (int)a + (int)b - (int)c;
-          int pa = q > (int)a ? q - (int)a : (int)a - q;
-          int pb2 = q > (int)b ? q - (int)b : (int)b - q;
-          int pc = q > (int)c ? q - (int)c : (int)c - q;
-          v = line[k] - (int)((pa <= pb2 && pa <= pc) ? a : (pb2 <= pc ? b : c));
-          break;
-        }
-        default: v = line[k];
-      }
-      out[1 + k] = (unsigned char)v;
+      out[1 + k] = OrientFilterByte(best, line[k], a, b, c);
     }
     prev = line;
   }
-  struct libdeflate_compressor* c = libdeflate_alloc_compressor(9);
-  if (!c) return filtered.size();
-  size_t bound = libdeflate_deflate_compress_bound(c, filtered.size());
-  std::vector<unsigned char> packed(bound);
-  size_t n = libdeflate_deflate_compress(c, &filtered[0], filtered.size(), &packed[0], packed.size());
-  libdeflate_free_compressor(c);
+  if (!sc.c) return filtered.size();
+  size_t bound = libdeflate_deflate_compress_bound(sc.c, filtered.size());
+  if (sc.packed.size() < bound) sc.packed.resize(bound);
+  size_t n = libdeflate_deflate_compress(sc.c, &filtered[0], filtered.size(), &sc.packed[0], sc.packed.size());
   return n ? n : filtered.size();
 }
 
-/* Writes `Infile` turned by transform `t`, tagged so it still displays the
-   same way. Used to try an orientation; the caller keeps whichever came out
-   smallest after the ordinary optimizer has run over each. */
-int PNGWriteOriented(const char* Infile, const char* Outfile, unsigned t, unsigned* final_tag) {
+/* Everything the orientation trials share, decoded and scanned once: the
+   raw file, its chunk list, the pixels, and where (and whether) an eXIf
+   Orientation can be written. One image is decoded once however many
+   candidates are tried, where the first version of this feature re-loaded and
+   re-decoded the input for every one. */
+struct PNGOrientCtx {
   std::vector<unsigned char> png;
-  if (lodepng::load_file(png, Infile)) return -1;
   std::vector<std::string> names[3];
   std::vector<std::vector<unsigned char> > chunks[3];
-  if (lodepng::getChunks(names, chunks, png)) return -1;
+  unsigned w, h, bd, pb;
+  unsigned char* img;
+  unsigned existing;
+  bool have_exif;
+  int exif_loc;
+  size_t exif_idx, value_off;
+  PNGOrientCtx() : img(0) {}
+  ~PNGOrientCtx() { free(img); }
+};
 
-  /* Settle the tag before doing any expensive work. The file may already
-     carry an orientation O -- it displays as O(P) -- and storing t(P) means
-     the new tag must be O composed with inv(t), not inv(t) alone, or the
-     input's own turn is silently discarded. A file whose eXIf exists but
-     holds no writable Orientation entry cannot take a non-identity tag
-     without rewriting its TIFF directory, and appending a second eXIf chunk
-     is invalid PNG, so those files only accept candidates that need no tag. */
-  unsigned existing = 1;
-  bool have_exif = false;
-  int exif_loc = -1;
-  size_t exif_idx = 0, value_off = 0;
-  for (int loc = 0; loc < 3 && exif_loc < 0; loc++) {
-    for (size_t i = 0; i < chunks[loc].size(); i++) {
-      std::vector<unsigned char>& c = chunks[loc][i];
-      if (c.size() < 12 || !lodepng_chunk_type_equals(&c[0], "eXIf")) continue;
-      have_exif = true;
-      size_t off;
-      unsigned v = ExifOrientation(&c[8], c.size() - 12, &off);
-      if (v) { existing = v; exif_loc = loc; exif_idx = i; value_off = off; break; }
+void PNGOrientClose(PNGOrientCtx* ctx) { delete ctx; }
+
+PNGOrientCtx* PNGOrientOpen(const char* Infile, unsigned* order) {
+  PNGOrientCtx* ctx = new PNGOrientCtx();
+  if (lodepng::load_file(ctx->png, Infile)) { delete ctx; return 0; }
+  if (lodepng::getChunks(ctx->names, ctx->chunks, ctx->png)) { delete ctx; return 0; }
+
+  /* Animated PNGs reorient frame by frame or not at all; acTL rides ahead of
+     the image, so the chunk list already answers this. */
+  for (int loc = 0; loc < 3; loc++) {
+    for (size_t i = 0; i < ctx->chunks[loc].size(); i++) {
+      std::vector<unsigned char>& c = ctx->chunks[loc][i];
+      if (c.size() >= 12 && lodepng_chunk_type_equals(&c[0], "acTL")) { delete ctx; return 0; }
     }
   }
-  unsigned tag = OrientCompose(existing, OrientInverse(t));
-  if (have_exif && exif_loc < 0 && tag != 1) return 1;
-  if (final_tag) *final_tag = tag;
 
-  unsigned w, h;
   lodepng::State inspect;
-  if (lodepng_inspect(&w, &h, &inspect, &png[0], png.size())) return -1;
-  unsigned bd = inspect.info_png.color.bitdepth == 16 ? 16 : 8;
-  unsigned pb = bd == 16 ? 8 : 4;
+  if (lodepng_inspect(&ctx->w, &ctx->h, &inspect, &ctx->png[0], ctx->png.size())) { delete ctx; return 0; }
+  ctx->bd = inspect.info_png.color.bitdepth == 16 ? 16 : 8;
+  ctx->pb = ctx->bd == 16 ? 8 : 4;
 
-  unsigned char* img = 0;
   size_t imgsize = 0;
   unsigned gw, gh;
-  if (lodepng::decode(&img, imgsize, gw, gh, &png[0], png.size(), LCT_RGBA, bd)) return -1;
+  if (lodepng::decode(&ctx->img, imgsize, gw, gh, &ctx->png[0], ctx->png.size(), LCT_RGBA, ctx->bd)) {
+    delete ctx; return 0;
+  }
+
+  /* Where the tag will go. A file whose eXIf exists but holds no writable
+     Orientation entry cannot take a non-identity tag without rewriting its
+     TIFF directory, and a second eXIf chunk is invalid PNG; PNGWriteOriented
+     refuses those candidates using what is recorded here. */
+  ctx->existing = 1;
+  ctx->have_exif = false;
+  ctx->exif_loc = -1;
+  ctx->exif_idx = 0;
+  ctx->value_off = 0;
+  for (int loc = 0; loc < 3 && ctx->exif_loc < 0; loc++) {
+    for (size_t i = 0; i < ctx->chunks[loc].size(); i++) {
+      std::vector<unsigned char>& c = ctx->chunks[loc][i];
+      if (c.size() < 12 || !lodepng_chunk_type_equals(&c[0], "eXIf")) continue;
+      ctx->have_exif = true;
+      size_t off;
+      unsigned v = ExifOrientation(&c[8], c.size() - 12, &off);
+      if (v) { ctx->existing = v; ctx->exif_loc = loc; ctx->exif_idx = (size_t)i; ctx->value_off = off; break; }
+    }
+  }
+
+  /* Rank the eight ways up, cheapest-looking first. */
+  size_t score[9];
+  std::vector<unsigned char> buf;
+  OrientScratch sc;
+  for (unsigned t = 1; t <= 8; t++) {
+    unsigned nw, nh;
+    OrientPixels(ctx->img, ctx->w, ctx->h, ctx->pb, t, &buf, &nw, &nh);
+    score[t] = OrientProxy(&buf[0], nw, nh, ctx->pb, sc);
+  }
+  for (unsigned i = 0; i < 8; i++) order[i] = i + 1;
+  for (unsigned i = 1; i < 8; i++) {
+    for (unsigned j = i; j && score[order[j]] < score[order[j - 1]]; j--) {
+      unsigned tmp = order[j]; order[j] = order[j - 1]; order[j - 1] = tmp;
+    }
+  }
+  return ctx;
+}
+
+/* Writes the context's image turned by transform `t`, tagged so it still
+   displays the same way. The caller keeps whichever candidate came out
+   smallest after the ordinary optimizer has run over each. */
+int PNGWriteOriented(PNGOrientCtx* ctx, const char* Outfile, unsigned t, unsigned* final_tag) {
+  unsigned tag = OrientCompose(ctx->existing, OrientInverse(t));
+  if (ctx->have_exif && ctx->exif_loc < 0 && tag != 1) return 1;
+  if (final_tag) *final_tag = tag;
 
   std::vector<unsigned char> out;
   unsigned nw, nh;
-  OrientPixels(img, w, h, pb, t, &out, &nw, &nh);
-  free(img);
+  OrientPixels(ctx->img, ctx->w, ctx->h, ctx->pb, t, &out, &nw, &nh);
 
   lodepng::State st;
   st.encoder.zlibsettings.custom_deflate = FastDeflate;
   st.encoder.auto_convert = 1;
   st.encoder.quiet = 1;
-  st.info_raw.bitdepth = bd;
+  st.info_raw.bitdepth = ctx->bd;
   st.div = 3;
   LodePNGPaletteSettings pal;
   pal.order = LPOS_NONE;
@@ -1272,10 +1317,15 @@ int PNGWriteOriented(const char* Infile, const char* Outfile, unsigned t, unsign
   lodepng_color_mode_cleanup(&st.out_mode);
   if (error) return -1;
 
-  if (exif_loc >= 0) {
-    std::vector<unsigned char>& ex = chunks[exif_loc][exif_idx];
+  /* The trials mutate the metadata (the tag, and pHYs under a quarter turn),
+     so each works on its own copy of the shared chunk list. */
+  std::vector<std::vector<unsigned char> > chunks[3];
+  for (int loc = 0; loc < 3; loc++) chunks[loc] = ctx->chunks[loc];
+
+  if (ctx->exif_loc >= 0) {
+    std::vector<unsigned char>& ex = chunks[ctx->exif_loc][ctx->exif_idx];
     std::vector<unsigned char> exdata(ex.begin() + 8, ex.end() - 4);
-    WriteExifValue(exdata, value_off, tag);
+    WriteExifValue(exdata, ctx->value_off, tag);
     BuildChunk(ex, "eXIf", exdata);
   } else if (tag != 1) {
     std::vector<unsigned char> ex;
@@ -1283,8 +1333,9 @@ int PNGWriteOriented(const char* Infile, const char* Outfile, unsigned t, unsign
     chunks[0].push_back(ex);
   }
 
-  bool swap, fx, fy;
-  OrientMap(t, &swap, &fx, &fy);
+  bool swap, flip_x, flip_y;
+  OrientMap(t, &swap, &flip_x, &flip_y);
+  /* A quarter turn exchanges the physical axes along with the pixels. */
   if (swap) {
     for (int loc = 0; loc < 3; loc++) {
       for (size_t i = 0; i < chunks[loc].size(); i++) {
@@ -1336,35 +1387,6 @@ int PNGSetOrientation(const char* Infile, unsigned tag) {
   return lodepng::save_file(png, Infile) ? -1 : 0;
 }
 
-/* Orders the eight orientations cheapest-looking first. */
-int PNGRankOrientations(const char* Infile, unsigned* order) {
-  std::vector<unsigned char> png;
-  if (lodepng::load_file(png, Infile)) return -1;
-  unsigned w, h;
-  lodepng::State inspect;
-  if (lodepng_inspect(&w, &h, &inspect, &png[0], png.size())) return -1;
-  unsigned bd = inspect.info_png.color.bitdepth == 16 ? 16 : 8;
-  unsigned pb = bd == 16 ? 8 : 4;
-  unsigned char* img = 0;
-  size_t imgsize = 0;
-  unsigned gw, gh;
-  if (lodepng::decode(&img, imgsize, gw, gh, &png[0], png.size(), LCT_RGBA, bd)) { free(img); return -1; }
-  size_t score[9];
-  std::vector<unsigned char> buf;
-  for (unsigned t = 1; t <= 8; t++) {
-    unsigned nw, nh;
-    OrientPixels(img, w, h, pb, t, &buf, &nw, &nh);
-    score[t] = OrientProxy(&buf[0], nw, nh, pb);
-  }
-  free(img);
-  for (unsigned i = 0; i < 8; i++) order[i] = i + 1;
-  for (unsigned i = 1; i < 8; i++) {
-    for (unsigned j = i; j && score[order[j]] < score[order[j - 1]]; j--) {
-      unsigned tmp = order[j]; order[j] = order[j - 1]; order[j - 1] = tmp;
-    }
-  }
-  return 0;
-}
 
 /* Rewrites the file with its pixels turned to match the eXIf orientation and
    the tag reset to 1. Returns 0 if it rotated, 1 if there was nothing to do,

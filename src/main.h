@@ -59,8 +59,12 @@ struct ECTOptions{
 int PNGAutorotate(const char* Infile);
 /* Writes Infile turned by transform t, tagged so it still displays the same
    way, and orders the eight transforms cheapest-looking first. */
-int PNGWriteOriented(const char* Infile, const char* Outfile, unsigned t, unsigned* final_tag);
-int PNGRankOrientations(const char* Infile, unsigned* order);
+struct PNGOrientCtx;
+/* Loads, decodes and ranks once; NULL for files the feature must leave alone
+   (animated, undecodable, unreadable). */
+PNGOrientCtx* PNGOrientOpen(const char* Infile, unsigned* order);
+int PNGWriteOriented(PNGOrientCtx* ctx, const char* Outfile, unsigned t, unsigned* final_tag);
+void PNGOrientClose(PNGOrientCtx* ctx);
 /* Puts the orientation back on a file -strip has just cleaned. */
 int PNGSetOrientation(const char* Infile, unsigned tag);
 int Optipng(unsigned level, const char * Infile, bool force_no_palette, unsigned clean_alpha);

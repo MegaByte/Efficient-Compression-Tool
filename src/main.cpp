@@ -459,21 +459,29 @@ static unsigned char OptimizePNGOnce(const char * Infile, const ECTOptions& Opti
 static unsigned char OptimizePNG(const char * Infile, const ECTOptions& Options){
     /* A signed file must not be rewritten: OptimizePNGOnce refuses on its own,
        but the orientation candidates are re-encodes made before it gets a say. */
-    if (!Options.TryOrientations || ECTIsAnimatedPNG(Infile)
-        || (!Options.strip && HasDigitalSignature(Infile))) {
+    if (!Options.TryOrientations || (!Options.strip && HasDigitalSignature(Infile))) {
         return OptimizePNGOnce(Infile, Options);
     }
     unsigned order[8];
-    if (PNGRankOrientations(Infile, order)) {
+    /* One load, decode and ranking for however many candidates get tried;
+       animated and undecodable files come back NULL and take the plain path. */
+    PNGOrientCtx* octx = PNGOrientOpen(Infile, order);
+    if (!octx) {
         return OptimizePNGOnce(Infile, Options);
     }
     unsigned tries = Options.TryOrientations > 8 ? 8 : Options.TryOrientations;
     std::string cand = std::string(Infile) + ".orient";
     std::string best = std::string(Infile) + ".orientbest";
     long long bestsize = -1;
-    for (unsigned i = 0; i < tries; i++) {
+    unsigned attempted = 0;
+    for (unsigned i = 0; i < 8 && attempted < tries; i++) {
+        /* The identity candidate IS the plain run below; encoding it here paid
+           a full optimize for a byte-identical answer. Skipping it hands its
+           slot to the next-ranked real transform. */
+        if (order[i] == 1) continue;
+        attempted++;
         unsigned ftag = 1;
-        if (PNGWriteOriented(Infile, cand.c_str(), order[i], &ftag)) {remove(cand.c_str()); continue;}
+        if (PNGWriteOriented(octx, cand.c_str(), order[i], &ftag)) {remove(cand.c_str()); continue;}
         if (OptimizePNGOnce(cand.c_str(), Options)) {remove(cand.c_str()); continue;}
         //-strip takes the eXIf chunk with the rest of the metadata, but the
         //orientation is not metadata here -- it is what makes these pixels mean
@@ -482,13 +490,14 @@ static unsigned char OptimizePNG(const char * Infile, const ECTOptions& Options)
         if (Options.strip && PNGSetOrientation(cand.c_str(), ftag) < 0) {remove(cand.c_str()); continue;}
         long long sz = filesize(cand.c_str());
         if (sz > 0 && (bestsize < 0 || sz < bestsize)) {
-            remove(best.c_str());
+            if (bestsize >= 0) remove(best.c_str());
             if (rename(cand.c_str(), best.c_str())) {remove(cand.c_str()); continue;}
             bestsize = sz;
         } else {
             remove(cand.c_str());
         }
     }
+    PNGOrientClose(octx);
     //Only worth it if it beat leaving the picture the way up it already is,
     //which is the ordinary optimization of the file in place.
     unsigned char rc = OptimizePNGOnce(Infile, Options);
@@ -496,7 +505,7 @@ static unsigned char OptimizePNG(const char * Infile, const ECTOptions& Options)
     if (bestsize > 0 && plain > 0 && bestsize < plain) {
         if (!RenameAndReplace(best.c_str(), Infile)) {return 0;}
     }
-    remove(best.c_str());
+    if (bestsize >= 0) remove(best.c_str());
     return rc;
 }
 
