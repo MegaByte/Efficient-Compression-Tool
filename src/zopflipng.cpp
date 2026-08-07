@@ -107,13 +107,10 @@ ZopfliPNGOptions::ZopfliPNGOptions()
 {
 }
 
-/* Low rungs of the effort ladder: RACE libdeflate-12 against zopfli's stream and keep the
-   smaller. At -2/-3/-4 zopfli runs only a few squeeze iterations, and libdeflate-12's
-   near-optimal single pass beats it on ~half the images; keeping the min is a strict
-   improvement (never worse) worth ~0.6% over this corpus, and libdeflate is fast so the extra
-   pass is cheap. Above mode 4 zopfli's iterations win outright, so the race stops there.
-   ECT_LDMAX sets the top mode that races libdeflate (0 disables, which is now the
-   default; set it to 4 to restore the old behaviour).
+/* Race libdeflate-12 against zopfli's stream at the low modes and keep the smaller --
+   OFF BY DEFAULT; ECT_LDMAX=4 restores it. When it ran it was worth 0.34-0.40% at
+   -2/-3/-4 (libdeflate-12's near-optimal pass beats a few squeeze iterations on about
+   half of images; above mode 4 zopfli wins outright).
 
    DEFAULTED OFF because of what it costs, which the original measurement did not
    weigh: it runs from the deflate callback, so it fires once per filter TRIAL,
@@ -635,14 +632,14 @@ unsigned ECTEncodeAPNGFrame(const unsigned char* raw, size_t rawsize, unsigned w
   ZopfliOptions dummyoptions;
   ZopfliInitOptions(&dummyoptions, p.Mode, 0, 0, p.iterations, p.stagnations, p.ultra);
   /* Priced against 2 rows of committed output only where that pays. Scoring by
-     deflate is the expensive filter path, and it is reached by exactly two
-     configurations: -3, whose optipng level suggests brute force, and -9, which
-     overrides to it on files over 50KB. At -9 the context is worth 7386 bytes
-     (0.27%) for 3% more time and stays on. At -3 it was costing 1.5s of a 7s
-     run -- more than a third of everything that mode was still spending over
-     origin/master -- to find 917 bytes, so it scores the row alone there.
-     Every other mode uses a strategy that never deflates a candidate, and is
-     byte-identical either way. */
+     deflate (brute force, strategy 5) is the expensive filter path; since the
+     optipng level-3 change it is what the default path runs at every mode from
+     3 up whenever optipng's filtered trial wins. At -8/-9 the context is worth
+     0.27% for ~3% more time and stays on. At -3 it was costing 1.5s of a 7s
+     run to find 917 bytes, so below -8 the row is scored alone. Strategies
+     that never deflate a candidate are byte-identical either way.
+     KNOWN GAP: this gate keys on mode only, so the brute-force trial inside
+     --allfilters and APNG's raced trial at -7 also lose the context. */
   state.encoder.ctxrows = (p.Mode % 10000) >= 8 ? 2 : 0;
   state.encoder.filter_style = dummyoptions.filter_style;
   state.encoder.text_compression = 0;
@@ -1071,10 +1068,6 @@ static void OrientMap(unsigned o, bool* swap, bool* flip_x, bool* flip_y) {
   *flip_y = kFlipY[o];
 }
 
-/* Rewrites the file with its pixels turned to match the eXIf orientation and
-   the tag reset to 1. Returns 0 if it rotated, 1 if there was nothing to do,
-   -1 on error. The ordinary optimizer runs afterwards, so this only has to be
-   correct, not small. */
 /* The transform that undoes each orientation. Storing the image turned by t
    and tagging it inv(t) makes a viewer turn it back, so what it displays is
    what it displayed before. The reflections are their own inverse; the two
@@ -1341,6 +1334,10 @@ int PNGRankOrientations(const char* Infile, unsigned* order) {
   return 0;
 }
 
+/* Rewrites the file with its pixels turned to match the eXIf orientation and
+   the tag reset to 1. Returns 0 if it rotated, 1 if there was nothing to do,
+   -1 on error. The ordinary optimizer runs afterwards, so this only has to be
+   correct, not small. */
 int PNGAutorotate(const char* Infile) {
   std::vector<unsigned char> png;
   if (lodepng::load_file(png, Infile)) return -1;

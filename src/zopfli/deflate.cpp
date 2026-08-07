@@ -2023,11 +2023,18 @@ static void MergeAndEmitBlocks(const ZopfliOptions* options, int final,
      small ones land in it, and the ladder keeps this to a few dozen exact cost
      evaluations per boundary instead of one per token.
 
-     Modes 8-9 only, for the same reason as the passes below: a few dozen exact
-     block costings per boundary is a Huffman build each, and at -3 that is 1.1s
-     -- 13% of the runtime -- to find 686 bytes. Merging, by contrast, is
-     effectively free (0.02s) and stays on everywhere. */
-  for (size_t pass = 0; pass < 2 && options->searchext >= 2; pass++){
+     A few dozen exact block costings per boundary is a Huffman build each:
+     1.1s at -3 to find 686 bytes, hence the `postparse` gate. */
+  /* The slide and every pass after it run at -8/-9 only (searchext >= 2).
+     Measured at -3 they cost 12-13%% of the runtime for ~0.03%% of size -- there
+     is no long zopfli search to hide behind at the low modes. At -8/-9 they are
+     what puts those modes ahead of origin on both axes. Merging above is exempt:
+     0.02s, effectively free.
+     KNOWN GAP: gzip/zip shares this table, where the passes cost one pass per
+     FILE, not per trial; keying on isPNG there is measured-but-unshipped. */
+  const unsigned char postparse = options->searchext >= 2;
+
+  for (size_t pass = 0; pass < 2 && postparse; pass++){
     unsigned char moved = 0;
     for (size_t i = 0; i + 1 < nblocks; i++){
       /* Moving a boundary means recomputing where it falls in the INPUT, which
@@ -2131,12 +2138,8 @@ static void MergeAndEmitBlocks(const ZopfliOptions* options, int final,
      changing tokens changes that code, so the result is priced exactly and
      rolled back unless it really is smaller.
 
-     Modes 8-9 only, and so are the re-split and joint passes below. Measured at
-     -3 the three of them together cost 1.6s to find 280 bytes over a 2.7MB
-     corpus -- 0.01% for 12% of the runtime -- because at low modes there is no
-     long zopfli search for them to hide behind. At -8/-9 the same passes are
-     what puts those modes ahead of origin/master on BOTH size and time. */
-  for (size_t i = 0; i < nblocks && options->searchext >= 2; i++){
+     Gated by `postparse` above, like every pass from the slide down. */
+  for (size_t i = 0; i < nblocks && postparse; i++){
     if (stores[i].symbols || stores[i].size < 2) continue;
     for (unsigned round = 0; round < 3; round++){
       unsigned ll_lengths[288], d_lengths[32];
@@ -2192,7 +2195,7 @@ static void MergeAndEmitBlocks(const ZopfliOptions* options, int final,
     }
   }
 
-  /* Re-SPLIT (modes 8-9 only; see the note on the repartition loop above).
+  /* Re-SPLIT (gated by `postparse`).
      Everything above only ever removes a boundary (merging) or moves
      one (sliding); nothing can add one. The split points came from a cheap lazy
      parse, so where the optimal parse would have wanted a boundary that the
@@ -2208,7 +2211,7 @@ static void MergeAndEmitBlocks(const ZopfliOptions* options, int final,
   std::vector<int> fbtypes(btypes, btypes + nblocks);
   std::vector<double> fcost(cost, cost + nblocks);
 
-  for (unsigned pass = 0; pass < 3 && options->searchext >= 2; pass++){
+  for (unsigned pass = 0; pass < 3 && postparse; pass++){
     unsigned char split_any = 0;
     for (size_t i = 0; i < fstores.size(); i++){
       size_t n = fstores[i].size;
@@ -2304,7 +2307,7 @@ static void MergeAndEmitBlocks(const ZopfliOptions* options, int final,
      pays in the header, which no per-token cost can express, so the search is
      re-run with that symbol priced out and the result kept only if the block
      really does come out shorter. */
-  for (size_t i = 0; i < fstores.size() && options->searchext >= 2; i++){
+  for (size_t i = 0; i < fstores.size() && postparse; i++){
     if (fstores[i].symbols || fstores[i].size < 2) continue;
     size_t bspan = (i + 1 < fstart.size() ? fstart[i + 1] : inend) - fstart[i];
 
