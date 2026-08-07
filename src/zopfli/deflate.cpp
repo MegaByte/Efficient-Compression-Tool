@@ -2030,9 +2030,10 @@ static void MergeAndEmitBlocks(const ZopfliOptions* options, int final,
      is no long zopfli search to hide behind at the low modes. At -8/-9 they are
      what puts those modes ahead of origin on both axes. Merging above is exempt:
      0.02s, effectively free.
-     KNOWN GAP: gzip/zip shares this table, where the passes cost one pass per
-     FILE, not per trial; keying on isPNG there is measured-but-unshipped. */
-  const unsigned char postparse = options->searchext >= 2;
+     gzip/zip streams keep the passes at every mode: there the whole file is
+     deflated exactly once, so the per-trial cost argument never applied, and
+     gating them off was a plain ratio loss. */
+  const unsigned char postparse = options->searchext >= 2 || !options->isPNG;
 
   for (size_t pass = 0; pass < 2 && postparse; pass++){
     unsigned char moved = 0;

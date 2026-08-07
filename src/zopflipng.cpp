@@ -803,6 +803,9 @@ static unsigned TryOptimize(unsigned char* image, size_t imagesize, unsigned w, 
     s8.encoder.filter_strategy = state.encoder.filter_strategy;
     s8.encoder.predefined_filters = state.encoder.predefined_filters;
     s8.encoder.zlibsettings = state.encoder.zlibsettings;
+    /* Same scoring rules as the candidate it competes with, or the sub-byte
+       vs 8-bit comparison is between inconsistently filtered encodes. */
+    s8.encoder.ctxrows = state.encoder.ctxrows;
     s8.div = state.div;
     LodePNGPaletteSettings p8;
     p8.order = LPOS_NONE;
