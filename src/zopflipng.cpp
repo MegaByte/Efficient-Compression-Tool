@@ -107,52 +107,6 @@ ZopfliPNGOptions::ZopfliPNGOptions()
 {
 }
 
-/* Race libdeflate-12 against zopfli's stream at the low modes and keep the smaller --
-   OFF BY DEFAULT; ECT_LDMAX=4 restores it. When it ran it was worth 0.34-0.40% at
-   -2/-3/-4 (libdeflate-12's near-optimal pass beats a few squeeze iterations on about
-   half of images; above mode 4 zopfli wins outright).
-
-   DEFAULTED OFF because of what it costs, which the original measurement did not
-   weigh: it runs from the deflate callback, so it fires once per filter TRIAL,
-   and against origin/master it was roughly DOUBLING the runtime of the fast
-   modes -- -2 9.3s vs 4.8s, -3 12.5s vs 8.0s, -4 12.4s vs 8.0s -- to find
-   0.34-0.40%. Those modes exist to be fast. It cannot be made cheap either:
-   libdeflate only beats zopfli's stream at its top levels, and at levels 6, 8
-   and 9 the race returns EXACTLY the race-off size, i.e. it never once wins.
-
-   This used to be skipped whenever the caller asked for more effort explicitly -- --extreme,
-   or an --iterations override -- on the reasoning that they had already paid for a better
-   answer. They had not. Both flags steer zopfli: --extreme perturbs where its search lands
-   and --iterations sets how long it runs, and neither recovers what libdeflate wins at these
-   rungs. Skipping the race made both come out BIGGER than passing nothing at all: --extreme=4
-   by 0.32% over 25 still images (one of them by 5427 bytes) and 0.01% over the APNG corpus,
-   and --iterations=1 by 22480 bytes over the same stills. Racing keeps the smaller of the
-   two, so it cannot cost anything to run whatever else was asked for.
-   Returns the length of whatever now sits in zbuf. */
-static size_t RaceLibdeflateLow(const ZopfliPNGOptions* png_options, const unsigned char* in,
-                                size_t insize, unsigned char* zbuf, size_t zsize) {
-  unsigned emode = png_options->Mode % 10000;
-  if (emode > 9) emode = 9;
-  static int ldmax = -2;
-  if (ldmax == -2) { const char* e = getenv("ECT_LDMAX"); ldmax = e ? atoi(e) : 0; }
-  if ((int)emode < 2 || (int)emode > ldmax) return zsize;
-  /* Reused per thread. This runs from the deflate callback, so it fires once
-     per filter TRIAL, not once per image, and a level-12 compressor is not
-     cheap to build -- allocating one each time was most of what the race cost
-     at the low modes. Same pattern as GetChunkDecompressor below. */
-  static thread_local struct libdeflate_compressor* c = nullptr;
-  if (!c) c = libdeflate_alloc_compressor(12);
-  if (!c) return zsize;
-  size_t result = zsize;
-  size_t bound = libdeflate_deflate_compress_bound(c, insize);
-  unsigned char* ld = (unsigned char*)malloc(bound);
-  if (ld) {
-    size_t n = libdeflate_deflate_compress(c, in, insize, ld, bound);
-    if (n && n < zsize) { memcpy(zbuf, ld, n); result = n; }
-    free(ld);
-  }
-  return result;
-}
 
 // Deflate compressor passed as function pointer to LodePNG to have it use Zopfli
 // as its compression backend.
@@ -243,7 +197,6 @@ static unsigned CustomPNGDeflate(unsigned char** out, size_t* outsize, const uns
     /* The raced parses are candidates like any other, so the low-rung
        libdeflate candidate is raced against the winner rather than skipped. */
     *out = outs[best];
-    *outsize = RaceLibdeflateLow(png_options, in, insize, outs[best], sizes[best]);
     return 0;
   }
 #endif
@@ -251,7 +204,6 @@ static unsigned CustomPNGDeflate(unsigned char** out, size_t* outsize, const uns
   unsigned char bp = 0;
   size_t base = *outsize;
   ZopfliDeflate(&options, 1, in, insize, &bp, out, outsize);
-  *outsize = base + RaceLibdeflateLow(png_options, in, insize, (*out) + base, *outsize - base);
   return 0;
 }
 
@@ -922,6 +874,12 @@ static const size_t kMaxChunkInflate = 64u << 20;
 
 /* Reused per thread: --allfilters runs trials concurrently and each may
    recompress ancillary chunks. */
+static struct libdeflate_compressor* GetLd12Compressor() {
+  static thread_local struct libdeflate_compressor* c = nullptr;
+  if (!c) c = libdeflate_alloc_compressor(12);
+  return c;
+}
+
 static struct libdeflate_decompressor* GetChunkDecompressor() {
   static thread_local struct libdeflate_decompressor* d = nullptr;
   if (!d) {
@@ -980,6 +938,80 @@ static void BuildChunk(std::vector<unsigned char>& chunk, const char* type, cons
   chunk.push_back((c >> 16) & 255);
   chunk.push_back((c >> 8) & 255);
   chunk.push_back(c & 255);
+}
+
+/* Final-stream race, OFF by default: ECT_LDMAX=4 races libdeflate-12 against
+   the winning candidate's IDAT at modes 2..ECT_LDMAX, keeping the smaller.
+   Worth 0.37-0.40% there -- but roughly doubling those modes' time, because
+   the cost IS the level-12 compression: at the default modes there is about
+   one encode per image, so the old per-trial placement was never the expense,
+   and the fast modes stay fast by defaulting this off. This single choke point
+   replaces the RaceLibdeflateLow that used to run inside the deflate callback;
+   it needs no plumbing and races the --allfilters winner too. At -5 and up
+   zopfli wins outright (measured: libdeflate never beats it below level 10).
+   Interlaced files are left alone, and any parse or inflate surprise leaves
+   the input untouched. */
+static void RaceFinalIDAT(std::vector<unsigned char>& png, unsigned Mode) {
+  unsigned m = Mode % 10000;
+  static int ldmax = -2;
+  if (ldmax == -2) { const char* e = getenv("ECT_LDMAX"); ldmax = e ? atoi(e) : 0; }
+  if ((int)m < 2 || (int)m > ldmax) return;
+  if (png.size() < 45 || memcmp(&png[0], "\x89PNG\r\n\x1a\n", 8)) return;
+
+  size_t pos = 8;
+  unsigned w = 0, h = 0, bd = 0, ct = 0, interlace = 1;
+  std::vector<unsigned char> idat;
+  size_t first_idat = 0, idat_payload = 0;
+  while (pos + 12 <= png.size()) {
+    unsigned len = ((unsigned)png[pos] << 24) | ((unsigned)png[pos+1] << 16) | ((unsigned)png[pos+2] << 8) | png[pos+3];
+    if (pos + 12 + (size_t)len > png.size()) return;
+    const unsigned char* type = &png[pos + 4];
+    if (!memcmp(type, "IHDR", 4) && len >= 13) {
+      const unsigned char* d = &png[pos + 8];
+      w = ((unsigned)d[0] << 24) | ((unsigned)d[1] << 16) | ((unsigned)d[2] << 8) | d[3];
+      h = ((unsigned)d[4] << 24) | ((unsigned)d[5] << 16) | ((unsigned)d[6] << 8) | d[7];
+      bd = d[8]; ct = d[9]; interlace = d[12];
+    } else if (!memcmp(type, "IDAT", 4)) {
+      if (!first_idat) first_idat = pos;
+      idat.insert(idat.end(), png.begin() + pos + 8, png.begin() + pos + 8 + len);
+      idat_payload += len;
+    }
+    pos += 12 + (size_t)len;
+  }
+  if (!first_idat || interlace || !w || !h) return;
+
+  unsigned channels = ct == 2 ? 3 : ct == 4 ? 2 : ct == 6 ? 4 : 1;
+  size_t rowbits = (size_t)w * channels * bd;
+  size_t rawsize = (size_t)h * (1 + (rowbits + 7) / 8);
+
+  std::vector<unsigned char> raw(rawsize);
+  size_t got = 0;
+  if (libdeflate_zlib_decompress(GetChunkDecompressor(), &idat[0], idat.size(), &raw[0], rawsize, &got)
+      != LIBDEFLATE_SUCCESS || got != rawsize) return;
+
+  struct libdeflate_compressor* c = GetLd12Compressor();
+  if (!c) return;
+  size_t bound = libdeflate_zlib_compress_bound(c, rawsize);
+  std::vector<unsigned char> packed(bound);
+  size_t n = libdeflate_zlib_compress(c, &raw[0], rawsize, &packed[0], packed.size());
+  if (!n || n >= idat_payload) return;
+
+  /* Rebuild with a single IDAT at the position of the first: everything else
+     is carried over untouched. */
+  std::vector<unsigned char> out;
+  out.reserve(png.size() - idat_payload + n + 12);
+  out.insert(out.end(), png.begin(), png.begin() + first_idat);
+  packed.resize(n);
+  std::vector<unsigned char> chunk;
+  BuildChunk(chunk, "IDAT", packed);
+  out.insert(out.end(), chunk.begin(), chunk.end());
+  pos = first_idat;
+  while (pos + 12 <= png.size()) {
+    unsigned len = ((unsigned)png[pos] << 24) | ((unsigned)png[pos+1] << 16) | ((unsigned)png[pos+2] << 8) | png[pos+3];
+    if (memcmp(&png[pos + 4], "IDAT", 4)) out.insert(out.end(), png.begin() + pos, png.begin() + pos + 12 + (size_t)len);
+    pos += 12 + (size_t)len;
+  }
+  png.swap(out);
 }
 
 // Recompress the zlib stream at data[zlib_off..datasize) of a chunk. The bytes
@@ -1917,6 +1949,7 @@ int Zopflipng(bool strip, const char * Infile, bool strict, unsigned Mode, int f
     }
   }
   else if (ZopfliPNGOptimize(Infile, origpng, png_options, &resultpng, filter, filters, palette_filter, filter_bank, filter_index)) {return -1;}
+  RaceFinalIDAT(resultpng, png_options.Mode);
   if (resultpng.size() >= origpng.size()) {return 1;}
   /* Write to a temp file and rename over the input (as the gzip path does) so
      an interrupted write cannot destroy the original. */
@@ -2042,6 +2075,7 @@ int ZopflipngBatch(bool strip, const char * Infile, bool strict, unsigned Mode, 
   }
   std::vector<unsigned char> resultpng;
   resultpng.swap(trials[best].result);
+  RaceFinalIDAT(resultpng, Mode);
 
   /* The recompressed ancillary chunks are identical for every trial (they only
      depend on the input and the effort settings), so unlike the sequential
