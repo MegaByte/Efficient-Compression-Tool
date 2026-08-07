@@ -637,10 +637,12 @@ unsigned ECTEncodeAPNGFrame(const unsigned char* raw, size_t rawsize, unsigned w
      3 up whenever optipng's filtered trial wins. At -8/-9 the context is worth
      0.27% for ~3% more time and stays on. At -3 it was costing 1.5s of a 7s
      run to find 917 bytes, so below -8 the row is scored alone. Strategies
-     that never deflate a candidate are byte-identical either way.
-     KNOWN GAP: this gate keys on mode only, so the brute-force trial inside
-     --allfilters and APNG's raced trial at -7 also lose the context. */
-  state.encoder.ctxrows = (p.Mode % 10000) >= 8 ? 2 : 0;
+     that never deflate a candidate are byte-identical either way. (The same
+     gate was measured a strict no-op for the raced --allfilters trials, and
+     APNG's raced -7 trial keeps its context below.) */
+  /* The APNG ladder races brute force from -7, where its context is as free
+     as in the --allfilters batch. */
+  state.encoder.ctxrows = (p.Mode % 10000) >= 7 ? 2 : 0;
   state.encoder.filter_style = dummyoptions.filter_style;
   state.encoder.text_compression = 0;
   state.encoder.filter_strategy = (LodePNGFilterStrategy)filter;
@@ -684,7 +686,9 @@ static unsigned TryOptimize(unsigned char* image, size_t imagesize, unsigned w, 
 
   ZopfliOptions dummyoptions;
   ZopfliInitOptions(&dummyoptions, png_options->Mode, 0, 0, png_options->iterations, png_options->stagnations, png_options->ultra);
-  /* See the note above: 2 rows only where scoring by deflate pays. */
+  /* See the note above: 2 rows only where scoring by deflate pays. Giving the
+     raced --allfilters brute-force trial its context back was measured a strict
+     no-op at -3 and -5 (byte-identical output), so the gate stays mode-only. */
   state.encoder.ctxrows = (png_options->Mode % 10000) >= 8 ? 2 : 0;
   state.encoder.filter_style = dummyoptions.filter_style;
   state.encoder.text_compression = 0;
