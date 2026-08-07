@@ -5326,7 +5326,10 @@ unsigned decode(unsigned char** out, size_t& buffersize, unsigned& w, unsigned& 
     buffersize = lodepng_get_raw_size(w, h, &state.info_raw);
   }
   else if(*out) {
+    /* Callers own *out on success; on error it must not survive, and leaving
+       the freed pointer in place had three callers freeing it a second time. */
     free(*out);
+    *out = 0;
   }
   return error;
 }

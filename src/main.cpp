@@ -457,7 +457,10 @@ static unsigned char OptimizePNGOnce(const char * Infile, const ECTOptions& Opti
    reliably -- over a sample it found the smallest outright 2 times in 8, while
    encoding its top four recovered everything trying all eight would find. */
 static unsigned char OptimizePNG(const char * Infile, const ECTOptions& Options){
-    if (!Options.TryOrientations || ECTIsAnimatedPNG(Infile)) {
+    /* A signed file must not be rewritten: OptimizePNGOnce refuses on its own,
+       but the orientation candidates are re-encodes made before it gets a say. */
+    if (!Options.TryOrientations || ECTIsAnimatedPNG(Infile)
+        || (!Options.strip && HasDigitalSignature(Infile))) {
         return OptimizePNGOnce(Infile, Options);
     }
     unsigned order[8];
@@ -469,13 +472,14 @@ static unsigned char OptimizePNG(const char * Infile, const ECTOptions& Options)
     std::string best = std::string(Infile) + ".orientbest";
     long long bestsize = -1;
     for (unsigned i = 0; i < tries; i++) {
-        if (PNGWriteOriented(Infile, cand.c_str(), order[i])) {remove(cand.c_str()); continue;}
+        unsigned ftag = 1;
+        if (PNGWriteOriented(Infile, cand.c_str(), order[i], &ftag)) {remove(cand.c_str()); continue;}
         if (OptimizePNGOnce(cand.c_str(), Options)) {remove(cand.c_str()); continue;}
         //-strip takes the eXIf chunk with the rest of the metadata, but the
         //orientation is not metadata here -- it is what makes these pixels mean
         //the right picture -- so it goes back on its own afterwards, and is
         //counted in the size being compared.
-        if (Options.strip && PNGSetOrientation(cand.c_str(), order[i]) < 0) {remove(cand.c_str()); continue;}
+        if (Options.strip && PNGSetOrientation(cand.c_str(), ftag) < 0) {remove(cand.c_str()); continue;}
         long long sz = filesize(cand.c_str());
         if (sz > 0 && (bestsize < 0 || sz < bestsize)) {
             remove(best.c_str());

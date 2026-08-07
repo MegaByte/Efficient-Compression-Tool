@@ -59,10 +59,10 @@ struct ECTOptions{
 int PNGAutorotate(const char* Infile);
 /* Writes Infile turned by transform t, tagged so it still displays the same
    way, and orders the eight transforms cheapest-looking first. */
-int PNGWriteOriented(const char* Infile, const char* Outfile, unsigned t);
+int PNGWriteOriented(const char* Infile, const char* Outfile, unsigned t, unsigned* final_tag);
 int PNGRankOrientations(const char* Infile, unsigned* order);
 /* Puts the orientation back on a file -strip has just cleaned. */
-int PNGSetOrientation(const char* Infile, unsigned t);
+int PNGSetOrientation(const char* Infile, unsigned tag);
 int Optipng(unsigned level, const char * Infile, bool force_no_palette, unsigned clean_alpha);
 /* threads is the budget for the genetic filter search (filter 14); every other
    strategy is single threaded here and ignores it. */

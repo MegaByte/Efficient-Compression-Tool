@@ -1055,6 +1055,25 @@ static unsigned ExifOrientation(const unsigned char* p, size_t n, size_t* value_
   return 0;
 }
 
+/* Writes an inline SHORT value into a TIFF payload in whichever byte order the
+   payload declares. The one writer for every place that sets Orientation. */
+static void WriteExifValue(std::vector<unsigned char>& d, size_t off, unsigned v) {
+  d[off] = 0;
+  d[off + 1] = 0;
+  if (!memcmp(&d[0], "II", 2)) d[off] = (unsigned char)v;
+  else d[off + 1] = (unsigned char)v;
+}
+
+/* A minimal little-endian TIFF carrying nothing but Orientation. */
+static void BuildMinimalExif(std::vector<unsigned char>& ex, unsigned tag) {
+  static const unsigned char kTiff[] = {
+    'I','I', 42,0, 8,0,0,0, 1,0, 0x12,0x01, 3,0, 1,0,0,0, 0,0, 0,0, 0,0,0,0
+  };
+  std::vector<unsigned char> exdata(kTiff, kTiff + sizeof(kTiff));
+  exdata[18] = (unsigned char)tag;
+  BuildChunk(ex, "eXIf", exdata);
+}
+
 /* The eight EXIF orientations as a source-pixel lookup. `swap` means the
    output is the input transposed, so the dimensions exchange. */
 static void OrientMap(unsigned o, bool* swap, bool* flip_x, bool* flip_y) {
@@ -1075,6 +1094,24 @@ static void OrientMap(unsigned o, bool* swap, bool* flip_x, bool* flip_y) {
 static unsigned OrientInverse(unsigned t) {
   static const unsigned kInv[9] = {1, 1, 2, 3, 4, 5, 8, 7, 6};
   return t < 9 ? kInv[t] : 1;
+}
+
+/* a after b, in OrientPixels' semantics: OrientCompose(a, b) is the single
+   orientation whose transform equals applying b first and then a. Derived by
+   simulating OrientPixels on an asymmetric grid and verified to satisfy the
+   group axioms and to agree with the inverse table above. */
+static unsigned OrientCompose(unsigned a, unsigned b) {
+  static const unsigned char kC[8][8] = {
+    {1, 2, 3, 4, 5, 6, 7, 8},
+    {2, 1, 4, 3, 6, 5, 8, 7},
+    {3, 4, 1, 2, 7, 8, 5, 6},
+    {4, 3, 2, 1, 8, 7, 6, 5},
+    {5, 8, 7, 6, 1, 4, 3, 2},
+    {6, 7, 8, 5, 2, 3, 4, 1},
+    {7, 6, 5, 8, 3, 2, 1, 4},
+    {8, 5, 6, 7, 4, 1, 2, 3},
+  };
+  return (a - 1 < 8 && b - 1 < 8) ? kC[a - 1][b - 1] : 1;
 }
 
 /* Applies orientation transform `t` to an RGBA buffer. */
@@ -1172,12 +1209,37 @@ static size_t OrientProxy(const unsigned char* p, unsigned w, unsigned h, unsign
 /* Writes `Infile` turned by transform `t`, tagged so it still displays the
    same way. Used to try an orientation; the caller keeps whichever came out
    smallest after the ordinary optimizer has run over each. */
-int PNGWriteOriented(const char* Infile, const char* Outfile, unsigned t) {
+int PNGWriteOriented(const char* Infile, const char* Outfile, unsigned t, unsigned* final_tag) {
   std::vector<unsigned char> png;
   if (lodepng::load_file(png, Infile)) return -1;
   std::vector<std::string> names[3];
   std::vector<std::vector<unsigned char> > chunks[3];
   if (lodepng::getChunks(names, chunks, png)) return -1;
+
+  /* Settle the tag before doing any expensive work. The file may already
+     carry an orientation O -- it displays as O(P) -- and storing t(P) means
+     the new tag must be O composed with inv(t), not inv(t) alone, or the
+     input's own turn is silently discarded. A file whose eXIf exists but
+     holds no writable Orientation entry cannot take a non-identity tag
+     without rewriting its TIFF directory, and appending a second eXIf chunk
+     is invalid PNG, so those files only accept candidates that need no tag. */
+  unsigned existing = 1;
+  bool have_exif = false;
+  int exif_loc = -1;
+  size_t exif_idx = 0, value_off = 0;
+  for (int loc = 0; loc < 3 && exif_loc < 0; loc++) {
+    for (size_t i = 0; i < chunks[loc].size(); i++) {
+      std::vector<unsigned char>& c = chunks[loc][i];
+      if (c.size() < 12 || !lodepng_chunk_type_equals(&c[0], "eXIf")) continue;
+      have_exif = true;
+      size_t off;
+      unsigned v = ExifOrientation(&c[8], c.size() - 12, &off);
+      if (v) { existing = v; exif_loc = loc; exif_idx = i; value_off = off; break; }
+    }
+  }
+  unsigned tag = OrientCompose(existing, OrientInverse(t));
+  if (have_exif && exif_loc < 0 && tag != 1) return 1;
+  if (final_tag) *final_tag = tag;
 
   unsigned w, h;
   lodepng::State inspect;
@@ -1188,7 +1250,7 @@ int PNGWriteOriented(const char* Infile, const char* Outfile, unsigned t) {
   unsigned char* img = 0;
   size_t imgsize = 0;
   unsigned gw, gh;
-  if (lodepng::decode(&img, imgsize, gw, gh, &png[0], png.size(), LCT_RGBA, bd)) { free(img); return -1; }
+  if (lodepng::decode(&img, imgsize, gw, gh, &png[0], png.size(), LCT_RGBA, bd)) return -1;
 
   std::vector<unsigned char> out;
   unsigned nw, nh;
@@ -1210,35 +1272,14 @@ int PNGWriteOriented(const char* Infile, const char* Outfile, unsigned t) {
   lodepng_color_mode_cleanup(&st.out_mode);
   if (error) return -1;
 
-  /* The tag that turns it back. An identity transform needs none. */
-  unsigned tag = OrientInverse(t);
-  int exif_loc = -1;
-  size_t exif_idx = 0, value_off = 0;
-  for (int loc = 0; loc < 3 && exif_loc < 0; loc++) {
-    for (size_t i = 0; i < chunks[loc].size(); i++) {
-      std::vector<unsigned char>& c = chunks[loc][i];
-      if (c.size() < 12 || !lodepng_chunk_type_equals(&c[0], "eXIf")) continue;
-      size_t off;
-      if (ExifOrientation(&c[8], c.size() - 12, &off)) { exif_loc = loc; exif_idx = i; value_off = off; break; }
-    }
-  }
   if (exif_loc >= 0) {
     std::vector<unsigned char>& ex = chunks[exif_loc][exif_idx];
     std::vector<unsigned char> exdata(ex.begin() + 8, ex.end() - 4);
-    exdata[value_off] = 0;
-    exdata[value_off + 1] = 0;
-    if (!memcmp(&exdata[0], "II", 2)) exdata[value_off] = (unsigned char)tag;
-    else exdata[value_off + 1] = (unsigned char)tag;
+    WriteExifValue(exdata, value_off, tag);
     BuildChunk(ex, "eXIf", exdata);
   } else if (tag != 1) {
-    /* A minimal little-endian TIFF carrying nothing but Orientation. */
-    static const unsigned char kTiff[] = {
-      'I','I', 42,0, 8,0,0,0, 1,0, 0x12,0x01, 3,0, 1,0,0,0, 0,0, 0,0, 0,0,0,0
-    };
-    std::vector<unsigned char> exdata(kTiff, kTiff + sizeof(kTiff));
-    exdata[18] = (unsigned char)tag;
     std::vector<unsigned char> ex;
-    BuildChunk(ex, "eXIf", exdata);
+    BuildMinimalExif(ex, tag);
     chunks[0].push_back(ex);
   }
 
@@ -1260,13 +1301,12 @@ int PNGWriteOriented(const char* Infile, const char* Outfile, unsigned t) {
   return lodepng::save_file(result, Outfile) ? -1 : 0;
 }
 
-/* Puts an eXIf orientation of inv(t) on a file that has already been written,
-   adding a minimal one carrying nothing else if there is none. -strip removes
+/* Puts an already-composed eXIf orientation tag on a file that has been
+   written, adding a minimal chunk carrying nothing else if there is none. -strip removes
    the eXIf chunk along with the rest of the metadata, and the tag is not
    metadata here -- it is what makes the stored pixels mean the right picture --
    so it is put back afterwards, alone. */
-int PNGSetOrientation(const char* Infile, unsigned t) {
-  unsigned tag = OrientInverse(t);
+int PNGSetOrientation(const char* Infile, unsigned tag) {
   if (tag == 1) return 1;
   std::vector<unsigned char> png;
   if (lodepng::load_file(png, Infile)) return -1;
@@ -1281,22 +1321,14 @@ int PNGSetOrientation(const char* Infile, unsigned t) {
       size_t off;
       if (!ExifOrientation(&c[8], c.size() - 12, &off)) continue;
       std::vector<unsigned char> d(c.begin() + 8, c.end() - 4);
-      d[off] = 0;
-      d[off + 1] = 0;
-      if (!memcmp(&d[0], "II", 2)) d[off] = (unsigned char)tag;
-      else d[off + 1] = (unsigned char)tag;
+      WriteExifValue(d, off, tag);
       BuildChunk(c, "eXIf", d);
       lodepng::insertChunks(png, chunks);
       return lodepng::save_file(png, Infile) ? -1 : 0;
     }
   }
-  static const unsigned char kTiff[] = {
-    'I','I', 42,0, 8,0,0,0, 1,0, 0x12,0x01, 3,0, 1,0,0,0, 0,0, 0,0, 0,0,0,0
-  };
-  std::vector<unsigned char> d(kTiff, kTiff + sizeof(kTiff));
-  d[18] = (unsigned char)tag;
   std::vector<unsigned char> ex;
-  BuildChunk(ex, "eXIf", d);
+  BuildMinimalExif(ex, tag);
   /* Straight after IHDR; eXIf has no ordering constraint beyond the image. */
   size_t at = 8;
   if (at + 8 <= png.size()) at += 12 + lodepng_chunk_length(&png[at]);
@@ -1403,11 +1435,7 @@ int PNGAutorotate(const char* Infile) {
   /* The tag has been honoured, so it must not be honoured twice. */
   std::vector<unsigned char>& ex = chunks[exif_loc][exif_idx];
   std::vector<unsigned char> exdata(ex.begin() + 8, ex.end() - 4);
-  exdata[value_off] = 0;
-  exdata[value_off + 1] = 0;
-  /* SHORT 1, in whichever byte order the payload uses. */
-  if (!memcmp(&exdata[0], "II", 2)) exdata[value_off] = 1;
-  else exdata[value_off + 1] = 1;
+  WriteExifValue(exdata, value_off, 1);
   BuildChunk(ex, "eXIf", exdata);
 
   /* A quarter turn exchanges the physical axes along with the pixels. */
