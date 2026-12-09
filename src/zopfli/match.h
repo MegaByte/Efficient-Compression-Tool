@@ -27,6 +27,19 @@
 #endif
 
 #ifdef __GNUC__
+/* Index of the first differing byte, in memory order, of two 8-byte words loaded
+   with ZopfliLoadU64. That is the lowest set byte of their XOR on a
+   little-endian host and the highest on a big-endian one. */
+static inline unsigned ZopfliFirstDiffByte(uint64_t x) {
+#if defined(__BYTE_ORDER__) && __BYTE_ORDER__ == __ORDER_BIG_ENDIAN__
+  return (unsigned)__builtin_clzll(x) >> 3;
+#else
+  return (unsigned)__builtin_ctzll(x) >> 3;
+#endif
+}
+#endif
+
+#ifdef __GNUC__
 __attribute__ ((always_inline, hot))
 #elif defined(_MSC_VER)
 __forceinline
@@ -37,18 +50,16 @@ static inline const unsigned char* GetMatch(const unsigned char* _RESTRICT scan,
                                             , const unsigned char* safe_end) {
 #undef _RESTRICT
 #ifdef __GNUC__
-  /* Optimized Function based on cloudflare's zlib fork.
-   * Note that this may read up to 15 bytes beyond end,
-   * so it is necessary to allocate memory beyond the
-   * end of the data whenever ZopfliDeflate is called.
-   */
-  do {
+  (void)safe_end;
+  /* 16-byte compares while both loads stay inside [scan, end). The tail is
+     scalar so a match that ends at EOF does not read past the buffer. */
+  while (end - scan >= 16) {
     uint64_t sv = ZopfliLoadU64(scan);
     uint64_t mv = ZopfliLoadU64(match);
     uint64_t xor = sv ^ mv;
     if (xor) {
-      scan += (__builtin_ctzll(xor) >> 3);
-      break;
+      scan += (ZopfliFirstDiffByte(xor));
+      return scan > end ? end : scan;
     }
     scan += 8;
     match += 8;
@@ -56,15 +67,23 @@ static inline const unsigned char* GetMatch(const unsigned char* _RESTRICT scan,
     mv = ZopfliLoadU64(match);
     xor = sv ^ mv;
     if (xor) {
-      scan += (__builtin_ctzll(xor) >> 3);
-      break;
+      scan += (ZopfliFirstDiffByte(xor));
+      return scan > end ? end : scan;
     }
     scan += 8;
     match += 8;
-  } while (scan < end);
-
-  if (unlikely(scan > end))
-    scan = end;
+  }
+  if (end - scan >= 8) {
+    uint64_t diff = ZopfliLoadU64(scan) ^ ZopfliLoadU64(match);
+    if (diff)
+      return scan + (ZopfliFirstDiffByte(diff));
+    scan += 8;
+    match += 8;
+  }
+  while (scan < end && *scan == *match) {
+    ++scan;
+    ++match;
+  }
   return scan;
 
 #else

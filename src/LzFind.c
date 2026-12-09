@@ -50,7 +50,9 @@ static unsigned short * GetMatches(UInt32 lenLimit, UInt32 curMatch, UInt32 pos,
     if (pb[len] == cur[len])
     {
       ++len;
-      if (pb[len] == cur[len])
+      /* len can reach lenLimit here, and cur[lenLimit] may be past the input.
+         Either way the match length is lenLimit, so skip the compare. */
+      if (len < lenLimit && pb[len] == cur[len])
       {
         len = GetMatch(&cur[len], &pb[len], cur + lenLimit, cur + lenLimit - 8) - cur;
       }
@@ -94,6 +96,11 @@ static unsigned short * GetMatches3(UInt32 curMatch, UInt32 pos, const Byte *cur
   for (;;)
   {
     UInt32 delta = pos - curMatch;
+    if (delta >= ZOPFLI_WINDOW_SIZE)
+    {
+      *ptr0 = *ptr1 = 0;
+      return distances;
+    }
     UInt32 *pair = son + (((_cyclicBufferPos + ZOPFLI_WINDOW_SIZE - delta) & 32767) << 1);
     if (delta == dist_258) {
         *distances++ = ZOPFLI_MAX_MATCH;
@@ -107,7 +114,7 @@ static unsigned short * GetMatches3(UInt32 curMatch, UInt32 pos, const Byte *cur
     if (pb[len] == cur[len])
     {
       ++len;
-      if (pb[len] == cur[len])
+      if (len < ZOPFLI_MAX_MATCH && pb[len] == cur[len])
       {
         len = GetMatch(&cur[len], &pb[len], cur + ZOPFLI_MAX_MATCH, cur + ZOPFLI_MAX_MATCH - 8) - cur;
       }
@@ -191,7 +198,9 @@ static unsigned short * GetMatches2(UInt32 lenLimit, UInt32 curMatch, UInt32 pos
     if (pb[len] == cur[len])
     {
       ++len;
-      if (pb[len] == cur[len])
+      /* len can reach lenLimit here, and cur[lenLimit] may be past the input.
+         Either way the match length is lenLimit, so skip the compare. */
+      if (len < lenLimit && pb[len] == cur[len])
       {
         len = GetMatch(&cur[len], &pb[len], cur + lenLimit, cur + lenLimit - 8) - cur;
       }
@@ -312,9 +321,12 @@ static void SkipMatches2(UInt32 *son, UInt32 _cyclicBufferPos)
   *ptr0 = pair[1];
 }
 
-#ifdef __SSE4_2__
+#if defined(__SSE4_2__)
 #include "nmmintrin.h"
-#define HASH(cur) unsigned v = 0xffffff & *(const unsigned*)cur; UInt32 hashValue = _mm_crc32_u32(0, v) & LZFIND_HASH_MASK;
+#define HASH(cur) unsigned v = ZopfliLoadU24(cur); UInt32 hashValue = _mm_crc32_u32(0, v) & LZFIND_HASH_MASK;
+#elif defined(__aarch64__) && defined(__ARM_FEATURE_CRC32)
+#include <arm_acle.h>
+#define HASH(cur) UInt32 hashValue = __crc32cw(0, ZopfliLoadU24(cur)) & LZFIND_HASH_MASK;
 #else
 #define HASH(cur) UInt32 hashValue = ((cur[2] | ((UInt32)cur[0] << 8)) ^ crc[cur[1]]) & LZFIND_HASH_MASK;
 #endif

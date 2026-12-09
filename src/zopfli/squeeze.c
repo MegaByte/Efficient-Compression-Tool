@@ -144,6 +144,14 @@ typedef uint32_t U32;
 #define HASH_LOG3 DICTIONARY_LOGSIZE3
 #define HASHTABLESIZE3 (1 << HASH_LOG3)
 
+/* Room for the (length, distance) pairs LZ4HC_InsertAndFindBestMatch3 returns.
+   One pair per distance symbol would be 30, but once a symbol >= 20 has been
+   improved on, the shortcut below stores a distance threshold (1537..32769) in
+   dsym, and each of those counts as a further "symbol": up to 9 of them after
+   symbols 20..28 plus a final 32769, so 40 pairs. The old 30-pair array was
+   overrun (a stack write) on ordinary input with ultra >= 2. */
+#define LZ3HC_MAX_PAIRS 48
+
 typedef struct
 {
   U32   hashTable[HASHTABLESIZE3];
@@ -152,13 +160,16 @@ typedef struct
   U32   nextToUpdate;     /* index from which to continue dictionary update */
 } LZ3HC_Data_Structure;
 
-#ifdef __SSE4_2__
+#if defined(__SSE4_2__)
 #include <nmmintrin.h>
-static U32 LZ4HC_hashPtr3(const void* ptr) { return _mm_crc32_u32(0, ZopfliLoadU32(ptr) & 0xFFFFFF) >> (32-HASH_LOG3); }
+static U32 LZ4HC_hashPtr3(const void* ptr) { return _mm_crc32_u32(0, ZopfliLoadU24(ptr)) >> (32-HASH_LOG3); }
+#elif defined(__aarch64__) && defined(__ARM_FEATURE_CRC32)
+#include <arm_acle.h>
+static U32 LZ4HC_hashPtr3(const void* ptr) { return __crc32cw(0, ZopfliLoadU24(ptr)) >> (32-HASH_LOG3); }
 #else
 #define HASH_FUNCTION3(i)       (((i) * 2654435761U) >> (32-HASH_LOG3))
 
-static U32 LZ4HC_hashPtr3(const void* ptr) { return HASH_FUNCTION3(ZopfliLoadU32(ptr) & 0xFFFFFF); }
+static U32 LZ4HC_hashPtr3(const void* ptr) { return HASH_FUNCTION3(ZopfliLoadU24(ptr)); }
 #endif
 
 static void LZ4HC_init3 (LZ3HC_Data_Structure* hc4, const BYTE* start)
@@ -166,8 +177,11 @@ static void LZ4HC_init3 (LZ3HC_Data_Structure* hc4, const BYTE* start)
   memset((void*)hc4->hashTable, 0, sizeof(hc4->hashTable));
   memset(hc4->chainTable, 0xFF, sizeof(hc4->chainTable));
 
+  /* Indices are positions relative to start, plus MAXD3, so that 0 still
+     reads as "no entry". base itself stays at start: start - MAXD3 would be a
+     pointer before the buffer, which is undefined. */
   hc4->nextToUpdate = MAXD3;
-  hc4->base = start - MAXD3;
+  hc4->base = start;
 }
 
 static void LZ4HC_Insert3 (LZ3HC_Data_Structure* hc4, const BYTE* ip)
@@ -176,12 +190,12 @@ static void LZ4HC_Insert3 (LZ3HC_Data_Structure* hc4, const BYTE* ip)
   U32* HashTable  = hc4->hashTable;
 
   const BYTE* const base = hc4->base;
-  const U32 target = (U32)(ip - base);
+  const U32 target = (U32)(ip - base) + MAXD3;
   U32 idx = hc4->nextToUpdate;
 
   while(idx < target)
   {
-    U32 h = LZ4HC_hashPtr3(base+idx);
+    U32 h = LZ4HC_hashPtr3(base + (idx - MAXD3));
     U32 delta = idx - HashTable[h];
     if (delta>MAX_DISTANCE3) delta = MAX_DISTANCE3;
     chainTable[idx & MAX_DISTANCE3] = (U16)delta;
@@ -208,7 +222,8 @@ static int LZ4HC_InsertAndFindBestMatch3 (LZ3HC_Data_Structure* hc4,   /* Index 
   U16* const chainTable = hc4->chainTable;
   U32* const HashTable = hc4->hashTable;
   const BYTE* const base = hc4->base;
-  const U32 lowLimit = (2 * MAXD3 > (U32)(ip-base)) ? MAXD3 : (U32)(ip - base) - (MAXD3 - 1);
+  const U32 offset = (U32)(ip - base);
+  const U32 lowLimit = offset < MAXD3 ? MAXD3 : offset + 1;
 
   /* HC3 match finder */
   LZ4HC_Insert3(hc4, ip);
@@ -216,7 +231,7 @@ static int LZ4HC_InsertAndFindBestMatch3 (LZ3HC_Data_Structure* hc4,   /* Index 
 
   while ((matchIndex>=lowLimit))
   {
-    const BYTE* match = base + matchIndex;
+    const BYTE* match = base + (matchIndex - MAXD3);
     int dsym;
     if(ip - match < diff_dsym) {
       dsym = diff_dsym;
@@ -229,6 +244,7 @@ static int LZ4HC_InsertAndFindBestMatch3 (LZ3HC_Data_Structure* hc4,   /* Index 
 
     if (likely(mlt >= 3)) {
       if (dsym != last_dsym) {
+        if (num == 2 * LZ3HC_MAX_PAIRS) break; /* unreachable, see LZ3HC_MAX_PAIRS */
         matches[num++] = last_match = mlt; matches[num++] = ip - match;
         last_dsym = dsym;
       }
@@ -705,7 +721,7 @@ static void GetBestLengthsultra2(const unsigned char* in, size_t instart, size_t
   LZ3HC_Data_Structure h3;
   LZ4HC_init3(&h3, &in[windowstart]);
 
-  unsigned matchesarr[30 * 2 + 1];
+  unsigned matchesarr[2 * LZ3HC_MAX_PAIRS];
   unsigned* matches = matchesarr;
   for (i = instart; i < inend; i++) {
     size_t j = i - instart;  /* Index in the costs array and length_array. */

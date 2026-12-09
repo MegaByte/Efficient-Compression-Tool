@@ -35,6 +35,14 @@ static inline uint64_t ZopfliLoadU64(const void* p) {
   return v;
 }
 
+/* The three bytes at p as a little-endian value, i.e. what
+   ZopfliLoadU32(p) & 0xFFFFFF gives on a little-endian host - but without
+   touching p[3], which may be one past the end of the input. */
+static inline uint32_t ZopfliLoadU24(const void* p) {
+  const unsigned char* b = (const unsigned char*)p;
+  return (uint32_t)b[0] | ((uint32_t)b[1] << 8) | ((uint32_t)b[2] << 16);
+}
+
 static inline void ZopfliStoreU32(void* p, uint32_t v) {
   memcpy(p, &v, sizeof v);
 }

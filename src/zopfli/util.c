@@ -212,16 +212,23 @@ unsigned ZopfliGetLengthSymbol(unsigned l) {
   return table[l];
 }
 
+/* Columns follow ZopfliOptionsMin: numiterations, numstagnations, searchext,
+   filter_style, noblocksplit, trystatic, skipdynamic, noblocksplitlz.
+   numstagnations was added to the struct as its second member without a column
+   here, which shifted every later value one field to the left (mode 9 ran with
+   searchext 3, noblocksplit 3000, trystatic 80, skipdynamic 100 and
+   noblocksplitlz 0). The column is unused - ZopfliInitOptions takes the
+   stagnation count from its caller - but it has to be present. */
 static const ZopfliOptionsMin opt[8] =
 {
-  { 1, 0, 0, 2000,    0, 180,  800}, /* 2 */
-  { 1, 1, 0, 2000,    0, 180,  512}, /* 3 */
-  { 2, 1, 0, 2000,    0, 180,  512}, /* 4 */
-  { 3, 1, 1, 2000,    0, 180,  200}, /* 5 */
-  { 8, 1, 1, 1300,  800,  80,  200}, /* 6 */
-  {13, 1, 1, 1000, 1800,  80,  200}, /* 7 */
-  {40, 1, 2,  800, 2000,  80,  120}, /* 8 */
-  {60, 2, 3,  800, 3000,  80,  100}  /* 9 */
+  { 1, 0, 0, 0, 2000,    0, 180,  800}, /* 2 */
+  { 1, 0, 1, 0, 2000,    0, 180,  512}, /* 3 */
+  { 2, 0, 1, 0, 2000,    0, 180,  512}, /* 4 */
+  { 3, 0, 1, 1, 2000,    0, 180,  200}, /* 5 */
+  { 8, 0, 1, 1, 1300,  800,  80,  200}, /* 6 */
+  {13, 0, 1, 1, 1000, 1800,  80,  200}, /* 7 */
+  {40, 0, 1, 2,  800, 2000,  80,  120}, /* 8 */
+  {60, 0, 2, 3,  800, 3000,  80,  100}  /* 9 */
 };
 
 void ZopfliInitOptions(ZopfliOptions* options, unsigned _mode, unsigned multithreading, unsigned isPNG, unsigned iterations, unsigned stagnations, unsigned ultra) {

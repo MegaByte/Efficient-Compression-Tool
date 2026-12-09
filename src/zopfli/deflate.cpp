@@ -40,6 +40,20 @@ Author: jyrki.alakuijala@gmail.com (Jyrki Alakuijala)
 #endif
 
 /*
+The fast bit writer (AddBits/AddBits2 and the code reversal in AddLZ77Data) ORs
+whole little-endian 32-bit words into the output, so it needs a little-endian
+target with cheap unaligned access. x86 always qualifies; AArch64 only when it
+is little-endian (aarch64_be also defines __aarch64__). MSVC's ARM64 is
+little-endian.
+*/
+#if defined(__i386__) || defined(_M_IX86) || defined(__x86_64__) || defined(_M_X64) || defined(_M_ARM64) \
+    || (defined(__aarch64__) && defined(__BYTE_ORDER__) && __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__)
+#define ZOPFLI_FAST_BITWRITER 1
+#else
+#define ZOPFLI_FAST_BITWRITER 0
+#endif
+
+/*
 bp = bitpointer, always in range [0, 7].
 The outsize is number of necessary bytes to encode the bits.
 Given the value of bp and the amount of bytes, the amount of bits represented
@@ -60,7 +74,7 @@ static void AddBits(unsigned symbol, unsigned length,
   //2. 32-bit unaligned read/write
   //3. Little endian architecture
 //As this code is not that much faster it should be ok to only enable it on x86 with MSVC, GCC and clang
-#if defined(__i386__) || defined(_M_IX86) || defined(__x86_64__) || defined(_M_X64)
+#if ZOPFLI_FAST_BITWRITER
   //Length must be nonzero.
     {
       unsigned char* dst = &out[*outsize - (!!(*bp))];
@@ -382,7 +396,7 @@ static void AddLZ77Data(const unsigned short* litlens,
   size_t testlength = 0;
   size_t i;
   //Revert some codes so we can choose the fast AddBits() function
-#if defined(__i386__) || defined(_M_IX86) || defined(__x86_64__) || defined(_M_X64)
+#if ZOPFLI_FAST_BITWRITER
 
   for (i = 0; i < 30; i++){
     for (unsigned j = 0; j < d_lengths[i] / 2; j++){
@@ -1373,6 +1387,14 @@ void ZopfliDeflate(const ZopfliOptions* options, int final,
                    unsigned char* bp, unsigned char** out, size_t* outsize) {
   if (!insize){
     (*out) = (unsigned char*)realloc(*out, *outsize + 10);
+    if (!(*out)){
+      exit(1);
+    }
+    // The bit writers OR into the buffer (the fast AddBits path 4 bytes at a
+    // time), so the new tail must start out zero, as AddLZ77Block ensures for
+    // every other block. Without this the empty stream is built on
+    // uninitialised heap bytes and is not valid DEFLATE.
+    memset(&((*out)[*outsize]), 0, 10);
     AddBit(final, bp, out, outsize);
     AddBits(1, 2, bp, *out, outsize);  // btype 01
     AddBits(0, 7, bp, *out, outsize);

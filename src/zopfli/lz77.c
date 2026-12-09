@@ -144,16 +144,20 @@ typedef struct
   U32   nextToUpdate;     /* index from which to continue dictionary update */
 } LZ3HC_Data_Structure;
 
-#ifdef __SSE4_2__
+#if defined(__SSE4_2__)
 #include <nmmintrin.h>
 static U32 LZ4HC_hashPtr(const void* ptr) { return _mm_crc32_u32(0, ZopfliLoadU32(ptr)) >> (32-HASH_LOG); }
-static U32 LZ4HC_hashPtr3(const void* ptr) { return _mm_crc32_u32(0, ZopfliLoadU32(ptr) & 0xFFFFFF) >> (32-HASH_LOG3); }
+static U32 LZ4HC_hashPtr3(const void* ptr) { return _mm_crc32_u32(0, ZopfliLoadU24(ptr)) >> (32-HASH_LOG3); }
+#elif defined(__aarch64__) && defined(__ARM_FEATURE_CRC32)
+#include <arm_acle.h>
+static U32 LZ4HC_hashPtr(const void* ptr) { return __crc32cw(0, ZopfliLoadU32(ptr)) >> (32-HASH_LOG); }
+static U32 LZ4HC_hashPtr3(const void* ptr) { return __crc32cw(0, ZopfliLoadU24(ptr)) >> (32-HASH_LOG3); }
 #else
 #define HASH_FUNCTION(i)       (((i) * 2654435761U) >> (32-HASH_LOG))
 #define HASH_FUNCTION3(i)       (((i) * 2654435761U) >> (32-HASH_LOG3))
 
 static U32 LZ4HC_hashPtr(const void* ptr) { return HASH_FUNCTION(ZopfliLoadU32(ptr)); }
-static U32 LZ4HC_hashPtr3(const void* ptr) { return HASH_FUNCTION3(ZopfliLoadU32(ptr) & 0xFFFFFF); }
+static U32 LZ4HC_hashPtr3(const void* ptr) { return HASH_FUNCTION3(ZopfliLoadU24(ptr)); }
 #endif
 
 static void LZ4HC_init (LZ4HC_Data_Structure* hc4, const BYTE* start)
@@ -162,7 +166,7 @@ static void LZ4HC_init (LZ4HC_Data_Structure* hc4, const BYTE* start)
   memset(hc4->chainTable, 0xFF, sizeof(hc4->chainTable));
 
   hc4->nextToUpdate = MAXD;
-  hc4->base = start - MAXD;
+  hc4->base = start;
 }
 static void LZ4HC_init3 (LZ3HC_Data_Structure* hc4, const BYTE* start)
 {
@@ -170,7 +174,7 @@ static void LZ4HC_init3 (LZ3HC_Data_Structure* hc4, const BYTE* start)
   memset(hc4->chainTable, 0xFF, sizeof(hc4->chainTable));
 
   hc4->nextToUpdate = MAXD3;
-  hc4->base = start - MAXD3;
+  hc4->base = start;
 }
 
 /* Update chains up to ip (excluded) */
@@ -180,12 +184,12 @@ static void LZ4HC_Insert (LZ4HC_Data_Structure* hc4, const BYTE* ip)
   U32* HashTable  = hc4->hashTable;
 
   const BYTE* const base = hc4->base;
-  const U32 target = (U32)(ip - base);
+  const U32 target = (U32)(ip - base) + MAXD;
   U32 idx = hc4->nextToUpdate;
 
   while(idx < target)
   {
-    U32 h = LZ4HC_hashPtr(base+idx);
+    U32 h = LZ4HC_hashPtr(base + (idx - MAXD));
     U32 delta = idx - HashTable[h];
     if (delta>MAX_DISTANCE) delta = MAX_DISTANCE;
     chainTable[idx & MAX_DISTANCE] = (U16)delta;
@@ -202,13 +206,13 @@ static void LZ4HC_Insert3 (LZ3HC_Data_Structure* hc4, const BYTE* ip)
   U32* HashTable  = hc4->hashTable;
 
   const BYTE* const base = hc4->base;
-  const U32 target = (U32)(ip - base);
+  const U32 target = (U32)(ip - base) + MAXD3;
   U32 idx = hc4->nextToUpdate;
 
   if (target - idx > MAX_DISTANCE3) {idx = target - MAX_DISTANCE3;}
   while(idx < target)
   {
-    U32 h = LZ4HC_hashPtr3(base+idx);
+    U32 h = LZ4HC_hashPtr3(base + (idx - MAXD3));
     U32 delta = idx - HashTable[h];
     if (delta>MAX_DISTANCE3) delta = MAX_DISTANCE3;
     chainTable[idx & MAX_DISTANCE3] = (U16)delta;
@@ -226,13 +230,16 @@ static int LZ4HC_InsertAndFindBestMatch(LZ4HC_Data_Structure* hc4,   /* Index ta
   U16* const chainTable = hc4->chainTable;
   U32* const HashTable = hc4->hashTable;
   const BYTE* const base = hc4->base;
-  const BYTE* base2 = base + ml - 3;
-  const U32 lowLimit = (2 * MAXD > (U32)(ip-base)) ? MAXD : (U32)(ip - base) - (MAXD - 1);
+  const U32 offset = (U32)(ip - base);
+  const U32 lowLimit = offset < MAXD ? MAXD : offset + 1;
   const BYTE* match;
   int nbAttempts = 650; //PNG 650//ENWIK 600/700
 
   /* HC4 match finder */
   LZ4HC_Insert(hc4, ip);
+  *matchpos = ip;
+  if (ml >= (size_t)(iLimit - ip))
+    return 0;
   U32 matchIndex = HashTable[LZ4HC_hashPtr(ip)];
   if(HashTable[LZ4HC_hashPtr(ip + ml - 3)] < (lowLimit + ml - 3)) {*matchpos = ip; return ml;}
   U32 start = ZopfliLoadU32(ip);
@@ -240,17 +247,18 @@ static int LZ4HC_InsertAndFindBestMatch(LZ4HC_Data_Structure* hc4,   /* Index ta
 
   while ((matchIndex>=lowLimit) && nbAttempts)
   {
-    match = base + matchIndex;
-    if (ZopfliLoadU32(base2 + matchIndex) == end && ZopfliLoadU32(base + matchIndex) == start)
+    match = base + (matchIndex - MAXD);
+    if (ZopfliLoadU32(match + ml - 3) == end && ZopfliLoadU32(match) == start)
     {
-      size_t mlt = GetMatch(ip + 2, base + matchIndex + 2, iLimit, iLimit - 8) - ip;
+      size_t mlt = GetMatch(ip + 2, match + 2, iLimit, iLimit - ((iLimit - ip) >= 8 ? 8 : 0)) - ip;
 
       if (mlt > ml) { ml = mlt; *matchpos = match;
-        if (ml == ZOPFLI_MAX_MATCH){
-          return ZOPFLI_MAX_MATCH;
+        /* Nothing can beat a match that already runs to iLimit (which is at
+           most ZOPFLI_MAX_MATCH away), and the loads below would read past it. */
+        if (ml >= (size_t)(iLimit - ip)){
+          return (int)ml;
         }
         end = ZopfliLoadU32(ip + ml - 3);
-        base2 = base + ml - 3;
 
         if(HashTable[LZ4HC_hashPtr(ip + ml - 3)] < (lowLimit + ml - 3)) {return ml;}
       }
@@ -268,17 +276,18 @@ static int LZ4HC_InsertAndFindBestMatch3 (LZ3HC_Data_Structure* hc4,   /* Index 
   U16* const chainTable = hc4->chainTable;
   U32* const HashTable = hc4->hashTable;
   const BYTE* const base = hc4->base;
-  const U32 lowLimit = (2 * MAXD3 > (U32)(ip-base)) ? MAXD3 : (U32)(ip - base) - (MAXD3 - 1);
+  const U32 offset = (U32)(ip - base);
+  const U32 lowLimit = offset < MAXD3 ? MAXD3 : offset + 1;
 
   /* HC3 match finder */
   LZ4HC_Insert3(hc4, ip);
   U32 matchIndex = HashTable[LZ4HC_hashPtr3(ip)];
-  unsigned val = ZopfliLoadU32(ip) & 0xFFFFFF;
+  unsigned val = ZopfliLoadU24(ip);
 
   while ((matchIndex>=lowLimit))
   {
-    const BYTE* match = base + matchIndex;
-    if ((ZopfliLoadU32(match) & 0xFFFFFF) == val) { *matchpos = match;  return 3;}
+    const BYTE* match = base + (matchIndex - MAXD3);
+    if (ZopfliLoadU24(match) == val) { *matchpos = match;  return 3;}
     matchIndex -= chainTable[matchIndex & MAX_DISTANCE3];
   }
 
@@ -336,14 +345,17 @@ void ZopfliLZ77Lazy(const ZopfliOptions* options, const unsigned char* in,
 
   for (i = instart; i < inend; i++) {
     const BYTE* matchpos;
-    int y = LZ4HC_InsertAndFindBestMatch(&mmc, &in[i], &in[inend] > &in[i] + ZOPFLI_MAX_MATCH ? &in[i] + ZOPFLI_MAX_MATCH : &in[inend], &matchpos, match_available ? prev_length : 3);
+    size_t left = inend - i;
+    int y = left >= 4 ? LZ4HC_InsertAndFindBestMatch(&mmc, &in[i],
+        &in[i + (left > ZOPFLI_MAX_MATCH ? ZOPFLI_MAX_MATCH : left)], &matchpos,
+        match_available ? prev_length : 3) : 0;
 
     if (y >= 4 && i + 4 <= inend){
       dist = &in[i] - matchpos;
       leng = y;
     }
     else if (!match_available){
-      y = LZ4HC_InsertAndFindBestMatch3(&h3, &in[i], &matchpos);
+      y = left >= 3 ? LZ4HC_InsertAndFindBestMatch3(&h3, &in[i], &matchpos) : 0;
       if (y == 3 && i + 3 <= inend){
         leng = 3;
         dist = &in[i] - matchpos;
@@ -354,6 +366,10 @@ void ZopfliLZ77Lazy(const ZopfliOptions* options, const unsigned char* in,
       }
     }
 
+    if (match_available && y < 4) {
+      leng = 0;
+      dist = 0;
+    }
     lengthscore = leng;
     if (lengthscore == 4 && dist > 2048){
       --lengthscore;
@@ -432,7 +448,7 @@ void ZopfliLZ77Counts(const unsigned short* litlens, const unsigned short* dists
   size_t i;
 
   if (symbols){
-#if defined(__GNUC__) && (defined(__x86_64__) || defined(_M_X64))
+#if defined(__GNUC__) && (defined(__x86_64__) || defined(_M_X64) || defined(__aarch64__) || defined(_M_ARM64))
     size_t d_count1[32] = {0};
     size_t d_count2[32] = {0};
     size_t d_count3[32] = {0};
@@ -450,8 +466,9 @@ void ZopfliLZ77Counts(const unsigned short* litlens, const unsigned short* dists
     const unsigned char* ipo = &distc[rstart];
     while (ipo < distc + end)
     {
-      size_t c = *(size_t*)ipo; ipo += 8;
-      size_t c1 = *(size_t*)ipo; ipo += 8;
+      uint64_t c, c1;
+      memcpy(&c, ipo, 8); ipo += 8;
+      memcpy(&c1, ipo, 8); ipo += 8;
       d_count[(unsigned char) c     ]++;
       d_count1[(unsigned char)(c>>8) ]++;
       d_count2[(unsigned char)(c>>16)]++;
@@ -485,8 +502,9 @@ void ZopfliLZ77Counts(const unsigned short* litlens, const unsigned short* dists
     const unsigned short* ip = &litlens[rstart];
     while (ip < litlens + end)
     {
-      size_t c = (*(size_t*)ip) & ANDLLS; ip += 4;
-      size_t c1 = (*(size_t*)ip) & ANDLLS; ip += 4;
+      uint64_t c, c1;
+      memcpy(&c, ip, 8); ip += 4; c &= ANDLLS;
+      memcpy(&c1, ip, 8); ip += 4; c1 &= ANDLLS;
 
       ll_count[(unsigned short) c     ]++;
       ll_count1[(unsigned short)(c>>16) ]++;
@@ -498,8 +516,8 @@ void ZopfliLZ77Counts(const unsigned short* litlens, const unsigned short* dists
       ll_count2[(unsigned short)(c1>>32)]++;
       ll_count3[       c1>>48 ]++;
 
-      c = (*(size_t*)ip) & ANDLLS; ip += 4;
-      c1 = (*(size_t*)ip) & ANDLLS; ip += 4;
+      memcpy(&c, ip, 8); ip += 4; c &= ANDLLS;
+      memcpy(&c1, ip, 8); ip += 4; c1 &= ANDLLS;
 
       ll_count[(unsigned short) c     ]++;
       ll_count1[(unsigned short)(c>>16) ]++;
