@@ -183,19 +183,18 @@ if(MSVC)
 else()
   set(MOZJPEG_LIB_NAME libjpeg.a)
 endif()
-# Use cmake --build rather than hardcoding a build tool: mozjpeg's
-# ExternalProject sub-build is configured with the same generator as this
-# project (NMake Makefiles, Ninja, Unix Makefiles, ...), and a hardcoded
-# `make` only matches one of those - under MSVC/NMake it's simply the wrong
-# tool.
-#
-# BUILD_BYPRODUCTS is required for the Ninja generator specifically: unlike
-# Make-based generators, Ninja's dependency graph needs this step's output
-# declared explicitly, or it never schedules the mozjpeg sub-build as a
-# prerequisite of ect.exe at all and fails immediately with "no known rule
-# to make it" for the (never built) library.
+# An external project does not inherit any settings.
+set(MOZJPEG_ARGS "-DCMAKE_C_FLAGS=$CACHE{CMAKE_C_FLAGS}")
+foreach(var CMAKE_BUILD_TYPE CMAKE_C_COMPILER CMAKE_TOOLCHAIN_FILE CMAKE_OSX_ARCHITECTURES
+    CMAKE_OSX_DEPLOYMENT_TARGET CMAKE_OSX_SYSROOT CMAKE_MSVC_RUNTIME_LIBRARY WITH_SIMD)
+  if(NOT "${${var}}" STREQUAL "")
+    list(APPEND MOZJPEG_ARGS "-D${var}=${${var}}")
+  endif()
+endforeach()
+# Ninja needs BUILD_BYPRODUCTS to know where the library comes from.
 ExternalProject_Add(mozjpeg
   URL ${CMAKE_SOURCE_DIR}/mozjpeg
+  CMAKE_ARGS ${MOZJPEG_ARGS}
   BUILD_COMMAND ${CMAKE_COMMAND} --build . --target jpeg-static
   BUILD_BYPRODUCTS <BINARY_DIR>/${MOZJPEG_LIB_NAME}
   INSTALL_COMMAND ""
