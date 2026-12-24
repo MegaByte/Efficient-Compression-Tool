@@ -28,6 +28,7 @@ Author: jyrki.alakuijala@gmail.com (Jyrki Alakuijala)
 #include <functional>
 
 #include "blocksplitter.h"
+#include "treesearch.h"
 #include "../parallel.h"
 
 namespace {
@@ -290,11 +291,15 @@ class Refiner {
   /* Finds the final encoding of the tokens. */
   Block Encode(size_t start, const LZ77Store& tokens) const;
 
+  /* Improves the final encoding with a slower search. */
+  void ImproveCode(Block* block) const;
+
   void Join(std::vector<RefinedBlock>* blocks) const;
   bool MoveBoundary(RefinedBlock* a, RefinedBlock* b) const;
   void OptimizeMatches(RefinedBlock* block) const;
   void Split(const RefinedBlock& block, std::vector<RefinedBlock>* result) const;
   void AvoidRareLengths(const RefinedBlock& block, Block* best) const;
+  bool MoveFinalBoundary(Block* a, Block* b) const;
 
  private:
   const ZopfliOptions& options_;
@@ -462,6 +467,15 @@ Block Refiner::Encode(size_t start, const LZ77Store& tokens) const {
   return block;
 }
 
+void Refiner::ImproveCode(Block* block) const {
+  if (block->fixed || options_.advanced < 2) return;
+  SymbolCounts counts;
+  CountSymbols(block->tokens.data(), block->tokens.size(), &counts);
+  if (ImproveCodeLengths(counts, &block->lengths, &block->tree)) {
+    block->size = 3 + block->tree.size + GetSymbolSize(counts, block->lengths);
+  }
+}
+
 /* Tries to do without length symbols that occur only once or twice, as this makes the
 encoding of the code lengths smaller. best is the encoding of the block, and is replaced if
 there is a smaller one. */
@@ -506,6 +520,75 @@ void Refiner::AvoidRareLengths(const RefinedBlock& block, Block* best) const {
   }
 }
 
+/* Moves the boundary between two neighbors to the best place for their codes. Returns whether
+this makes them smaller. */
+bool Refiner::MoveFinalBoundary(Block* a, Block* b) const {
+  /* The length of the codes for a token, or 0 if there is a code missing. */
+  auto price = [](const CodeLengths& code, LZ77Token t) -> int {
+    if (!t.dist) return code.litlens[t.litlen];
+    const unsigned length = code.litlens[GetLengthSymbol(t.litlen)];
+    const unsigned dist = code.dists[GetDistSymbol(t.dist)];
+    return length && dist ? length + dist : 0;
+  };
+  const size_t size = a->tokens.size();
+  size_t split = size;
+  long long best = 0;
+  long long change = 0;
+  for (size_t i = 0; i + 1 < b->tokens.size(); i++) {
+    const int newprice = price(a->lengths, b->tokens[i]);
+    if (!newprice) break;
+    change += newprice - price(b->lengths, b->tokens[i]);
+    if (change < best) {
+      best = change;
+      split = size + i + 1;
+    }
+  }
+  change = 0;
+  for (size_t i = size - 1; i > 0; i--) {
+    const int newprice = price(b->lengths, a->tokens[i]);
+    if (!newprice) break;
+    change += newprice - price(a->lengths, a->tokens[i]);
+    if (change < best) {
+      best = change;
+      split = i;
+    }
+  }
+  if (split == size) return false;
+
+  LZ77Store tokens(a->tokens);
+  tokens.insert(tokens.end(), b->tokens.begin(), b->tokens.end());
+  size_t start = a->start;
+  for (Block* block : {a, b}) {
+    /* Keep the codes unless new ones are better. */
+    if (block == a) block->tokens.assign(tokens.begin(), tokens.begin() + split);
+    else block->tokens.assign(tokens.begin() + split, tokens.end());
+    block->start = start;
+    start += GetByteSize(block->tokens.data(), block->tokens.size());
+    SymbolCounts counts;
+    CountSymbols(block->tokens.data(), block->tokens.size(), &counts);
+    block->size = 3 + (block->fixed ? 0 : block->tree.size) + GetSymbolSize(counts, block->lengths);
+    Block encoded = Encode(block->start, block->tokens);
+    if (encoded.size < block->size) *block = std::move(encoded);
+  }
+  return true;
+}
+
+/* Calls move(i) for all i < n - 1, where i and i + 1 are neighbors, until it returns false
+for all of them or maxpasses is reached. */
+template <class Move> void MoveBoundaries(size_t n, unsigned threads, int maxpasses, const Move& move) {
+  /* Neighbors can not be changed at the same time, so this alternates between the even and
+  the odd boundaries. */
+  bool moved = true;
+  for (int pass = 0; pass < maxpasses && (moved || pass < 2); pass++) {
+    std::vector<char> results(n);
+    RunJobs(n / 2, threads, [&](size_t i) {
+      const size_t k = i * 2 + pass % 2;
+      results[k] = k + 1 < n && move(k);
+    });
+    moved = std::count(results.begin(), results.end(), 1) > 0;
+  }
+}
+
 }  // namespace
 
 void RefineBlocks(const ZopfliOptions& options, const unsigned char* in, std::vector<Block>* blocks) {
@@ -522,16 +605,8 @@ void RefineBlocks(const ZopfliOptions& options, const unsigned char* in, std::ve
   });
   refiner.Join(&refined);
 
-  /* Neighbors can not be changed at the same time, so this alternates between the even and
-  the odd boundaries. */
-  bool moved = thorough;
-  for (int pass = 0; pass < 4 && moved; pass++) {
-    std::vector<char> results(refined.size());
-    RunJobs(refined.size() / 2, threads, [&](size_t i) {
-      const size_t k = i * 2 + pass % 2;
-      results[k] = k + 1 < refined.size() && refiner.MoveBoundary(&refined[k], &refined[k + 1]);
-    });
-    moved = pass == 0 || std::count(results.begin(), results.end(), 1) > 0;
+  if (thorough) {
+    MoveBoundaries(refined.size(), threads, 4, [&](size_t i) {return refiner.MoveBoundary(&refined[i], &refined[i + 1]);});
   }
 
   std::vector<std::vector<Block> > parts(refined.size());
@@ -552,4 +627,7 @@ void RefineBlocks(const ZopfliOptions& options, const unsigned char* in, std::ve
   for (std::vector<Block>& part : parts) {
     for (Block& block : part) blocks->push_back(std::move(block));
   }
+
+  MoveBoundaries(blocks->size(), threads, 4, [&](size_t i) {return refiner.MoveFinalBoundary(&(*blocks)[i], &(*blocks)[i + 1]);});
+  RunJobs(blocks->size(), threads, [&](size_t i) {refiner.ImproveCode(&(*blocks)[i]);});
 }

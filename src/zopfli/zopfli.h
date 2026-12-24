@@ -80,7 +80,7 @@ struct ZopfliOptions {
   /* The parser for the block splitter uses matches of at least this length right away. */
   unsigned greed;
 
-  /* Tries several ways to choose the code lengths. */
+  /* 1 tries several ways to choose the code lengths, 2 also searches for better ones. */
   unsigned advanced;
 };
 

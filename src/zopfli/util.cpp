@@ -98,5 +98,5 @@ void ZopfliInitOptions(ZopfliOptions* options, unsigned mode, unsigned multithre
   as long for another 0.005%. */
   options->ultra = ultra != UINT_MAX ? ultra : mode >= 5;
   options->greed = isPNG && mode <= 3 ? 50 : 258;
-  options->advanced = mode >= 5;
+  options->advanced = mode >= 5 ? 2 : 1;
 }

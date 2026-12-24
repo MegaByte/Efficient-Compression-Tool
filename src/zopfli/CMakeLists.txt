@@ -9,6 +9,7 @@ add_library(zopfli
 	refine.cpp
 	squeeze.cpp
 	tree.cpp
+	treesearch.cpp
 	util.cpp
 
 	blocksplitter.h
@@ -21,6 +22,7 @@ add_library(zopfli
 	refine.h
 	squeeze.h
 	tree.h
+	treesearch.h
 	util.h
 	zopfli.h)
 
