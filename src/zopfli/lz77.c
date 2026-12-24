@@ -171,8 +171,11 @@ static void LZ4HC_init (LZ4HC_Data_Structure* hc4, const BYTE* start)
   memset((void*)hc4->hashTable, 0, sizeof(hc4->hashTable));
   memset(hc4->chainTable, 0xFF, sizeof(hc4->chainTable));
 
+  /* Indices are positions relative to start, plus MAXD, so that 0 still
+     reads as "no entry". base itself stays at start: start - MAXD would be a
+     pointer before the buffer, which is undefined. */
   hc4->nextToUpdate = MAXD;
-  hc4->base = start - MAXD;
+  hc4->base = start;
 }
 static void LZ4HC_init3 (LZ3HC_Data_Structure* hc4, const BYTE* start)
 {
@@ -180,7 +183,7 @@ static void LZ4HC_init3 (LZ3HC_Data_Structure* hc4, const BYTE* start)
   memset(hc4->chainTable, 0xFF, sizeof(hc4->chainTable));
 
   hc4->nextToUpdate = MAXD3;
-  hc4->base = start - MAXD3;
+  hc4->base = start;
 }
 
 /* Update chains up to ip (excluded) */
@@ -190,12 +193,12 @@ static void LZ4HC_Insert (LZ4HC_Data_Structure* hc4, const BYTE* ip)
   U32* HashTable  = hc4->hashTable;
 
   const BYTE* const base = hc4->base;
-  const U32 target = (U32)(ip - base);
+  const U32 target = (U32)(ip - base) + MAXD;
   U32 idx = hc4->nextToUpdate;
 
   while(idx < target)
   {
-    U32 h = LZ4HC_hashPtr(base+idx);
+    U32 h = LZ4HC_hashPtr(base + (idx - MAXD));
     U32 delta = idx - HashTable[h];
     if (delta>MAX_DISTANCE) delta = MAX_DISTANCE;
     chainTable[idx & MAX_DISTANCE] = (U16)delta;
@@ -212,13 +215,13 @@ static void LZ4HC_Insert3 (LZ3HC_Data_Structure* hc4, const BYTE* ip)
   U32* HashTable  = hc4->hashTable;
 
   const BYTE* const base = hc4->base;
-  const U32 target = (U32)(ip - base);
+  const U32 target = (U32)(ip - base) + MAXD3;
   U32 idx = hc4->nextToUpdate;
 
   if (target - idx > MAX_DISTANCE3) {idx = target - MAX_DISTANCE3;}
   while(idx < target)
   {
-    U32 h = LZ4HC_hashPtr3(base+idx);
+    U32 h = LZ4HC_hashPtr3(base + (idx - MAXD3));
     U32 delta = idx - HashTable[h];
     if (delta>MAX_DISTANCE3) delta = MAX_DISTANCE3;
     chainTable[idx & MAX_DISTANCE3] = (U16)delta;
@@ -236,8 +239,8 @@ static int LZ4HC_InsertAndFindBestMatch(LZ4HC_Data_Structure* hc4,   /* Index ta
   U16* const chainTable = hc4->chainTable;
   U32* const HashTable = hc4->hashTable;
   const BYTE* const base = hc4->base;
-  const BYTE* base2 = base + ml - 3;
-  const U32 lowLimit = (2 * MAXD > (U32)(ip-base)) ? MAXD : (U32)(ip - base) - (MAXD - 1);
+  const U32 offset = (U32)(ip - base);
+  const U32 lowLimit = offset < MAXD ? MAXD : offset + 1;
   const BYTE* match;
   int nbAttempts = 650; //PNG 650//ENWIK 600/700
 
@@ -250,17 +253,18 @@ static int LZ4HC_InsertAndFindBestMatch(LZ4HC_Data_Structure* hc4,   /* Index ta
 
   while ((matchIndex>=lowLimit) && nbAttempts)
   {
-    match = base + matchIndex;
-    if (ECTLoadU32(base2 + matchIndex) == end && ECTLoadU32(base + matchIndex) == start)
+    match = base + (matchIndex - MAXD);
+    if (ECTLoadU32(match + ml - 3) == end && ECTLoadU32(match) == start)
     {
-      size_t mlt = GetMatch(ip + 2, base + matchIndex + 2, iLimit) - ip;
+      size_t mlt = GetMatch(ip + 2, match + 2, iLimit) - ip;
 
       if (mlt > ml) { ml = mlt; *matchpos = match;
-        if (ip + ml == iLimit || ml == ZOPFLI_MAX_MATCH){
+        /* Nothing can beat a match that already runs to iLimit (which is at
+           most ZOPFLI_MAX_MATCH away), and the loads below would read past it. */
+        if (ip + ml == iLimit){
           return (int)ml;
         }
         end = ECTLoadU32(ip + ml - 3);
-        base2 = base + ml - 3;
 
         if(HashTable[LZ4HC_hashPtr(ip + ml - 3)] < (lowLimit + ml - 3)) {return ml;}
       }
@@ -278,7 +282,8 @@ static int LZ4HC_InsertAndFindBestMatch3 (LZ3HC_Data_Structure* hc4,   /* Index 
   U16* const chainTable = hc4->chainTable;
   U32* const HashTable = hc4->hashTable;
   const BYTE* const base = hc4->base;
-  const U32 lowLimit = (2 * MAXD3 > (U32)(ip-base)) ? MAXD3 : (U32)(ip - base) - (MAXD3 - 1);
+  const U32 offset = (U32)(ip - base);
+  const U32 lowLimit = offset < MAXD3 ? MAXD3 : offset + 1;
 
   /* HC3 match finder */
   LZ4HC_Insert3(hc4, ip);
@@ -287,7 +292,7 @@ static int LZ4HC_InsertAndFindBestMatch3 (LZ3HC_Data_Structure* hc4,   /* Index 
 
   while ((matchIndex>=lowLimit))
   {
-    const BYTE* match = base + matchIndex;
+    const BYTE* match = base + (matchIndex - MAXD3);
     if (ECTLoadLE24(match) == val) { *matchpos = match;  return 3;}
     matchIndex -= chainTable[matchIndex & MAX_DISTANCE3];
   }

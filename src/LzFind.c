@@ -59,7 +59,9 @@ static unsigned short * GetMatches(UInt32 lenLimit, UInt32 curMatch, UInt32 pos,
     if (pb[len] == cur[len])
     {
       ++len;
-      if (pb[len] == cur[len])
+      /* len can reach lenLimit here, and cur[lenLimit] may be past the input.
+         Either way the match length is lenLimit, so skip the compare. */
+      if (len < lenLimit && pb[len] == cur[len])
       {
         len = GetMatch(&cur[len], &pb[len], cur + lenLimit) - cur;
       }
@@ -103,6 +105,11 @@ static unsigned short * GetMatches3(UInt32 curMatch, UInt32 pos, const Byte *cur
   for (;;)
   {
     UInt32 delta = pos - curMatch;
+    if (delta >= ZOPFLI_WINDOW_SIZE)
+    {
+      *ptr0 = *ptr1 = 0;
+      return distances;
+    }
     UInt32 *pair = son + (((_cyclicBufferPos + ZOPFLI_WINDOW_SIZE - delta) & 32767) << 1);
     if (delta == dist_258) {
         *distances++ = ZOPFLI_MAX_MATCH;
@@ -116,7 +123,7 @@ static unsigned short * GetMatches3(UInt32 curMatch, UInt32 pos, const Byte *cur
     if (pb[len] == cur[len])
     {
       ++len;
-      if (pb[len] == cur[len])
+      if (len < ZOPFLI_MAX_MATCH && pb[len] == cur[len])
       {
         len = GetMatch(&cur[len], &pb[len], cur + ZOPFLI_MAX_MATCH) - cur;
       }
@@ -200,7 +207,9 @@ static unsigned short * GetMatches2(UInt32 lenLimit, UInt32 curMatch, UInt32 pos
     if (pb[len] == cur[len])
     {
       ++len;
-      if (pb[len] == cur[len])
+      /* len can reach lenLimit here, and cur[lenLimit] may be past the input.
+         Either way the match length is lenLimit, so skip the compare. */
+      if (len < lenLimit && pb[len] == cur[len])
       {
         len = GetMatch(&cur[len], &pb[len], cur + lenLimit) - cur;
       }

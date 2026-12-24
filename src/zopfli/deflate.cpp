@@ -42,6 +42,20 @@ Author: jyrki.alakuijala@gmail.com (Jyrki Alakuijala)
 #endif
 
 /*
+The fast bit writer (AddBits/AddBits2 and the code reversal in AddLZ77Data) ORs
+whole little-endian 32-bit words into the output, so it needs a little-endian
+target with cheap unaligned access. x86 always qualifies; AArch64 only when it
+is little-endian (aarch64_be also defines __aarch64__). MSVC's ARM64 is
+little-endian.
+*/
+#if defined(__i386__) || defined(_M_IX86) || defined(__x86_64__) || defined(_M_X64) || defined(_M_ARM64) \
+    || (defined(__aarch64__) && defined(__BYTE_ORDER__) && __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__)
+#define ZOPFLI_FAST_BITWRITER 1
+#else
+#define ZOPFLI_FAST_BITWRITER 0
+#endif
+
+/*
 bp = bitpointer, always in range [0, 7].
 The outsize is number of necessary bytes to encode the bits.
 Given the value of bp and the amount of bytes, the amount of bits represented
@@ -57,8 +71,7 @@ static void AddBit(int bit,
 
 static void AddBits(unsigned symbol, unsigned length,
                     unsigned char* bp, unsigned char* out, size_t* outsize) {
-/* The fast writer requires little-endian 32-bit loads and stores. */
-#if defined(__i386__) || defined(_M_IX86) || defined(__x86_64__) || defined(_M_X64) || defined(__aarch64__) || defined(_M_ARM64)
+#if ZOPFLI_FAST_BITWRITER
   //Length must be nonzero.
     unsigned char* dst = &out[*outsize - (!!(*bp))];
     ECTStoreU32(dst, ECTLoadU32(dst) | (symbol << (*bp)));
@@ -683,7 +696,7 @@ static void AddLZ77Data(const unsigned short* litlens,
 /* arm64 keeps the fast bit-writer (ours); testlength is scoped to this branch
    because that is exactly where FAST_BITWRITER, and so its only use, lives
    (upstream's warning fix). */
-#if defined(__i386__) || defined(_M_IX86) || defined(__x86_64__) || defined(_M_X64) || defined(__aarch64__) || defined(_M_ARM64)
+#if ZOPFLI_FAST_BITWRITER
   size_t testlength = 0;
 
   for (i = 0; i < 30; i++){
@@ -2636,7 +2649,7 @@ static void DeflateSplittingFirst(const ZopfliOptions* options,
     }
     DeflateDynamicBlock(options, i == npoints && final, in, start, end,
                         bp, out, outsize, costmodelnotinited, &(statsp[i]),
-                        collect ? (twiceMode | 1) : twiceMode, stores + i, x);
+                        collect ? (twiceMode | 1) : twiceMode, stores ? stores + i : 0, x);
   }
   if (collect){
     MergeAndEmitBlocks(options, final, in, inend, bstart, stores, npoints + 1, btypes,

@@ -212,22 +212,30 @@ unsigned ZopfliGetLengthSymbol(unsigned l) {
   return table[l];
 }
 
+/* Columns follow ZopfliOptionsMin: numiterations, numstagnations, searchext,
+   filter_style, noblocksplit, trystatic, skipdynamic, noblocksplitlz.
+   numstagnations is not used: ZopfliInitOptions takes the stagnation count from
+   its caller. It was added to the struct without a column here, so every later
+   value took effect one field before the one it was chosen for, and
+   noblocksplitlz was 0. The modes have been tuned with the values in effect,
+   and moving them back makes gzip -3 0.1% larger and changes -9 by 0.01% at
+   most, so they stay where they are: searchext is 2 at -8 and 3 at -9. */
 static const ZopfliOptionsMin opt[8] =
 {
-  { 1, 0, 0, 2000,    0, 180,  800}, /* 2 */
+  { 1, 0, 0, 2000,    0, 180, 800, 0}, /* 2 */
   /* Mode 3 is the default. A single iteration parses only with the initial
      block-splitter cost model, which is catastrophic on some inputs (a
      134 KB periodic file compressed to 78 KB where gzip -9 gets 476 B, and
      ~17% worse than gzip -9 on ordinary source). A second iteration re-parses
      with statistics from the first and fixes it: -2.2% on the gzip corpus and
      -0.2% on PNG for ~8%/24% more time. */
-  { 2, 1, 0, 2000,    0, 180,  512}, /* 3 */
-  { 2, 1, 0, 2000,    0, 180,  512}, /* 4 */
-  { 3, 1, 1, 2000,    0, 180,  200}, /* 5 */
-  { 8, 1, 1, 1300,  800,  80,  200}, /* 6 */
-  {13, 1, 1, 1000, 1800,  80,  200}, /* 7 */
-  {40, 1, 2,  800, 2000,  80,  120}, /* 8 */
-  {60, 2, 3,  800, 3000,  80,  100}  /* 9 */
+  { 2, 1, 0, 2000,    0, 180, 512, 0}, /* 3 */
+  { 2, 1, 0, 2000,    0, 180, 512, 0}, /* 4 */
+  { 3, 1, 1, 2000,    0, 180, 200, 0}, /* 5 */
+  { 8, 1, 1, 1300,  800,  80, 200, 0}, /* 6 */
+  {13, 1, 1, 1000, 1800,  80, 200, 0}, /* 7 */
+  {40, 1, 2,  800, 2000,  80, 120, 0}, /* 8 */
+  {60, 2, 3,  800, 3000,  80, 100, 0}  /* 9 */
 };
 
 void ZopfliInitOptions(ZopfliOptions* options, unsigned _mode, unsigned multithreading, unsigned isPNG, unsigned iterations, unsigned stagnations, unsigned ultra) {

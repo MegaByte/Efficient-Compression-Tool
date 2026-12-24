@@ -25,6 +25,19 @@
 #endif
 
 #ifdef __GNUC__
+/* Index of the first differing byte, in memory order, of two 8-byte words loaded
+   with ECTLoadU64, from their XOR. That is its lowest set byte on a
+   little-endian host and its highest on a big-endian one. */
+static inline unsigned ZopfliFirstDiffByte(uint64_t x) {
+#if defined(__BYTE_ORDER__) && __BYTE_ORDER__ == __ORDER_BIG_ENDIAN__
+  return (unsigned)__builtin_clzll(x) >> 3;
+#else
+  return (unsigned)__builtin_ctzll(x) >> 3;
+#endif
+}
+#endif
+
+#ifdef __GNUC__
 __attribute__ ((always_inline, hot))
 #elif defined(_MSC_VER)
 __forceinline
@@ -43,13 +56,13 @@ static inline const unsigned char* GetMatch(const unsigned char* _RESTRICT scan,
     uint64_t mv = ECTLoadU64(match);
     uint64_t xor = sv ^ mv;
     if (xor) {
-      return scan + (__builtin_ctzll(xor) >> 3);
+      return scan + ZopfliFirstDiffByte(xor);
     }
     sv = ECTLoadU64(scan + 8);
     mv = ECTLoadU64(match + 8);
     xor = sv ^ mv;
     if (xor) {
-      return scan + 8 + (__builtin_ctzll(xor) >> 3);
+      return scan + 8 + ZopfliFirstDiffByte(xor);
     }
     scan += 16;
     match += 16;
@@ -58,7 +71,7 @@ static inline const unsigned char* GetMatch(const unsigned char* _RESTRICT scan,
   if ((size_t)(end - scan) >= 8) {
     uint64_t xor = ECTLoadU64(scan) ^ ECTLoadU64(match);
     if (xor) {
-      return scan + (__builtin_ctzll(xor) >> 3);
+      return scan + ZopfliFirstDiffByte(xor);
     }
     scan += 8;
     match += 8;
