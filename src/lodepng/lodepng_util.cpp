@@ -64,6 +64,8 @@ unsigned getChunks(std::vector<std::string> names[3],
       //the palette -- dropping unused entries, reordering it, or leaving the
       //colour type entirely -- which would leave the histogram pointing at
       //different colours than it was measured from.
+    } else if(name == "iDOT") {
+      //Apple's index into IDAT, which no longer fits after a new encode
     } else if(name == "IEND") {
       break; // anything after IEND is not part of the PNG or the 3 groups here.
     } else {

@@ -54,20 +54,27 @@ struct ECTOptions{
   unsigned Ultra = UINT_MAX;
 };
 
-/* Turns the pixels to match the file's eXIf orientation and resets the tag.
-   Returns 0 if it rotated, 1 if there was nothing to do, -1 on error. */
+/* Turns the pixels to match the eXIf orientation and resets the tag. Returns 0 if
+   it did, 1 if there was nothing to do, -1 on error. */
 int PNGAutorotate(const char* Infile);
-/* Writes Infile turned by transform t, tagged so it still displays the same
-   way, and orders the eight transforms cheapest-looking first. */
+/* An image to try different orientations of. */
 struct PNGOrientCtx;
-/* Loads, decodes and ranks once; NULL for files the feature must leave alone
-   (animated, undecodable, unreadable). */
-PNGOrientCtx* PNGOrientOpen(const char* Infile, unsigned* order);
-int PNGWriteOriented(PNGOrientCtx* ctx, const char* Outfile, unsigned t, unsigned* final_tag);
+/* Reads Infile, and stores its orientation in tag and the eight orientations in
+   order, the most promising first. Returns NULL if the file has to be left alone
+   (animated or unreadable). */
+PNGOrientCtx* PNGOrientOpen(const char* Infile, unsigned* order, unsigned* tag, unsigned threads);
+/* Writes the image turned by orientation t to a temporary file, with the eXIf
+   orientation final_tag that makes it display as before. Returns 0 on success. */
+int PNGWriteOriented(PNGOrientCtx* ctx, unsigned t, unsigned* final_tag, std::string* tempfile);
 void PNGOrientClose(PNGOrientCtx* ctx);
-/* Puts the orientation back on a file -strip has just cleaned. */
+/* Adds an eXIf orientation to a file without eXIf. Returns 0 if it did, 1 if there
+   was nothing to do, -1 on error. */
 int PNGSetOrientation(const char* Infile, unsigned tag);
 int Optipng(unsigned level, const char * Infile, bool force_no_palette, unsigned clean_alpha);
+/* Replaces Infile with resultpng if that has the same pixels as origpng.
+   ignore_hidden allows different colors where both are fully transparent.
+   Returns 0 if the file was replaced, -1 if it was left as it was. */
+int VerifyAndReplace(const char* Infile, const std::vector<unsigned char>& origpng, const std::vector<unsigned char>& resultpng, bool ignore_hidden);
 /* Encodes Infile with each of the filter strategies (see LodePNGFilterStrategy)
    and replaces it with the smallest result. preselect drops those that lose a
    quick comparison. The genetic search (14) has to be on its own. It starts from

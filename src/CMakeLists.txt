@@ -43,6 +43,8 @@ add_executable(ect
   # Add headers so they get added to things like Xcode projects
   apng.h
   gztools.h
+  imagescore.h
+  parallel.h
   LzFind.h
   main.h
   pngusr.h

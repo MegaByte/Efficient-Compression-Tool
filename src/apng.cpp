@@ -46,6 +46,7 @@
 #include <cstdlib>
 #include <string>
 
+#include "imagescore.h"
 #include "main.h"
 #include "parallel.h"
 #include "support.h"
@@ -141,7 +142,7 @@ struct Animation {
   std::vector<Frame> frames;
   /* Ancillary chunks bucketed as lodepng::getChunks does: 0 = IHDR..PLTE,
      1 = PLTE..IDAT, 2 = IDAT..IEND. `modedep` holds the ones that describe the
-     colour mode (sBIT, bKGD), which are only kept if the mode does not move. */
+     colour mode (sBIT, bKGD, hIST), which are only kept if the mode does not move. */
   std::vector<std::vector<unsigned char> > anc[3];
   std::vector<std::vector<unsigned char> > modedep[3];
 };
@@ -229,9 +230,9 @@ bool ParseAPNG(const std::vector<unsigned char>& png, Animation* a) {
       location = 2;
     } else if (!memcmp(type, "IEND", 4)) {
       break;
-    } else if (!memcmp(type, "sBIT", 4) || !memcmp(type, "bKGD", 4)) {
+    } else if (!memcmp(type, "sBIT", 4) || !memcmp(type, "bKGD", 4) || !memcmp(type, "hIST", 4)) {
       a->modedep[location].push_back(std::vector<unsigned char>(&png[i], &png[i] + len + 12));
-    } else {
+    } else if (memcmp(type, "iDOT", 4)) {  // Apple's index into IDAT is wrong after a new encode
       a->anc[location].push_back(std::vector<unsigned char>(&png[i], &png[i] + len + 12));
     }
     i += 12 + (size_t)len;
@@ -531,73 +532,6 @@ bool SameAnimation(const Animation& a, const std::vector<unsigned char>& start_a
 }
 
 // ---------------------------------------------------------------------------
-// Cheap size proxy, used to rank regions, blend ops and dispose ops
-// ---------------------------------------------------------------------------
-
-/* Really encoding every candidate would cost more than the final pass, so
-   candidates are ranked with the classic minimum-sum-of-absolute-differences
-   filter plus a fast deflate. It only has to order candidates, and it sees the
-   same pixels the real encoder will. */
-class ProxyScorer {
- public:
-  ProxyScorer() : c_(libdeflate_alloc_compressor(6)) {}
-  ~ProxyScorer() { if (c_) libdeflate_free_compressor(c_); }
-
-  size_t Score(const unsigned char* rgba, unsigned w, unsigned h, unsigned pb) {
-    size_t linebytes = (size_t)w * pb;
-    if (!c_) return linebytes * h;
-    filtered_.resize((linebytes + 1) * h);
-    const unsigned char* prev = 0;
-    for (unsigned r = 0; r < h; r++) {
-      const unsigned char* line = rgba + (size_t)r * linebytes;
-      unsigned char* out = &filtered_[(linebytes + 1) * r];
-      unsigned char best = 0;
-      unsigned long long bestsum = ~0ull;
-      for (unsigned char type = 0; type < 5; type++) {
-        unsigned long long sum = 0;
-        for (size_t k = 0; k < linebytes && sum < bestsum; k++) {
-          unsigned char v = Residual(line, prev, k, type, pb);
-          sum += v < 128 ? v : 256u - v;
-        }
-        if (sum < bestsum) { bestsum = sum; best = type; }
-      }
-      out[0] = best;
-      for (size_t k = 0; k < linebytes; k++) out[1 + k] = Residual(line, prev, k, best, pb);
-      prev = line;
-    }
-    size_t bound = libdeflate_deflate_compress_bound(c_, filtered_.size());
-    if (packed_.size() < bound) packed_.resize(bound);
-    size_t n = libdeflate_deflate_compress(c_, &filtered_[0], filtered_.size(), &packed_[0], packed_.size());
-    return n ? n : filtered_.size();
-  }
-
- private:
-  static unsigned char Residual(const unsigned char* line, const unsigned char* prev, size_t k,
-                                unsigned char type, size_t bpp) {
-    unsigned a = k >= bpp ? line[k - bpp] : 0;
-    unsigned b = prev ? prev[k] : 0;
-    unsigned c = (prev && k >= bpp) ? prev[k - bpp] : 0;
-    switch (type) {
-      case 1: return (unsigned char)(line[k] - a);
-      case 2: return (unsigned char)(line[k] - b);
-      case 3: return (unsigned char)(line[k] - ((a + b) >> 1));
-      case 4: {
-        int p = (int)a + (int)b - (int)c;
-        int pa = p > (int)a ? p - (int)a : (int)a - p;
-        int pb = p > (int)b ? p - (int)b : (int)b - p;
-        int pc = p > (int)c ? p - (int)c : (int)c - p;
-        unsigned pred = (pa <= pb && pa <= pc) ? a : (pb <= pc ? b : c);
-        return (unsigned char)(line[k] - pred);
-      }
-      default: return line[k];
-    }
-  }
-  struct libdeflate_compressor* c_;
-  std::vector<unsigned char> filtered_;
-  std::vector<unsigned char> packed_;
-};
-
-// ---------------------------------------------------------------------------
 // Region and blend derivation
 // ---------------------------------------------------------------------------
 
@@ -650,7 +584,7 @@ bool DiffBox(const unsigned char* dst, const unsigned char* target, unsigned cw,
    more in a poorer shared mode than the better blend choice bought back. The
    proxy decides. */
 void DeriveFrame(const unsigned char* dst, const unsigned char* target, unsigned cw, unsigned ch,
-                 unsigned pb, bool force_full, bool allow_over, ProxyScorer* scorer, Candidate* out) {
+                 unsigned pb, bool force_full, bool allow_over, ImageScorer* scorer, Candidate* out) {
   unsigned x0, y0, x1, y1;
   /* Nothing changed: the frame still has to exist, because it carries the
      delay, but a zero-sized one is illegal. One transparent pixel is the
@@ -726,14 +660,14 @@ void DeriveFrame(const unsigned char* dst, const unsigned char* target, unsigned
     }
   }
 
-  size_t plain_cost = scorer->Score(&plain[0], w, h, pb);
+  size_t plain_cost = scorer->Score(&plain[0], (size_t)w * pb, h, pb);
   size_t best_cost = plain_cost;
   int best = 0;
   if (over_ok) {
-    size_t over_cost = scorer->Score(&over[0], w, h, pb);
+    size_t over_cost = scorer->Score(&over[0], (size_t)w * pb, h, pb);
     if (over_cost <= best_cost) { best_cost = over_cost; best = 1; }
     if (mixed_ok) {
-      size_t mixed_cost = scorer->Score(&mixed[0], w, h, pb);
+      size_t mixed_cost = scorer->Score(&mixed[0], (size_t)w * pb, h, pb);
       if (mixed_cost < best_cost) { best_cost = mixed_cost; best = 2; }
     }
   }
@@ -817,7 +751,7 @@ bool DeriveFrames(const Animation& a, bool zero_hidden, std::vector<OutFrame>* o
   const unsigned cw = a.w, ch = a.h;
   const size_t pixels = (size_t)cw * ch;
   const unsigned pb = PixelBytes(a);
-  ProxyScorer scorer;
+  ImageScorer scorer(6);
   const unsigned beam = DisposeBeam(pixels * pb);
 
   /* A live path: the canvas its next frame draws onto, the cost of everything
@@ -1022,24 +956,17 @@ bool SetPalette(LodePNGColorMode* mode, const unsigned char* rgba, size_t count)
 
 /* The fallback when the atlas is too large to build: derive the mode from
    statistics accumulated frame by frame, which needs no extra memory. */
-bool ModeFromStats(const LodePNGColorStats& stats, LodePNGColorMode* mode) {
-  if (stats.bits == 16) {
-    /* A PLTE entry is 8-bit, so a palette is not on offer, and anything
-       narrower than 16 would drop samples. */
-    mode->colortype = stats.colored ? (stats.alpha ? LCT_RGBA : LCT_RGB)
-                                    : (stats.alpha ? LCT_GREY_ALPHA : LCT_GREY);
-    mode->bitdepth = 16;
-    return true;
-  }
-  if (stats.numcolors <= 256) {
+bool ModeFromStats(const LodePNGColorStats& stats, LodePNGColorFamily family, LodePNGColorMode* mode) {
+  const bool gray = !stats.colored && family != LCF_NOT_GRAY;
+  // A PLTE entry is 8-bit, so there is no palette for 16-bit samples.
+  if (stats.bits != 16 && stats.numcolors <= 256 && !(gray && family == LCF_GRAY)) {
     if (!SetPalette(mode, stats.palette, stats.numcolors)) return false;
     mode->colortype = LCT_PALETTE;
     mode->bitdepth = stats.numcolors <= 2 ? 1 : stats.numcolors <= 4 ? 2 : stats.numcolors <= 16 ? 4 : 8;
     return true;
   }
-  mode->colortype = stats.colored ? (stats.alpha ? LCT_RGBA : LCT_RGB)
-                                  : (stats.alpha ? LCT_GREY_ALPHA : LCT_GREY);
-  mode->bitdepth = 8;
+  mode->colortype = gray ? (stats.alpha ? LCT_GREY_ALPHA : LCT_GREY) : (stats.alpha ? LCT_RGBA : LCT_RGB);
+  mode->bitdepth = stats.bits == 16 ? 16 : 8;
   return true;
 }
 
@@ -1070,112 +997,126 @@ unsigned SelectionDeflate(unsigned char** out, size_t* outsize, const unsigned c
   return 0;
 }
 
+struct ColorMode : LodePNGColorMode {
+  ColorMode() { lodepng_color_mode_init(this); }
+  ColorMode(const ColorMode& other) {
+    lodepng_color_mode_init(this);
+    lodepng_color_mode_copy(this, &other);
+  }
+  ColorMode& operator=(const ColorMode& other) {
+    lodepng_color_mode_copy(this, &other);
+    return *this;
+  }
+  ~ColorMode() { lodepng_color_mode_cleanup(this); }
+};
+
+/* The size of an image encoded in a color mode, by a quick encoder. */
+size_t SizeInMode(const std::vector<unsigned char>& pixels, unsigned w, unsigned h, unsigned bitdepth,
+                  const LodePNGColorMode& mode) {
+  lodepng::State s;
+  s.info_raw.bitdepth = bitdepth;
+  s.encoder.zlibsettings.custom_deflate = SelectionDeflate;
+  s.encoder.auto_convert = 0;
+  s.encoder.quiet = 1;
+  s.encoder.filter_strategy = LFS_INCREMENTAL;
+  lodepng_color_mode_copy(&s.info_png.color, &mode);
+  LodePNGPaletteSettings p;
+  p.order = LPOS_NONE;
+  p.dedup = 0;
+  std::vector<unsigned char> png;
+  return lodepng::encode(png, &pixels[0], pixels.size(), w, h, s, p) ? SIZE_MAX : png.size();
+}
+
+/* Picks the color mode for the whole animation by encoding an atlas of all frames
+   in the modes that come into question. */
 bool ChooseColorMode(const std::vector<OutFrame>& frames, const std::vector<unsigned char>& still,
                      unsigned still_w, unsigned still_h, unsigned pb, const ECTOptions& opt,
-                     LodePNGColorMode* mode) {
+                     LodePNGColorFamily family, unsigned threads, LodePNGColorMode* mode) {
+  ColorMode raw;
+  raw.bitdepth = pb == 8 ? 16 : 8;
+  LodePNGColorStats stats;
+  lodepng_color_stats_init(&stats);
   std::vector<unsigned char> atlas;
-  unsigned aw = 0, ah = 0;
-  bool have = false;
-  if (BuildAtlas(frames, still, still_w, still_h, pb, &atlas, &aw, &ah)) {
-    lodepng::State s;
-    /* out_mode is outside what lodepng_state_init sets up; an auto_convert
-       encode inits it before writing, but it has to be valid beforehand in
-       case an encode fails earlier than that. */
-    lodepng_color_mode_init(&s.out_mode);
-    s.info_raw.bitdepth = pb == 8 ? 16 : 8;  // the atlas is in the animation's own samples
-    s.encoder.zlibsettings.custom_deflate = SelectionDeflate;
-    s.encoder.auto_convert = 1;
-    s.encoder.quiet = 1;
-    s.encoder.filter_strategy = LFS_INCREMENTAL;
-    LodePNGPaletteSettings p;
-    p.order = LPOS_NONE;
-    p.dedup = 0;
-    std::vector<unsigned char> tmp;
-    size_t bestsize = (size_t)-1;
-    /* div is the threshold auto_choose_color weighs a palette against a direct
-       colour type with, and the still encoder learned not to pick it by mode:
-       tying it to the level made -9 choose a worse colour type than -3 on the
-       same image. All of the thresholds ECT uses are measured against each
-       other instead, on an atlas of every frame. */
-    static const unsigned kDivs[] = {6, 3, 2};
-    unsigned bestdiv = kDivs[0];
-    for (size_t i = 0; i < sizeof(kDivs) / sizeof(kDivs[0]); i++) {
-      s.div = kDivs[i];
-      tmp.clear();
-      if (!lodepng::encode(tmp, &atlas[0], atlas.size(), aw, ah, s, p) && tmp.size() < bestsize) {
-        bestsize = tmp.size();
-        lodepng_color_mode_copy(mode, &s.out_mode);
-        bestdiv = kDivs[i];
-        have = true;
-      }
-      lodepng_color_mode_cleanup(&s.out_mode);
-    }
-    s.div = bestdiv;
-    /* Palette order is a property of the one shared PLTE, so it is searched
-       over the whole animation rather than per frame. */
-    if (have && mode->colortype == LCT_PALETTE && mode->palettesize > 1) {
-      unsigned budget = opt.palette_sort ? opt.palette_sort : ((opt.Mode % 10000) >= 4 ? 3 : 1);
-      p.dedup = lodepng_palette_dedup_new();
-      unsigned tried = 0;
-      for (unsigned t = 0; t < ECTPaletteTrialCount() && tried < budget; t++) {
-        int k[4];
-        ECTPaletteTrial(t, k);
-        if (k[2] && !lodepng_can_have_alpha(mode)) continue;
-        p.order = (LodePNGPaletteOrderStrategy)k[0];
-        p.priority = (LodePNGPalettePriorityStrategy)k[1];
-        p.trans = (LodePNGPaletteTransparencyStrategy)k[2];
-        p.direction = (LodePNGPaletteDirectionStrategy)k[3];
-        tmp.clear();
-        if (!lodepng::encode(tmp, &atlas[0], atlas.size(), aw, ah, s, p) && !s.note && tmp.size() < bestsize) {
-          bestsize = tmp.size();
-          lodepng_color_mode_copy(mode, &s.out_mode);
-        }
-        lodepng_color_mode_cleanup(&s.out_mode);
-        tried++;
-      }
-      lodepng_palette_dedup_free(p.dedup);
-      p.dedup = 0;
-    }
-    /* The palette bit depth is the theoretical minimum for the colour count,
-       never a measured choice. Sub-byte packing saves raw bytes but breaks
-       byte alignment, so filters and LZ77 both end up working on interleaved
-       samples; the 8-bit form often wins anyway. Same competing encode the
-       still path runs, scored over every frame at once. */
-    if (have && mode->colortype == LCT_PALETTE && mode->bitdepth < 8) {
-      lodepng::State s8;
-      lodepng_color_mode_init(&s8.out_mode);
-      s8.encoder.zlibsettings.custom_deflate = SelectionDeflate;
-      s8.encoder.auto_convert = 0;
-      s8.encoder.quiet = 1;
-      s8.encoder.filter_strategy = LFS_INCREMENTAL;
-      s8.info_raw.bitdepth = pb == 8 ? 16 : 8;
-      s8.div = bestdiv;
-      lodepng_color_mode_copy(&s8.info_png.color, mode);
-      s8.info_png.color.bitdepth = 8;
-      LodePNGPaletteSettings p8;
-      p8.order = LPOS_NONE;
-      p8.dedup = 0;
-      tmp.clear();
-      if (!lodepng::encode(tmp, &atlas[0], atlas.size(), aw, ah, s8, p8) && tmp.size() < bestsize) {
-        bestsize = tmp.size();
-        mode->bitdepth = 8;
-      }
-    }
-  }
-  if (!have) {
-    LodePNGColorStats stats;
-    lodepng_color_stats_init(&stats);
-    LodePNGColorMode raw;
-    lodepng_color_mode_init(&raw);
-    raw.bitdepth = pb == 8 ? 16 : 8;
+  unsigned w = 0, h = 0;
+  if (!BuildAtlas(frames, still, still_w, still_h, pb, &atlas, &w, &h)) {
     for (size_t i = 0; i < frames.size(); i++) {
       lodepng_compute_color_stats(&stats, &frames[i].pixels[0], frames[i].w, frames[i].h, &raw);
     }
     if (!still.empty()) lodepng_compute_color_stats(&stats, &still[0], still_w, still_h, &raw);
-    lodepng_color_mode_cleanup(&raw);
-    have = ModeFromStats(stats, mode);
+    return ModeFromStats(stats, family, mode);
   }
-  return have;
+  if (lodepng_compute_color_stats(&stats, &atlas[0], w, h, &raw)) return false;
+
+  std::vector<ColorMode> modes;
+  std::vector<size_t> sizes;
+  auto measure = [&]() {
+    const size_t known = sizes.size();
+    sizes.resize(modes.size());
+    RunJobs(modes.size() - known, threads, [&](size_t i) {
+      sizes[known + i] = SizeInMode(atlas, w, h, raw.bitdepth, modes[known + i]);
+    });
+  };
+  auto add = [&](const ColorMode& candidate) {
+    for (const ColorMode& m : modes) {
+      if (lodepng_color_mode_equal(&m, &candidate)) return;
+    }
+    modes.push_back(candidate);
+  };
+
+  /* How large an image has to be for a palette to pay off cannot be told from the
+     number of colors. All thresholds that the still path uses are tried. */
+  for (unsigned div : {6, 3, 2}) {
+    ColorMode candidate;
+    if (lodepng_auto_choose_color(&candidate, &stats, div, family)) return false;
+    add(candidate);
+  }
+  if (modes.size() > 1 || modes[0].colortype == LCT_PALETTE) {
+    measure();
+    size_t best = std::min_element(sizes.begin(), sizes.end()) - sizes.begin();
+    if (sizes[best] == SIZE_MAX) return false;
+
+    /* The order of the palette and whether its indexes are packed matter as well.
+       Packed ones are shorter, but filters and deflate work on whole bytes. */
+    const ColorMode palette = modes[best];
+    if (palette.colortype == LCT_PALETTE && palette.palettesize > 1) {
+      std::vector<ColorMode> sorted;
+      std::vector<LodePNGPaletteSettings> orders;
+      const unsigned budget = opt.palette_sort ? opt.palette_sort : opt.Mode % 10000 >= 4 ? 3 : 1;
+      for (unsigned t = 0; t < ECTPaletteTrialCount() && orders.size() < budget; t++) {
+        int k[4];
+        ECTPaletteTrial(t, k);
+        if (k[2] && !lodepng_can_have_alpha(&palette)) continue;
+        LodePNGPaletteSettings p;
+        p.order = (LodePNGPaletteOrderStrategy)k[0];
+        p.priority = (LodePNGPalettePriorityStrategy)k[1];
+        p.trans = (LodePNGPaletteTransparencyStrategy)k[2];
+        p.direction = (LodePNGPaletteDirectionStrategy)k[3];
+        p.dedup = 0;
+        orders.push_back(p);
+        sorted.push_back(palette);
+      }
+      std::vector<unsigned> errors(orders.size());
+      RunJobs(orders.size(), threads, [&](size_t i) {
+        errors[i] = lodepng_sort_palette(&sorted[i], &atlas[0], &raw, w, h, &orders[i]);
+      });
+      modes.assign(1, palette);
+      sizes = {sizes[best]};
+      for (size_t i = 0; i < sorted.size(); i++) {
+        if (!errors[i]) add(sorted[i]);
+      }
+      measure();
+      best = std::min_element(sizes.begin(), sizes.end()) - sizes.begin();
+    }
+    if (palette.colortype == LCT_PALETTE && modes[best].bitdepth < 8) {
+      ColorMode unpacked = modes[best];
+      unpacked.bitdepth = 8;
+      if (SizeInMode(atlas, w, h, raw.bitdepth, unpacked) < sizes[best]) {
+        modes[best] = unpacked;
+      }
+    }
+    return !lodepng_color_mode_copy(mode, &modes[best]);
+  }
+  return !lodepng_color_mode_copy(mode, &modes[0]);
 }
 
 // ---------------------------------------------------------------------------
@@ -1537,7 +1478,11 @@ int OptimizeAPNG(const char* Infile, const ECTOptions& opt, unsigned threads) {
   /* The chunks that come across untouched are still worth recompressing, and
      they do not depend on anything the frame work decides, so this runs once
      for whichever build path ends up producing the file. */
-  if (!opt.strip) ECTRecompressChunks(a.anc, opt);
+  LodePNGColorFamily family = LCF_ANY;
+  if (!opt.strip) {
+    ECTRecompressChunks(a.anc, opt);
+    family = ECTColorFamily(a.anc, a.colortype);
+  }
 
   /* Re-derive the frames from what the animation displays. Everything below is
      checked against the original. A partial-alpha OVER blend cannot be
@@ -1559,7 +1504,7 @@ int OptimizeAPNG(const char* Infile, const ECTOptions& opt, unsigned threads) {
   if (diffable) {
     LodePNGColorMode mode;
     lodepng_color_mode_init(&mode);
-    if (ChooseColorMode(frames, still_rgba, a.w, a.h, PixelBytes(a), opt, &mode)) {
+    if (ChooseColorMode(frames, still_rgba, a.w, a.h, PixelBytes(a), opt, family, threads, &mode)) {
       LodePNGColorMode raw;
       lodepng_color_mode_init(&raw);
       raw.bitdepth = a.bitdepth == 16 ? 16 : 8;
@@ -1595,6 +1540,12 @@ int OptimizeAPNG(const char* Infile, const ECTOptions& opt, unsigned threads) {
     bool good = ParseAPNG(result, &b) && b.w == a.w && b.h == a.h && b.num_plays == a.num_plays &&
                 SameAnimation(a, none, b, none, zero_hidden, vpb, &b_after_last);
     if (good) good = SameAnimation(a, after_last, b, b_after_last, zero_hidden, vpb);
+    if (good && !a.default_in_anim) {
+      std::vector<unsigned char> still;
+      good = !b.default_in_anim && !DecodeFrameRGBA(b, b.w, b.h, b.still, &still, vpb == 8 ? 16 : 8);
+      if (good && zero_hidden) ZeroHiddenRGB(&still[0], pixels, vpb);
+      good &= still == still_rgba;
+    }
     if (!good) {
       if (opt.SavingsCounter) {
         fprintf(stderr, "%s: APNG frame rewrite did not verify, keeping the original frame layout\n", Infile);

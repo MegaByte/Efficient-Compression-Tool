@@ -737,7 +737,7 @@ unsigned lodepng_color_mode_copy(LodePNGColorMode* dest, const LodePNGColorMode*
   return 0;
 }
 
-static int lodepng_color_mode_equal(const LodePNGColorMode* a, const LodePNGColorMode* b) {
+int lodepng_color_mode_equal(const LodePNGColorMode* a, const LodePNGColorMode* b) {
   size_t i;
   if(a->colortype != b->colortype) return 0;
   if(a->bitdepth != b->bitdepth) return 0;
@@ -2402,43 +2402,13 @@ static void optimize_palette(LodePNGColorMode* mode_out, const uint32_t* image,
       for(size_t pix = 0; pix < (size_t)w * h; pix++) { const unsigned char* c = (const unsigned char*)&image[pix]; idximg[pix] = (unsigned char)color_tree_get(&pt, c[0], c[1], c[2], c[3]); }
       color_tree_cleanup(&pt);
 
-      /* persistent fast deflate scorer */
-      z_stream zs; zs.zalloc = 0; zs.zfree = 0; zs.opaque = 0;
-      int zok = deflateInit2(&zs, 6, Z_DEFLATED, windowbits((size_t)(w + 1) * h), 8, Z_FILTERED) == Z_OK;
+      std::vector<unsigned char> indexes((size_t)w * h);
       std::vector<unsigned char> filt((size_t)(w + 1) * h);
-      std::vector<unsigned char> cur(w), prv(w), tmp(w);
 
       auto realfit = [&](const int* pos) -> double {
-        if(!zok) return 1e18;
-        size_t o = 0;
-        for(size_t y = 0; y < h; y++) {
-          for(size_t x = 0; x < w; x++) cur[x] = (unsigned char)pos[idximg[y * w + x]];
-          const unsigned char* pv = y ? &prv[0] : 0;
-          /* pick filter 0..4 by min sum of |signed residual| (minsum) */
-          int bestf = 0; long bests = -1;
-          for(int f = 0; f <= 4; f++) {
-            long s = 0;
-            for(size_t x = 0; x < w; x++) {
-              int v;
-              unsigned char a = x ? cur[x-1] : 0, b = pv ? pv[x] : 0, c2 = (x && pv) ? pv[x-1] : 0;
-              switch(f) { case 0: v = cur[x]; break; case 1: v = (unsigned char)(cur[x]-a); break;
-                case 2: v = (unsigned char)(cur[x]-b); break; case 3: v = (unsigned char)(cur[x]-((a+b)>>1)); break;
-                default: { int p0=a+b-c2, pa=abs(p0-a), pb=abs(p0-b), pc=abs(p0-c2); int pr=(pa<=pb&&pa<=pc)?a:(pb<=pc?b:c2); v=(unsigned char)(cur[x]-pr); } }
-              s += (v < 128) ? v : (256 - v);
-            }
-            if(bests < 0 || s < bests) { bests = s; bestf = f; }
-          }
-          filt[o++] = (unsigned char)bestf;
-          for(size_t x = 0; x < w; x++) {
-            unsigned char a = x ? cur[x-1] : 0, b = pv ? pv[x] : 0, c2 = (x && pv) ? pv[x-1] : 0;
-            switch(bestf) { case 0: tmp[x] = cur[x]; break; case 1: tmp[x] = (unsigned char)(cur[x]-a); break;
-              case 2: tmp[x] = (unsigned char)(cur[x]-b); break; case 3: tmp[x] = (unsigned char)(cur[x]-((a+b)>>1)); break;
-              default: { int p0=a+b-c2, pa=abs(p0-a), pb=abs(p0-b), pc=abs(p0-c2); int pr=(pa<=pb&&pa<=pc)?a:(pb<=pc?b:c2); tmp[x]=(unsigned char)(cur[x]-pr); } }
-          }
-          for(size_t x = 0; x < w; x++) filt[o++] = tmp[x];
-          prv.swap(cur);
-        }
-        return (double)GADeflateSize(&filt[0], o, 6);
+        for(size_t k = 0; k < indexes.size(); k++) indexes[k] = (unsigned char)pos[idximg[k]];
+        lodepng_filter_minsum(&filt[0], &indexes[0], w, h, 1);
+        return (double)GADeflateSize(&filt[0], filt.size(), 6);
       };
 
       uint64_t rs = 0x9e3779b97f4a7c15ULL;
@@ -2527,7 +2497,6 @@ static void optimize_palette(LodePNGColorMode* mode_out, const uint32_t* image,
         }
         pop.swap(np); fit.swap(nf);
       }
-      if(zok) deflateEnd(&zs);
       std::vector<int> pos(n); for(int p = 0; p < n; p++) pos[best[p]] = p;
       for(i = 0; i < count; i++) { sortfield[i] &= ~(uint64_t(0xFF) << 40); sortfield[i] |= uint64_t(pos[sortfield[i] & 0xFF] & 0xFF) << 40; }
     }
@@ -2542,6 +2511,21 @@ static void optimize_palette(LodePNGColorMode* mode_out, const uint32_t* image,
   color_tree_cleanup(&tree);
 }
 
+unsigned lodepng_sort_palette(LodePNGColorMode* mode, const unsigned char* image, const LodePNGColorMode* mode_raw,
+                              unsigned w, unsigned h, const LodePNGPaletteSettings* settings) {
+  if(mode->colortype != LCT_PALETTE || settings->order == LPOS_NONE) return 0;
+  LodePNGColorMode rgba;
+  lodepng_color_mode_init(&rgba); /*8-bit RGBA*/
+  std::vector<unsigned char> converted;
+  if(!lodepng_color_mode_equal(&rgba, mode_raw)) {
+    converted.resize((size_t)w * h * 4);
+    CERROR_TRY_RETURN(lodepng_convert(converted.data(), image, &rgba, mode_raw, w, h));
+    image = converted.data();
+  }
+  optimize_palette(mode, (const uint32_t*)image, w, h, settings->priority, settings->direction, settings->trans, settings->order);
+  return 0;
+}
+
 /*Computes a minimal PNG color model that can contain all colors as indicated by the stats.
 The stats should be computed with lodepng_compute_color_stats.
 mode_in is raw color profile of the image the stats were computed on, to copy palette order from when relevant.
@@ -2549,8 +2533,8 @@ Minimal PNG color model means the color type and bit depth that gives smallest a
 e.g. gray if only grayscale pixels, palette if less than 256 colors, color key if only single transparent color, ...
 This is used if auto_convert is enabled (it is by default).
 */
-static unsigned auto_choose_color(LodePNGColorMode* mode_out,
-                                   const LodePNGColorStats* stats, unsigned div) {
+unsigned lodepng_auto_choose_color(LodePNGColorMode* mode_out,
+                                   const LodePNGColorStats* stats, unsigned div, LodePNGColorFamily family) {
   unsigned error = 0;
   unsigned palettebits;
   size_t i, n;
@@ -2569,13 +2553,14 @@ static unsigned auto_choose_color(LodePNGColorMode* mode_out,
     if(bits < 8) bits = 8; /*PNG has no alphachannel modes with less than 8-bit per channel*/
   }
 
-  gray_ok = !stats->colored;
+  gray_ok = !stats->colored && family != LCF_NOT_GRAY;
   if(!gray_ok && bits < 8) bits = 8;
 
   n = stats->numcolors;
   palettebits = n <= 2 ? 1 : (n <= 4 ? 2 : (n <= 16 ? 4 : 8));
   palette_ok = n <= 256 && bits <= 8;
   if(8 + n * 4 > numpixels / div) palette_ok = 0; /*don't add palette overhead if image has only a few pixels*/
+  if(gray_ok && family == LCF_GRAY) palette_ok = 0;
   if(gray_ok && !alpha && bits <= palettebits && !stats->white) palette_ok = 0;  /*gray is less overhead*/
 
   if(palette_ok) {
@@ -2659,11 +2644,11 @@ static void Adam7_getpassvalues(unsigned passw[7], unsigned passh[7], size_t fil
   for(i = 0; i != 7; ++i) {
     /*if passw[i] is 0, it's 0 bytes, not 1 (no filtertype-byte)*/
     filter_passstart[i + 1] = filter_passstart[i]
-                            + ((passw[i] && passh[i]) ? passh[i] * (1u + (passw[i] * bpp + 7u) / 8u) : 0);
+                            + ((passw[i] && passh[i]) ? passh[i] * (1u + ((size_t)passw[i] * bpp + 7u) / 8u) : 0);
     /*bits padded if needed to fill full byte at end of each scanline*/
-    padded_passstart[i + 1] = padded_passstart[i] + passh[i] * ((passw[i] * bpp + 7u) / 8u);
+    padded_passstart[i + 1] = padded_passstart[i] + passh[i] * (((size_t)passw[i] * bpp + 7u) / 8u);
     /*only padded at end of reduced image*/
-    passstart[i + 1] = passstart[i] + (passh[i] * passw[i] * bpp + 7u) / 8u;
+    passstart[i + 1] = passstart[i] + ((size_t)passh[i] * passw[i] * bpp + 7u) / 8u;
   }
 }
 
@@ -2987,9 +2972,9 @@ static unsigned postProcessScanlines(unsigned char* out, unsigned char* in,
   if(bpp == 0) return 31; /*error: invalid colortype*/
 
   if(info_png->interlace_method == 0) {
-    if(bpp < 8 && w * bpp != ((w * bpp + 7u) / 8u) * 8u) {
+    if(bpp < 8 && ((size_t)w * bpp & 7u)) {
       CERROR_TRY_RETURN(unfilter(in, in, w, h, bpp));
-      removePaddingBits(out, in, w * bpp, ((w * bpp + 7u) / 8u) * 8u, h);
+      removePaddingBits(out, in, (size_t)w * bpp, (((size_t)w * bpp + 7u) / 8u) * 8u, h);
     }
     /*we can immediately filter into the out buffer, no other steps needed*/
     else CERROR_TRY_RETURN(unfilter(out, in, w, h, bpp));
@@ -3006,8 +2991,8 @@ static unsigned postProcessScanlines(unsigned char* out, unsigned char* in,
       if(bpp < 8) {
         /*remove padding bits in scanlines; after this there still may be padding
         bits between the different reduced images: each reduced image still starts nicely at a byte*/
-        removePaddingBits(&in[passstart[i]], &in[padded_passstart[i]], passw[i] * bpp,
-                          ((passw[i] * bpp + 7u) / 8u) * 8u, passh[i]);
+        removePaddingBits(&in[passstart[i]], &in[padded_passstart[i]], (size_t)passw[i] * bpp,
+                          (((size_t)passw[i] * bpp + 7u) / 8u) * 8u, passh[i]);
       }
     }
 
@@ -3789,6 +3774,36 @@ static void filterScanline(unsigned char* out, const unsigned char* scanline, co
       }
       break;
     default: return; /*invalid filter type given*/
+  }
+}
+
+void lodepng_filter_minsum(unsigned char* out, const unsigned char* in, size_t linebytes, size_t h, size_t bytewidth) {
+  std::vector<unsigned char> rows(5 * linebytes);
+  const unsigned char* prev = 0;
+  for(size_t y = 0; y < h; y++) {
+    unsigned best = 0;
+    size_t bestsum = 0;
+    for(unsigned type = 0; type < 5; type++) {
+      unsigned char* row = &rows[type * linebytes];
+      filterScanline(row, in, prev, linebytes, bytewidth, type);
+      size_t sum = 0;
+      for(size_t i = 0; i < linebytes;) {
+        /*32-bit sums are faster, and cannot overflow in a block of this size*/
+        const size_t end = std::min(linebytes, i + 65536);
+        unsigned part = 0;
+        for(; i < end; i++) part += row[i] < 128 ? row[i] : 256 - row[i];
+        sum += part;
+      }
+      if(!type || sum < bestsum) {
+        bestsum = sum;
+        best = type;
+      }
+    }
+    *out++ = best;
+    memcpy(out, &rows[best * linebytes], linebytes);
+    out += linebytes;
+    prev = in;
+    in += linebytes;
   }
 }
 
@@ -4820,7 +4835,7 @@ static void Adam7_interlace(unsigned char* out, const unsigned char* in, unsigne
 
   if(bpp >= 8) {
     for(i = 0; i != 7; ++i) {
-      unsigned x, y, b;
+      size_t x, y, b;
       size_t bytewidth = bpp / 8u;
       for(y = 0; y < passh[i]; ++y)
       for(x = 0; x < passw[i]; ++x) {
@@ -4833,9 +4848,9 @@ static void Adam7_interlace(unsigned char* out, const unsigned char* in, unsigne
     }
   } else /*bpp < 8: Adam7 with pixels < 8 bit is a bit trickier: with bit pointers*/ {
     for(i = 0; i != 7; ++i) {
-      unsigned x, y, b;
-      unsigned ilinebits = bpp * passw[i];
-      unsigned olinebits = bpp * w;
+      size_t x, y, b;
+      size_t ilinebits = (size_t)bpp * passw[i];
+      size_t olinebits = (size_t)bpp * w;
       size_t obp, ibp; /*bit pointers (for out and in buffer)*/
       for(y = 0; y < passh[i]; ++y)
       for(x = 0; x < passw[i]; ++x) {
@@ -4864,17 +4879,18 @@ static unsigned preProcessScanlines(unsigned char** out, size_t* outsize, const 
   unsigned error = 0;
 
   if(info_png->interlace_method == 0) {
-    *outsize = h + (h * ((w * bpp + 7u) / 8u)); /*image size plus an extra byte per scanline + possible padding bits*/
+    const size_t linebits = (size_t)w * bpp, linebytes = (linebits + 7u) / 8u;
+    *outsize = (size_t)h * (1u + linebytes); /*image size plus an extra byte per scanline + possible padding bits*/
     *out = (unsigned char*)lodepng_malloc(*outsize);
     if(!(*out) && (*outsize)) error = 83; /*alloc fail*/
 
     if(!error) {
       /*non multiple of 8 bits per scanline, padding bits needed per scanline*/
-      if(bpp < 8 && w * bpp != ((w * bpp + 7u) / 8u) * 8u) {
-        unsigned char* padded = (unsigned char*)lodepng_malloc(h * ((w * bpp + 7u) / 8u));
+      if(bpp < 8 && linebits != linebytes * 8u) {
+        unsigned char* padded = (unsigned char*)lodepng_malloc(h * linebytes);
         if(!padded) error = 83; /*alloc fail*/
         if(!error) {
-          addPaddingBits(padded, in, ((w * bpp + 7u) / 8u) * 8u, w * bpp, h);
+          addPaddingBits(padded, in, linebytes * 8u, linebits, h);
           error = filter(*out, padded, w, h, &info_png->color, settings);
         }
         free(padded);
@@ -4906,7 +4922,7 @@ static unsigned preProcessScanlines(unsigned char** out, size_t* outsize, const 
           unsigned char* padded = (unsigned char*)lodepng_malloc(padded_passstart[i + 1] - padded_passstart[i]);
           if(!padded) ERROR_BREAK(83); /*alloc fail*/
           addPaddingBits(padded, &adam7[passstart[i]],
-                         ((passw[i] * bpp + 7u) / 8u) * 8u, passw[i] * bpp, passh[i]);
+                         (((size_t)passw[i] * bpp + 7u) / 8u) * 8u, (size_t)passw[i] * bpp, passh[i]);
           error = filter(&(*out)[filter_passstart[i]], padded,
                          passw[i], passh[i], &info_png->color, settings);
           free(padded);
@@ -4978,11 +4994,11 @@ static unsigned lodepng_encode(unsigned char** out, size_t* outsize,
     lodepng_color_stats_init(&stats);
     state->error = lodepng_compute_color_stats(&stats, image, w, h, &state->info_raw);
     if(state->error) goto cleanup;
-    state->error = auto_choose_color(&info.color, &stats, state->div);
+    state->error = lodepng_auto_choose_color(&info.color, &stats, state->div, state->encoder.color_family);
     if(state->error) goto cleanup;
     if(info.color.colortype == LCT_PALETTE && palset.order != LPOS_NONE) {
-      optimize_palette(&info.color, (uint32_t*)image, w, h, palset.priority, palset.direction,
-                       palset.trans, palset.order);
+      state->error = lodepng_sort_palette(&info.color, image, &state->info_raw, w, h, &palset);
+      if(state->error) goto cleanup;
 
       if(palset.dedup) {
         unsigned crc = crc32(0, info.color.palette, info.color.palettesize);
@@ -5129,6 +5145,7 @@ void lodepng_encoder_settings_init(LodePNGEncoderSettings* settings) {
   settings->clean_alpha = 1;
   settings->force_palette = 0;
   settings->predefined_filters = 0;
+  settings->color_family = LCF_ANY;
   settings->ctxrows = 2;
 #ifdef LODEPNG_COMPILE_ANCILLARY_CHUNKS
   settings->text_compression = 1;

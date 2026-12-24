@@ -135,6 +135,11 @@ static int opng_read_file(struct opng_session *session, FILE *stream, bool force
         // Do not reduce files with PNG datastreams under -nz, signed files or files with APNG chunks.
         reductions = OPNG_REDUCE_NONE;
     }
+    if (stats->flags & OPNG_HAS_COLOR_PROFILE)
+    {
+        // Decoders ignore a profile for color in a grayscale image and the other way around.
+        reductions &= ~(OPNG_REDUCE_RGB_TO_GRAY | OPNG_REDUCE_GRAY_TO_PALETTE | OPNG_REDUCE_PALETTE_TO_GRAY);
+    }
     // Try to reduce the image.
     if (reductions != OPNG_REDUCE_NONE){
         reductions = opng_decode_reduce_image(&context, reductions);
@@ -165,26 +170,24 @@ static int opng_write_file(struct opng_session *session, FILE *stream, int filte
 }
 
 // PNG file copying
-static int opng_copy_file(struct opng_session *session, FILE *in_stream, FILE *out_stream)
-{
-    struct opng_codec_context context;
-    opng_init_codec_context(&context, 0, &session->out_stats, session->transformer);
-    return opng_copy_png(&context, in_stream, session->Infile, out_stream, session->Outfile);
-}
 
-/* Closes the temporary file and moves its contents to Infile, unless that would
-   make it bigger than max_size. */
-static void opng_replace_file(const std::string& temp, FILE* stream, const char* Infile, long long max_size)
+/* Closes the temporary file and replaces Infile with it, if it is smaller and
+   the same image. Returns 0 unless something went wrong. */
+static int opng_replace_file(const std::string& temp, FILE* stream, const char* Infile, bool ignore_hidden)
 {
-    bool failed = ferror(stream) != 0;
-    failed |= fclose(stream) != 0;
-    std::vector<unsigned char> data;
-    if (failed) {
+    int error = ferror(stream) != 0;
+    error |= fclose(stream) != 0;
+    std::vector<unsigned char> before, after;
+    if (error) {
         opng_error(Infile, "Can't write the temporary file");
-    } else if (filesize(temp.c_str()) <= max_size && !ReadFile(temp.c_str(), &data)) {
-        ReplaceFile(Infile, data.data(), data.size());
+    } else {
+        error = ReadFile(Infile, &before) || ReadFile(temp.c_str(), &after);
+        if (!error && after.size() < before.size()) {
+            error = VerifyAndReplace(Infile, before, after, ignore_hidden);
+        }
     }
     remove(temp.c_str());
+    return error ? -1 : 0;
 }
 
 static int opng_optimize_impl(struct opng_session *session, const char *Infile, bool force_no_palette)
@@ -196,7 +199,6 @@ static int opng_optimize_impl(struct opng_session *session, const char *Infile, 
         return -1;
     }
     int result = opng_read_file(session, fstream, force_no_palette);
-    long orig_size = ftell(fstream);
     fclose(fstream);
     if (result < 0)
         return result;
@@ -214,10 +216,6 @@ static int opng_optimize_impl(struct opng_session *session, const char *Infile, 
         opng_error(Infile,"This file is digitally signed and can't be processed");
         return -1;
     }
-    if (options->nz && !(session->flags & (OPNG_HAS_SNIPPED_IMAGES | OPNG_HAS_STRIPPED_METADATA))) {
-        return 0;
-    }
-
     //R/W access + existing files
     if (writepermission(Infile) !=1){
         opng_error(Infile, "Can't write file");
@@ -235,24 +233,8 @@ static int opng_optimize_impl(struct opng_session *session, const char *Infile, 
       }
     }
 
-    int optimal_filter = -1;
-    if (options->nz) {
-        // TODO: May be able to skip previous operation of reading the file or fold
-        // the nz pass into regular optimization
-        fstream = fopen(Infile, "rb");
-        if (!fstream) {
-            opng_error(Infile, "Can't reopen file");
-            fclose(backup_stream);
-            remove(backup_fname.c_str());
-            return -1;
-        }
-        opng_copy_file(session, fstream, backup_stream);
-        fclose(fstream);
-        opng_replace_file(backup_fname, backup_stream, Infile, LLONG_MAX);
-        return 0;
-    }
         uint64_t best_idat = 0;
-        optimal_filter = 0;
+        int optimal_filter = 0;
         int level = 5;
         if (options->optim_level == 1){
             level = 51;
@@ -280,8 +262,11 @@ static int opng_optimize_impl(struct opng_session *session, const char *Infile, 
       }
 
         if (options->optim_level == 1) {
-            opng_write_file(session, backup_stream, optimal_filter == 5, 1, false);
-            opng_replace_file(backup_fname, backup_stream, Infile, orig_size);
+            int error = opng_write_file(session, backup_stream, optimal_filter == 5, 1, false);
+            error |= opng_replace_file(backup_fname, backup_stream, Infile, !options->clean_alpha);
+            if (error) {
+                return -1;
+            }
         }
     return optimal_filter;
 }

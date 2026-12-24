@@ -33,6 +33,10 @@ unsigned ECTEncodeAPNGFrame(const unsigned char* raw, size_t rawsize, unsigned w
    still-PNG path runs over the chunks it carries across. */
 void ECTRecompressChunks(std::vector<std::vector<unsigned char> > chunks[3], const ECTOptions& Options);
 
+/* The color types an image with this one may be converted to without losing the
+   effect of an ICC profile in chunks. */
+LodePNGColorFamily ECTColorFamily(const std::vector<std::vector<unsigned char> > chunks[3], unsigned colortype);
+
 /* Palette-order trials in measured-worth order. The table lives in
    zopflipng.cpp next to the still-PNG trial loop that motivated its ordering;
    the APNG system walks the same list to order a palette shared by every

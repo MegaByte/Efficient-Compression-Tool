@@ -127,13 +127,9 @@ static void ECT_ReportSavings(){
     else {printf("No compatible files found\n");}
 }
 
-//A dSIG chunk signs the bytes of the file, so any optimization invalidates it.
-//Leaving one in place beside rewritten data is the worst of the three options:
-//the file still claims to be signed and no longer verifies. So a signed file is
-//left alone, unless -strip was asked for -- that is the explicit request to
-//drop metadata, and it takes the signature with it and optimizes the rest.
-//optipng refuses signed files too, but as an error, and errors from it are no
-//longer a reason to abandon a file, so the refusal has to be made here.
+//A dSIG chunk signs the bytes of the file, so any change makes the signature
+//invalid. Signed files are left alone, unless -strip was given, which removes the
+//signature.
 static bool HasDigitalSignature(const char * Infile){
     FILE* fp = fopen(Infile, "rb");
     if (!fp) {return false;}
@@ -141,8 +137,6 @@ static bool HasDigitalSignature(const char * Infile){
     unsigned char buf[8];
     bool found = false;
     if (fread(buf, 1, 8, fp) == 8 && !memcmp(buf, sig, 8)) {
-        //dSIG brackets the data, so one of the pair sits after IDAT: read the
-        //whole chunk list rather than stopping at the image.
         while (fread(buf, 1, 8, fp) == 8) {
             if (!memcmp(buf + 4, "dSIG", 4)) {found = true; break;}
             if (!memcmp(buf + 4, "IEND", 4)) {break;}
@@ -152,6 +146,15 @@ static bool HasDigitalSignature(const char * Infile){
     }
     fclose(fp);
     return found;
+}
+
+//The files that are processed at the same time share the machine.
+static unsigned ThreadsPerFile(const ECTOptions& Options){
+#ifdef NOMULTI
+    return 1;
+#else
+    return std::max(std::thread::hardware_concurrency() / std::max(Options.FileMultithreading, 1u), 1u);
+#endif
 }
 
 static unsigned OptimizePNGOnce(const char * Infile, const ECTOptions& GivenOptions){
@@ -166,35 +169,9 @@ static unsigned OptimizePNGOnce(const char * Infile, const ECTOptions& GivenOpti
         raise_mode();
     }
 
-    //Threads for this file. The files that are processed at the same time share
-    //the machine.
-    unsigned threads = 1;
-#ifndef NOMULTI
-    threads = std::thread::hardware_concurrency() / std::max(Options.FileMultithreading, 1u);
-    threads = std::max(threads, 1u);
-#endif
+    const unsigned threads = ThreadsPerFile(Options);
 
-    if (filesize(Infile) < 0) {
-        fprintf(stderr, "%s: can't read file\n", Infile);
-        return 1;
-    }
-    if (!Options.strip && HasDigitalSignature(Infile)) {
-        if (Options.SavingsCounter) {
-            fprintf(stderr, "%s: digitally signed, left alone (use -strip to drop the signature and optimize)\n", Infile);
-        }
-        return 0;
-    }
-
-    const bool animated = ECTIsAnimatedPNG(Infile);
-
-    //Support for the eXIf orientation is inconsistent: the same file is upright
-    //in one viewer and sideways in another. Animations are left alone, as every
-    //frame and the canvas would have to turn together.
-    if (Options.Autorotate && !animated) {
-        PNGAutorotate(Infile);
-    }
-
-    if (animated) {
+    if (ECTIsAnimatedPNG(Infile)) {
         //The frames have to be encoded again, which optipng can't do. It would
         //also rewrite IHDR for the default image alone, which breaks the frames.
         if (mode == 1) {raise_mode();}
@@ -247,71 +224,55 @@ static unsigned OptimizePNGOnce(const char * Infile, const ECTOptions& GivenOpti
     return error;
 }
 
-/* --try-orientations: a PNG's filters predict along the scanline and from the
-   row above, so which way up it is stored changes how well it compresses --
-   measured over a sample, by up to 3.6% either way, with no orientation
-   winning generally. Storing it whichever way comes out smallest and recording
-   the inverse in eXIf keeps what a viewer displays identical, in principle.
-   In principle is the caveat, and why this is off by default: acting on eXIf
-   orientation in PNG is not universal the way it is in JPEG, so a viewer that
-   ignores the tag shows the picture turned. Asking for this is asking for that
-   trade.
-
-   The eight are ranked by a cheap proxy and only the best few encoded
-   properly, because the proxy orders them well but does not pick the winner
-   reliably -- over a sample it found the smallest outright 2 times in 8, while
-   encoding its top four recovered everything trying all eight would find. */
+//With --try-orientations, the image is also stored in other orientations, with an
+//eXIf orientation that makes it display as before. The estimate they are sorted by
+//rarely finds the best one, but it is usually among the first four.
 static unsigned OptimizePNG(const char * Infile, const ECTOptions& Options){
-    /* A signed file must not be rewritten: OptimizePNGOnce refuses on its own,
-       but the orientation candidates are re-encodes made before it gets a say. */
-    if (!Options.TryOrientations || (!Options.strip && HasDigitalSignature(Infile))) {
-        return OptimizePNGOnce(Infile, Options);
+    if (filesize(Infile) < 0) {
+        fprintf(stderr, "%s: can't read file\n", Infile);
+        return 1;
+    }
+    if (!Options.strip && HasDigitalSignature(Infile)) {
+        if (Options.SavingsCounter) {
+            fprintf(stderr, "%s: digitally signed, left alone (use -strip to drop the signature and optimize)\n", Infile);
+        }
+        return 0;
+    }
+
+    if (Options.Autorotate) {
+        PNGAutorotate(Infile);
     }
     unsigned order[8];
-    /* One load, decode and ranking for however many candidates get tried;
-       animated and undecodable files come back NULL and take the plain path. */
-    PNGOrientCtx* octx = PNGOrientOpen(Infile, order);
-    if (!octx) {
+    unsigned original_tag = 1;
+    PNGOrientCtx* ctx = Options.TryOrientations ? PNGOrientOpen(Infile, order, &original_tag, ThreadsPerFile(Options)) : 0;
+    if (!ctx) {
         return OptimizePNGOnce(Infile, Options);
     }
-    unsigned tries = Options.TryOrientations > 8 ? 8 : Options.TryOrientations;
-    std::string cand = std::string(Infile) + ".orient";
-    std::string best = std::string(Infile) + ".orientbest";
-    long long bestsize = -1;
-    unsigned attempted = 0;
-    for (unsigned i = 0; i < 8 && attempted < tries; i++) {
-        /* The identity candidate IS the plain run below; encoding it here paid
-           a full optimize for a byte-identical answer. Skipping it hands its
-           slot to the next-ranked real transform. */
-        if (order[i] == 1) continue;
-        attempted++;
-        unsigned ftag = 1;
-        if (PNGWriteOriented(octx, cand.c_str(), order[i], &ftag)) {remove(cand.c_str()); continue;}
-        if (OptimizePNGOnce(cand.c_str(), Options)) {remove(cand.c_str()); continue;}
-        //-strip takes the eXIf chunk with the rest of the metadata, but the
-        //orientation is not metadata here -- it is what makes these pixels mean
-        //the right picture -- so it goes back on its own afterwards, and is
-        //counted in the size being compared.
-        if (Options.strip && PNGSetOrientation(cand.c_str(), ftag) < 0) {remove(cand.c_str()); continue;}
-        long long sz = filesize(cand.c_str());
-        if (sz > 0 && (bestsize < 0 || sz < bestsize)) {
-            if (bestsize >= 0) remove(best.c_str());
-            if (rename(cand.c_str(), best.c_str())) {remove(cand.c_str()); continue;}
-            bestsize = sz;
-        } else {
-            remove(cand.c_str());
+    //-strip removes the eXIf chunk, but the image is wrong without the tag.
+    const auto optimize = [&](const char* file, unsigned tag) {
+        return !OptimizePNGOnce(file, Options) && !(Options.strip && PNGSetOrientation(file, tag) < 0);
+    };
+    std::vector<unsigned char> best;
+    unsigned tried = 0;
+    for (unsigned i = 0; i < 8 && tried < Options.TryOrientations; i++) {
+        //The original orientation comes last.
+        if (order[i] == 1) {continue;}
+        tried++;
+        unsigned tag = 1;
+        std::string temp;
+        if (PNGWriteOriented(ctx, order[i], &tag, &temp)) {continue;}
+        std::vector<unsigned char> result;
+        if (optimize(temp.c_str(), tag) && !ReadFile(temp.c_str(), &result) && (best.empty() || result.size() < best.size())) {
+            best.swap(result);
         }
+        remove(temp.c_str());
     }
-    PNGOrientClose(octx);
-    //Only worth it if it beat leaving the picture the way up it already is,
-    //which is the ordinary optimization of the file in place.
-    unsigned rc = OptimizePNGOnce(Infile, Options);
-    long long plain = filesize(Infile);
-    if (bestsize > 0 && plain > 0 && bestsize < plain) {
-        if (!RenameAndReplace(best.c_str(), Infile)) {return 0;}
+    PNGOrientClose(ctx);
+    const bool ok = optimize(Infile, original_tag);
+    if (!best.empty() && (long long)best.size() < filesize(Infile)) {
+        return ReplaceFile(Infile, best.data(), best.size());
     }
-    if (bestsize >= 0) remove(best.c_str());
-    return rc;
+    return !ok;
 }
 
 enum FileType {TYPE_OTHER, TYPE_PNG, TYPE_JPEG};

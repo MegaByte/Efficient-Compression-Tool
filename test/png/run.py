@@ -1,21 +1,23 @@
 #!/usr/bin/env python3
 """Still-PNG test: optimize hand-made images and compare the pixels before and after.
 
-    usage: run.py <path-to-ect>
+    usage: [JOBS=4] run.py <path-to-ect>
 
 The encoder and decoder here use only the standard library, so they share no
-code with ECT. Each option set runs over every colour type, bit depth and
-interlacing the format allows. A run fails if ECT exits non-zero, writes a file
-that does not decode, changes a visible pixel, or -- with --strict -- changes
-the RGB of a fully transparent one.
+code with ECT. Each option set runs over every color type, bit depth and
+interlacing the format allows, and over images that take special paths. A run
+fails if ECT exits non-zero, writes a file that does not decode, changes a visible
+pixel, or, with --strict, changes the RGB of a fully transparent one.
 """
-import os, random, struct, subprocess, sys, tempfile, zlib
+import concurrent.futures, os, random, struct, subprocess, sys, tempfile, zlib
 
 OPTIONS = [
     ["-1"], ["-2"], ["-3"], ["-9"], ["-1", "-strip"], ["-3", "--strict"], ["-3", "-strip"],
     ["-3", "--reuse"], ["-3", "--allfilters"], ["-3", "--pal_sort=5"],
     ["-3", "--extreme=2"], ["-9", "--extreme=3"], ["-3", "--strict", "--extreme=2"],
     ["-3", "--allfilters", "--extreme=2"], ["-3", "--allfilters", "--extreme"],
+    ["-1", "--allfilters"], ["-3", "--allfilters-c"], ["-2", "--try-orientations"],
+    ["-2", "-strip", "--try-orientations"], ["-2", "-strip", "-autorotate"],
 ]
 FORMATS = [(0, 1), (0, 2), (0, 4), (0, 8), (0, 16), (2, 8), (2, 16),
            (3, 1), (3, 2), (3, 4), (3, 8), (4, 8), (4, 16), (6, 8), (6, 16)]
@@ -39,7 +41,7 @@ def make(ct, bd, interlaced, trns, w=41, h=37):
     """Gradients, flat areas and a little noise, stored with filter 0."""
     rnd = random.Random(ct * 100 + bd)
     top, n = (1 << bd) - 1, CHANNELS[ct]
-    colours = 1 << bd if ct == 3 else 0
+    colors = 1 << bd if ct == 3 else 0
     px = {}
     for y in range(h):
         for x in range(w):
@@ -48,26 +50,61 @@ def make(ct, bd, interlaced, trns, w=41, h=37):
             if ct in (4, 6):  # fully transparent, opaque and partial alpha
                 v[-1] = 0 if x < 12 else top if y < 25 else v[-1]
             px[x, y] = v
+    extra = b""
+    if ct == 3:
+        extra += chunk(b"PLTE", bytes(rnd.randrange(256) for _ in range(colors * 3)))
+    if trns:
+        extra += chunk(b"tRNS", bytes([0, 128]) if ct == 3 else
+                       b"".join(struct.pack(">H", s) for s in px[20, 20]))
+    return write(ct, bd, interlaced, w, h, px, extra)
+
+
+def write(ct, bd, interlaced, w, h, px, extra=b""):
     raw = bytearray()
     for xs, ys in passes(w, h, interlaced):
         for y in ys:
             bits = "".join(format(s, "0%db" % bd) for x in xs for s in px[x, y])
             bits += "0" * (-len(bits) % 8)
             raw += b"\0" + int(bits, 2).to_bytes(len(bits) // 8, "big")
-    out = b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", struct.pack(">IIBBBBB", w, h, bd, ct, 0, 0, interlaced))
-    if ct == 3:
-        out += chunk(b"PLTE", bytes(rnd.randrange(256) for _ in range(colours * 3)))
-    if trns:
-        out += chunk(b"tRNS", bytes([0, 128]) if ct == 3 else
-                     b"".join(struct.pack(">H", s) for s in px[20, 20]))
-    return out + chunk(b"IDAT", zlib.compress(bytes(raw), 1)) + chunk(b"IEND", b"")
+    return (b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", struct.pack(">IIBBBBB", w, h, bd, ct, 0, 0, interlaced)) +
+            extra + chunk(b"IDAT", zlib.compress(bytes(raw), 1)) + chunk(b"IEND", b""))
 
 
-def decode(data):
-    """Returns (w, h, [(r, g, b, a)]) with 16-bit samples; raises if anything is wrong."""
+def special():
+    """Images for code that the ones from make() do not reach."""
+    rnd = random.Random(7)
+    w, h = 60, 40
+    grid = [(x, y) for y in range(h) for x in range(w)]
+    colors = [[rnd.randrange(256) * 257 for _ in range(3)] for _ in range(12)]
+    few = {p: colors[(p[0] // 3 + p[1] // 5) % 12] for p in grid}
+    yield "few-colors-16", write(2, 16, 0, w, h, few)
+    yield "few-colors-alpha-16", write(6, 16, 0, w, h, {
+        p: few[p] + [[0, 65535, 30 * 257][(p[0] + p[1]) // 9 % 3]] for p in grid})
+    for name, bd, partial in ("hidden-8", 8, 0), ("hidden-16", 16, 0), ("hidden-partial-16", 16, 1):
+        top = (1 << bd) - 1
+        yield name, write(6, bd, 0, w, h, {
+            (x, y): [rnd.randrange(top + 1) for _ in range(3)] + [0] if (x // 10 + y // 10) % 2 else
+                    [x * top // 60, y * top // 40, top // 3, top - partial * x] for x, y in grid})
+    # Decoders ignore a profile for color in a grayscale image and the other way around
+    for name, ct, space in ("icc-color", 2, b"RGB "), ("icc-gray", 0, b"GRAY"):
+        profile = bytes(16) + space + b"XYZ " + bytes(200)
+        yield name, write(ct, 8, 0, w, h, {(x, y): [x // 12 * 50] * CHANNELS[ct] for x, y in grid},
+                          chunk(b"iCCP", b"test\0\0" + zlib.compress(profile)))
+    # Smaller when stored the other way up
+    yield "turned", write(2, 8, 0, w, h, {(x, y): [(x * x * 7 + c * 50) & 255 for c in range(3)] for x, y in grid})
+    # With an orientation, in both byte orders
+    for name, order, turned in ("tagged-6", "<", 6), ("tagged-7", ">", 7), ("tagged-8", ">", 8):
+        exif = struct.pack(order + "2sHIHHHIHHI", b"II" if order == "<" else b"MM", 42, 8, 1, 0x112, 3, 1, turned, 0, 0)
+        yield name, write(2, 8, 0, w, h, {(x, y): [x * 4, y * 6, (x * x + y) & 255] for x, y in grid},
+                          chunk(b"eXIf", exif))
+
+
+def decode(data, turn=True):
+    """Returns (w, h, [(r, g, b, a)]) as displayed or as stored, with 16-bit samples.
+    Raises if anything is wrong."""
     if data[:8] != b"\x89PNG\r\n\x1a\n":
         raise ValueError("signature")
-    at, idat, plte, trns, kind = 8, b"", b"", b"", b""
+    at, idat, plte, trns, kind, turned = 8, b"", b"", b"", b"", 1
     while kind != b"IEND":
         size, kind = struct.unpack(">I4s", data[at:at + 8])
         body = data[at + 8:at + 8 + size]
@@ -80,6 +117,8 @@ def decode(data):
             plte = body
         elif kind == b"tRNS":
             trns = body
+        elif kind == b"eXIf" and turn:
+            turned = body[18] | body[19]  # for a directory with nothing else
         elif kind == b"IDAT":
             idat += body
     raw, n, pos = zlib.decompress(idat), CHANNELS[ct], 0
@@ -113,7 +152,15 @@ def decode(data):
                 out[y * w + x] = tuple(v)
     if pos != len(raw):
         raise ValueError("extra scanline data")
-    return w, h, out
+    # Display it as the eXIf orientation says
+    swap, flip_x, flip_y = turned > 4, turned in (2, 3, 7, 8), turned in (3, 4, 6, 7)
+    dw, dh = (h, w) if swap else (w, h)
+    shown = []
+    for y in range(dh):
+        for x in range(dw):
+            sx, sy = (y, x) if swap else (x, y)
+            shown.append(out[(h - 1 - sy if flip_y else sy) * w + (w - 1 - sx if flip_x else sx)])
+    return dw, dh, shown
 
 
 def compare(before, after, strict):
@@ -150,43 +197,74 @@ def animation_chunks(data):
     return out
 
 
-def main():
-    if len(sys.argv) != 2 or not os.access(sys.argv[1], os.X_OK):
-        sys.exit(__doc__)
-    fixtures = {}
+def color_type(data):
+    return data[25]
+
+
+def all_fixtures():
+    """{file name: (PNG, decoded)}"""
+    pngs = {}
     for ct, bd in FORMATS:
         for interlaced in (0, 1):
             for trns in (0, 1) if ct in (0, 2, 3) else (0,):
-                name = "c%d-b%02d%s%s.png" % (ct, bd, "-adam7" * interlaced, "-trns" * trns)
-                data = make(ct, bd, interlaced, trns)
-                fixtures[name] = data, decode(data)
+                name = "c%d-b%02d%s%s" % (ct, bd, "-adam7" * interlaced, "-trns" * trns)
+                pngs[name] = make(ct, bd, interlaced, trns)
+    pngs.update(special())
     for interlaced in (0, 1):
-        data = broken_animation(interlaced)
-        fixtures["broken-apng%s.png" % ("-adam7" * interlaced)] = data, decode(data)
+        pngs["broken-apng" + "-adam7" * interlaced] = broken_animation(interlaced)
+    return {name + ".png": (data, decode(data)) for name, data in pngs.items()}
+
+
+def check(name, original, pixels, data, opts):
+    """Returns what is wrong with an optimized file, or None."""
+    if "tagged" in name and opts[-1] == "-strip":
+        pixels = decode(original, turn=False)  # the orientation is removed like other metadata
+    problem = compare(pixels, data, "--strict" in opts)
+    if problem:
+        return problem
+    if "apng" in name and animation_chunks(data) != animation_chunks(original):
+        return "animation chunks changed"
+    if "icc" in name and "-strip" not in opts:
+        gray = [png[25] in (0, 4) for png in (original, data)]  # the color type
+        if b"iCCP" not in data or gray[0] != gray[1]:
+            return "color profile lost"
+    return None
+
+
+def test(args):
+    """Runs ECT with one set of options. Returns the problems and the sizes."""
+    ect, opts, fixtures = args
+    with tempfile.TemporaryDirectory() as work:
+        for name, (data, _) in fixtures.items():
+            with open(os.path.join(work, name), "wb") as f:
+                f.write(data)
+        run = subprocess.run([ect] + opts + ["-quiet", work], capture_output=True, text=True)
+        problems = [] if run.returncode == 0 else ["exit code %d %s" % (run.returncode, run.stderr.strip()[:300])]
+        after = 0
+        for name, (original, pixels) in fixtures.items():
+            with open(os.path.join(work, name), "rb") as f:
+                data = f.read()
+            after += len(data)
+            problem = check(name, original, pixels, data, opts)
+            if problem:
+                problems.append("%s %s" % (name, problem))
+    return problems, sum(len(d) for d, _ in fixtures.values()), after
+
+
+def main():
+    if len(sys.argv) != 2 or not os.access(sys.argv[1], os.X_OK):
+        sys.exit(__doc__)
+    fixtures = all_fixtures()
     fail = 0
-    for opts in OPTIONS:
-        with tempfile.TemporaryDirectory() as work:
-            for name, (data, _) in fixtures.items():
-                with open(os.path.join(work, name), "wb") as f:
-                    f.write(data)
-            run = subprocess.run([sys.argv[1]] + opts + ["-quiet", work], capture_output=True, text=True)
-            problems = [] if run.returncode == 0 else ["exit code %d %s" % (run.returncode, run.stderr.strip()[:300])]
-            after = 0
-            for name, (original, pixels) in fixtures.items():
-                with open(os.path.join(work, name), "rb") as f:
-                    data = f.read()
-                after += len(data)
-                problem = compare(pixels, data, "--strict" in opts)
-                if not problem and "apng" in name and animation_chunks(data) != animation_chunks(original):
-                    problem = "animation chunks changed"
-                if problem:
-                    problems.append("%s %s" % (name, problem))
-        print("%s %-32s %d files, %d -> %d bytes" % ("FAIL" if problems else "ok  ", " ".join(opts), len(fixtures),
-                                                     sum(len(d) for d, _ in fixtures.values()), after))
-        for p in problems[:5]:
-            print("       " + p)
-        fail += len(problems)
+    with concurrent.futures.ProcessPoolExecutor(int(os.environ.get("JOBS", 4))) as pool:
+        for opts, (problems, before, after) in zip(OPTIONS, pool.map(test, [(sys.argv[1], o, fixtures) for o in OPTIONS])):
+            print("%s %-32s %d files, %d -> %d bytes" % ("FAIL" if problems else "ok  ", " ".join(opts),
+                                                         len(fixtures), before, after), flush=True)
+            for p in problems[:8]:
+                print("       " + p, flush=True)
+            fail += len(problems)
     sys.exit(1 if fail else 0)
 
 
-main()
+if __name__ == "__main__":
+    main()

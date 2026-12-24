@@ -236,6 +236,7 @@ void lodepng_color_mode_init(LodePNGColorMode* info);
 void lodepng_color_mode_cleanup(LodePNGColorMode* info);
 /*return value is error code (0 means no error)*/
 unsigned lodepng_color_mode_copy(LodePNGColorMode* dest, const LodePNGColorMode* source);
+int lodepng_color_mode_equal(const LodePNGColorMode* a, const LodePNGColorMode* b);
 
 void lodepng_palette_clear(LodePNGColorMode* info);
 
@@ -419,6 +420,14 @@ typedef enum LodePNGFilterStrategy {
   LFS_ALL_CHEAP = 15
 } LodePNGFilterStrategy;
 
+/*Limits the color types that auto_convert may choose. An ICC profile only applies
+to an image if it is for the same family of color types.*/
+typedef enum LodePNGColorFamily {
+  LCF_ANY = 0,
+  LCF_GRAY = 1, /*color types 0 and 4*/
+  LCF_NOT_GRAY = 2 /*color types 2, 3 and 6*/
+} LodePNGColorFamily;
+
 typedef enum LodePNGPalettePriorityStrategy {
   /*Prioritize by frequency of color*/
   LPPS_POPULARITY = 0,
@@ -550,6 +559,9 @@ typedef struct LodePNGEncoderSettings {
   have to cleanup this buffer, LodePNG will never free it.*/
   const unsigned char* predefined_filters;
 
+  /*color types that auto_convert may choose*/
+  LodePNGColorFamily color_family;
+
   /*force creating a PLTE chunk if colortype is 2 or 6 (= a suggested palette).
   If colortype is 3, PLTE is _always_ created.*/
   unsigned force_palette;
@@ -578,6 +590,19 @@ typedef struct LodePNGEncoderSettings {
 } LodePNGEncoderSettings;
 
 void lodepng_encoder_settings_init(LodePNGEncoderSettings* settings);
+
+/*Picks the color mode for an image with these colors, as auto_convert does. A palette
+is only used if the image has at least div pixels for each of its bytes.*/
+unsigned lodepng_auto_choose_color(LodePNGColorMode* mode_out, const LodePNGColorStats* stats,
+                                   unsigned div, LodePNGColorFamily family);
+
+/*Reorders the palette of mode, which has to consist of exactly the colors of the image.*/
+unsigned lodepng_sort_palette(LodePNGColorMode* mode, const unsigned char* image, const LodePNGColorMode* mode_raw,
+                              unsigned w, unsigned h, const LodePNGPaletteSettings* settings);
+
+/*Filters each row with the type that has the smallest sum of absolute differences.
+in: h rows of linebytes bytes, out: h rows of 1 + linebytes bytes, starting with the type.*/
+void lodepng_filter_minsum(unsigned char* out, const unsigned char* in, size_t linebytes, size_t h, size_t bytewidth);
 #endif /*LODEPNG_COMPILE_ENCODER*/
 
 
@@ -702,6 +727,8 @@ class State : public LodePNGState {
   public:
     State();
     ~State();
+    State(const State&) = delete;
+    State& operator=(const State&) = delete;
 };
 
 #ifdef LODEPNG_COMPILE_DECODER

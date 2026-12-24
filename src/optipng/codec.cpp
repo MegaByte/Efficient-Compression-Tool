@@ -180,6 +180,13 @@ static void opng_handle_chunk(png_structp png_ptr, png_bytep chunk_type)
     struct opng_codec_context * context = (struct opng_codec_context *)png_get_io_ptr(png_ptr);
     struct opng_encoding_stats * stats = context->stats;
 
+    /* Apple's index into IDAT is wrong after a new encode. */
+    if (memcmp(chunk_type, "iDOT", 4) == 0)
+    {
+        opng_set_keep_unknown_chunk(png_ptr, PNG_HANDLE_CHUNK_NEVER, chunk_type);
+        return;
+    }
+
     /* Bypass the chunks that are intended to be stripped. */
     if (opng_transform_query_strip_chunk(context->transformer, chunk_type))
     {
@@ -209,6 +216,8 @@ static void opng_handle_chunk(png_structp png_ptr, png_bytep chunk_type)
     /* Everything else is handled as unknown by libpng. */
     if (memcmp(chunk_type, opng_sig_dSIG, 4) == 0)
         stats->flags |= OPNG_HAS_DIGITAL_SIGNATURE;
+    else if (memcmp(chunk_type, "iCCP", 4) == 0)
+        stats->flags |= OPNG_HAS_COLOR_PROFILE;
     else if (memcmp(chunk_type, opng_sig_fdAT, 4) == 0)
         stats->flags |= OPNG_HAS_MULTIPLE_IMAGES;
     opng_set_keep_unknown_chunk(png_ptr, PNG_HANDLE_CHUNK_ALWAYS, chunk_type);
