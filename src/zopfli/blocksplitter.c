@@ -232,7 +232,8 @@ void ZopfliBlockSplitLZ77(const unsigned short* litlens,
                           const unsigned short* dists,
                           size_t llsize, size_t** splitpoints,
                           size_t* npoints, const ZopfliOptions* options, unsigned char symbols) {
-  if (llsize < options->noblocksplitlz) return;  /* This code fails on tiny files. */
+  /* A block needs two symbols to be split. */
+  if (llsize < 2 || llsize < options->noblocksplitlz) return;
 
   size_t llpos;
   int splittingleft = 0;
@@ -268,7 +269,7 @@ void ZopfliBlockSplitLZ77(const unsigned short* litlens,
       break;  /* No further split will probably reduce compression. */
     }
 
-    if (lend - lstart < options->noblocksplitlz) {
+    if (lend - lstart < 2 || lend - lstart < options->noblocksplitlz) {
       break;
     }
   }
