@@ -17,55 +17,25 @@ Author: lode.vandevenne@gmail.com (Lode Vandevenne)
 Author: jyrki.alakuijala@gmail.com (Jyrki Alakuijala)
 */
 
-/*
-Functions to choose good boundaries for block splitting. Deflate allows encoding
-the data in multiple blocks, with a separate Huffman tree for each block. The
-Huffman tree itself requires some bytes to encode, so by choosing certain
-blocks, you can either hurt, or enhance compression. These functions choose good
-ones that enhance it.
-*/
-
 /*Modified by Felix Hanau*/
 
 #ifndef ZOPFLI_BLOCKSPLITTER_H_
 #define ZOPFLI_BLOCKSPLITTER_H_
 
-
-#include "zopfli.h"
+#include "lz77.h"
 #include "squeeze.h"
 
-#ifdef __cplusplus
-extern "C" {
-#endif
+/* Returns the tokens where new blocks should start to make the result small. */
+std::vector<size_t> SplitTokens(const ZopfliOptions& options, const LZ77Symbols& symbols);
 
-/*
-Does blocksplitting on uncompressed data.
-The output splitpoints are indices in the uncompressed bytes.
+/* A block of the input, and an estimate of its statistics. */
+struct InputBlock {
+  size_t start;
+  size_t end;
+  SymbolStats stats;
+};
 
-options: general program options.
-in: uncompressed input data
-instart: where to start splitting
-inend: where to end splitting (not inclusive)
-maxblocks: maximum amount of blocks to split into, or 0 for no limit
-splitpoints: dynamic array to put the resulting split point coordinates into.
-  The coordinates are indices in the input array.
-npoints: pointer to amount of splitpoints, for the dynamic array. The amount of
-  blocks is the amount of splitpoitns + 1.
-*/
-/*
-Splits an already-materialized LZ77 token sequence. Unlike ZopfliBlockSplit this
-does not parse anything, so it can be run on the optimal-parse tokens after the
-fact. splitpoints are token indices.
-*/
-void ZopfliBlockSplitLZ77(const unsigned short* litlens, const unsigned short* dists,
-                          size_t llsize, size_t** splitpoints, size_t* npoints,
-                          const ZopfliOptions* options, unsigned char symbols);
-
-void ZopfliBlockSplit(const ZopfliOptions* options, const unsigned char* in, size_t instart,
-                      size_t inend, size_t** splitpoints, size_t* npoints, SymbolStats** stats, unsigned char twiceMode, ZopfliLZ77Store twiceStore);
-
-#ifdef __cplusplus
-}
-#endif
+/* Splits in[start..end) into blocks, according to its LZ77 data. */
+std::vector<InputBlock> SplitInput(const ZopfliOptions& options, const LZ77Symbols& symbols, size_t start, size_t end);
 
 #endif  /* ZOPFLI_BLOCKSPLITTER_H_ */

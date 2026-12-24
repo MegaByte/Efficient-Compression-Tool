@@ -85,9 +85,8 @@ int Zopflipng(const char* Infile, const ECTOptions& Options, const std::vector<i
 int StripPNG(const char* Infile, const ECTOptions& Options);
 /* Returns 0 on success, including when the file could not be made smaller. */
 int OptimizeJPEG(const char* Infile, const ECTOptions& Options);
-/* Appends the raw DEFLATE stream of in to *out, which is reallocated. Needs a
-   few readable bytes after the end of in. */
-void ZopfliBuffer(unsigned mode, unsigned multithreading, const unsigned char* in, size_t insize, unsigned char** out, size_t* outsize, unsigned iterations, unsigned stagnations, unsigned ultra);
+/* Compresses to a raw deflate stream. */
+std::vector<unsigned char> CompressData(const unsigned char* in, size_t size, const ECTOptions& Options);
 /* Archives nested deeper than this inside each other are kept as they are,
    because there is no limit to how deep they can be nested. */
 #define ECT_MAX_ZIP_DEPTH 4

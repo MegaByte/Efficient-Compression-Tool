@@ -1,106 +1,69 @@
-//
-//  match.h
-//  Efficient Compression Tool
-//
-//  Created by Felix Hanau on 31.12.15.
-//  Copyright © 2015 Felix Hanau.
-//
+/*Modified by Felix Hanau*/
 
-/*
- Finds how long the match of scan and match is. Returns the first byte after
- scan that differs from the corresponding byte after match.
- scan is the position to compare.
- match is the earlier position to compare.
- end is the last possible byte, beyond which to stop looking.
- */
+#ifndef ZOPFLI_MATCH_H_
+#define ZOPFLI_MATCH_H_
+
+/* What the match finders have in common. */
+
+#include <stddef.h>
 #include <stdint.h>
+#include <string.h>
+
 #include "../unaligned.h"
 
-#if defined(__GNUC__) || defined(__clang__)
-  #define _RESTRICT __restrict__
-#elif defined(_MSC_VER)
-  #define _RESTRICT __restrict
-#else
-  #define _RESTRICT
+#if defined(__SSE4_2__)
+#include <nmmintrin.h>
+#elif defined(__aarch64__) && defined(__ARM_FEATURE_CRC32)
+#include <arm_acle.h>
 #endif
 
+/* Returns a hash of 3 or 4 bytes. The upper bits are the best ones. */
+static inline uint32_t HashBytes(uint32_t value) {
+#if defined(__SSE4_2__)
+  return _mm_crc32_u32(0, value);
+#elif defined(__aarch64__) && defined(__ARM_FEATURE_CRC32)
+  return __crc32cw(0, value);
+#else
+  return value * 2654435761u;
+#endif
+}
+
+/* The index of the first byte that is not zero, in the order of the memory. */
+static inline unsigned ZopfliFirstByte(uint64_t x) {
 #ifdef __GNUC__
-/* Index of the first differing byte, in memory order, of two 8-byte words loaded
-   with ECTLoadU64, from their XOR. That is its lowest set byte on a
-   little-endian host and its highest on a big-endian one. */
-static inline unsigned ZopfliFirstDiffByte(uint64_t x) {
 #if defined(__BYTE_ORDER__) && __BYTE_ORDER__ == __ORDER_BIG_ENDIAN__
   return (unsigned)__builtin_clzll(x) >> 3;
 #else
   return (unsigned)__builtin_ctzll(x) >> 3;
 #endif
-}
+#else
+  unsigned char bytes[8];
+  unsigned i = 0;
+  memcpy(bytes, &x, 8);
+  while (!bytes[i]) i++;
+  return i;
 #endif
+}
 
+/* Compares the bytes from scan to end with those at match, which is an earlier position.
+Returns the position after scan of the first one that is different, or end. */
 #ifdef __GNUC__
-__attribute__ ((always_inline, hot))
+__attribute__((always_inline, hot))
 #elif defined(_MSC_VER)
 __forceinline
 #endif
-static inline const unsigned char* GetMatch(const unsigned char* _RESTRICT scan,
-                                            const unsigned char* _RESTRICT match,
-                                            const unsigned char* _RESTRICT end) {
-#undef _RESTRICT
-  if (scan >= end) {
-    return end;
-  }
-#ifdef __GNUC__
-  /* Process two words per bounds check without reading beyond end. */
-  while ((size_t)(end - scan) >= 16) {
-    uint64_t sv = ECTLoadU64(scan);
-    uint64_t mv = ECTLoadU64(match);
-    uint64_t xor = sv ^ mv;
-    if (xor) {
-      return scan + ZopfliFirstDiffByte(xor);
-    }
-    sv = ECTLoadU64(scan + 8);
-    mv = ECTLoadU64(match + 8);
-    xor = sv ^ mv;
-    if (xor) {
-      return scan + 8 + ZopfliFirstDiffByte(xor);
-    }
-    scan += 16;
-    match += 16;
-  }
-
-  if ((size_t)(end - scan) >= 8) {
-    uint64_t xor = ECTLoadU64(scan) ^ ECTLoadU64(match);
-    if (xor) {
-      return scan + ZopfliFirstDiffByte(xor);
-    }
+static inline const unsigned char* GetMatch(const unsigned char* scan, const unsigned char* match, const unsigned char* end) {
+  while ((size_t)(end - scan) >= 8) {
+    const uint64_t difference = ECTLoadU64(scan) ^ ECTLoadU64(match);
+    if (difference) return scan + ZopfliFirstByte(difference);
     scan += 8;
     match += 8;
   }
-
-#else
-
-  if (sizeof(size_t) == 8) {
-    /* 8 checks at once per array bounds check (size_t is 64-bit). */
-    while ((size_t)(end - scan) >= 8
-           && ECTLoadU64(scan) == ECTLoadU64(match)) {
-      scan += 8;
-      match += 8;
-    }
-  } else if (sizeof(unsigned) == 4) {
-    /* 4 checks at once per array bounds check (unsigned is 32-bit). */
-    while ((size_t)(end - scan) >= 4
-           && ECTLoadU32(scan) == ECTLoadU32(match)) {
-      scan += 4;
-      match += 4;
-    }
-  } else {
-    /* Unusual word sizes use the scalar tail below. */
-  }
-#endif
-
-  /* Compare the remaining bytes. */
-  while (scan != end && *scan == *match) {
-    scan++; match++;
+  while (scan < end && *scan == *match) {
+    scan++;
+    match++;
   }
   return scan;
 }
+
+#endif  /* ZOPFLI_MATCH_H_ */

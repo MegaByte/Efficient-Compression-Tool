@@ -120,18 +120,17 @@ static unsigned CustomPNGDeflate(unsigned char** out, size_t* outsize, const uns
   ZopfliOptions options;
   ZopfliInitOptions(&options, png_options->Mode, png_options->multithreading, 1, png_options->iterations, png_options->stagnations, png_options->ultra);
 
+  std::vector<unsigned char> result;
   /* The parser is a randomized search, so runs with other seeds or settings give
      slightly different sizes, and which is smallest depends on the data. --extreme
      tries several and keeps the smallest. The seeds are fixed, so the result is
      reproducible. */
   if (png_options->extreme > 1) {
-    unsigned n = png_options->extreme;
-    std::vector<unsigned char*> outs(n, 0);
-    std::vector<size_t> sizes(n, 0);
+    std::vector<std::vector<unsigned char> > results(png_options->extreme);
     /* Zero means the value of the mode, and the first variant changes nothing.
        --extreme=N uses the first N, so they are sorted by how much they help.
        skipdynamic affects more than small blocks: all blocks share the state of
-       the match finder. num must not be above NUM in blocksplitter.c. */
+       the match finder. num must not be above MAX_POINTS in blocksplitter.cpp. */
     struct Variant { unsigned seed, skipdynamic, num, greed, ranmod; float statweight; };
     static const Variant variants[] = {
       {0,   0, 0,   0, 0, 0.0f},
@@ -152,7 +151,7 @@ static unsigned CustomPNGDeflate(unsigned char** out, size_t* outsize, const uns
       {5,   0, 5,   0, 4, 0.0f},
     };
     const unsigned nvar = (unsigned)(sizeof(variants) / sizeof(variants[0]));
-    auto body = [&](size_t k) {
+    RunJobs(results.size(), png_options->threads, [&](size_t k) {
       ZopfliOptions o = options;
       const Variant& v = variants[k % nvar];
       o.seed = v.seed + (k / nvar) * 977u;
@@ -162,24 +161,20 @@ static unsigned CustomPNGDeflate(unsigned char** out, size_t* outsize, const uns
       if (v.ranmod) o.ranmod = v.ranmod;
       if (v.statweight > 0.0f) o.statweight = v.statweight;
       o.multithreading = 0;
-      unsigned char bp2 = 0;
-      ZopfliDeflate(&o, 1, in, insize, &bp2, &outs[k], &sizes[k]);
-    };
-    RunJobs(n, png_options->threads, body);
-    unsigned best = 0;
-    for (unsigned k = 1; k < n; k++) {
-      if (outs[k] && (!outs[best] || sizes[k] < sizes[best])) best = k;
-    }
-    for (unsigned k = 0; k < n; k++) {
-      if (k != best) free(outs[k]);
-    }
-    *out = outs[best];
-    *outsize = sizes[best];
-    return 0;
+      results[k] = ZopfliDeflate(o, in, insize);
+    });
+    result.swap(*std::min_element(results.begin(), results.end(), [](const std::vector<unsigned char>& a, const std::vector<unsigned char>& b) {
+      return a.size() < b.size();
+    }));
+  } else {
+    result = ZopfliDeflate(options, in, insize);
   }
 
-  unsigned char bp = 0;
-  ZopfliDeflate(&options, 1, in, insize, &bp, out, outsize);
+  // lodepng frees it.
+  *out = (unsigned char*)malloc(result.size());
+  if (!*out) return 83;
+  memcpy(*out, result.data(), result.size());
+  *outsize = result.size();
   return 0;
 }
 
@@ -396,12 +391,9 @@ unsigned ECTEncodeAPNGFrame(const unsigned char* raw, size_t rawsize, unsigned w
   state.encoder.ga.number_of_generations = UINT_MAX;
   if (Options.Stagnations > 0) state.encoder.ga.number_of_stagnations = Options.Stagnations;
 
-  ZopfliOptions dummyoptions;
-  ZopfliInitOptions(&dummyoptions, Options.Mode, 0, 0, Options.Iterations, Options.Stagnations, Options.Ultra);
   /* Taking the rows above into account when filters are scored by deflate is only
      worth the time at high levels. */
   state.encoder.ctxrows = (Options.Mode % 10000) >= 7 ? 2 : 0;
-  state.encoder.filter_style = dummyoptions.filter_style;
   state.encoder.text_compression = 0;
   state.encoder.filter_strategy = (LodePNGFilterStrategy)filter;
   state.encoder.predefined_filters = predefined_filters;
@@ -434,11 +426,8 @@ static unsigned TryOptimize(unsigned char* image, size_t imagesize, unsigned w, 
   if (png_options->stagnations > 0) state.encoder.ga.number_of_stagnations = png_options->stagnations;
   state.encoder.ga.scorer_variant = png_options->ga_scorer_variant;
 
-  ZopfliOptions dummyoptions;
-  ZopfliInitOptions(&dummyoptions, png_options->Mode, 0, 0, png_options->iterations, png_options->stagnations, png_options->ultra);
   /* See ECTEncodeAPNGFrame(). */
   state.encoder.ctxrows = (png_options->Mode % 10000) >= 8 ? 2 : 0;
-  state.encoder.filter_style = dummyoptions.filter_style;
   state.encoder.text_compression = 0;
   if (bit16) {
     state.info_raw.bitdepth = 16;
@@ -620,26 +609,22 @@ static bool IsAPNG(const std::vector<unsigned char>& png) {
 
 // Compress with zopfli and wrap in a zlib container (header + adler32).
 static void ZopfliZlib(const ZopfliPNGOptions* png_options, const unsigned char* in, size_t insize, std::vector<unsigned char>& out) {
-  unsigned char* deflated = 0;
-  size_t deflatesize = 0;
-  unsigned char bp = 0;
   ZopfliOptions options;
   ZopfliInitOptions(&options, png_options->Mode, 0, 0, png_options->iterations, png_options->stagnations, png_options->ultra);
-  ZopfliDeflate(&options, 1, in, insize, &bp, &deflated, &deflatesize);
+  const std::vector<unsigned char> deflated = ZopfliDeflate(options, in, insize);
 
   out.clear();
-  out.reserve(deflatesize + 6);
+  out.reserve(deflated.size() + 6);
   unsigned CMFFLG = 256 * 120 + 64 * 3; /*CM 8, CINFO 7, FLEVEL 3, FDICT 0*/
   CMFFLG += 31 - CMFFLG % 31;
   out.push_back(CMFFLG >> 8);
   out.push_back(CMFFLG & 255);
-  out.insert(out.end(), deflated, deflated + deflatesize);
+  out.insert(out.end(), deflated.begin(), deflated.end());
   unsigned ADLER = adler32(1, in, (unsigned)insize);
   out.push_back((ADLER >> 24) & 255);
   out.push_back((ADLER >> 16) & 255);
   out.push_back((ADLER >> 8) & 255);
   out.push_back(ADLER & 255);
-  free(deflated);
 }
 
 // Limit for the uncompressed size of one chunk, as files are not trusted.

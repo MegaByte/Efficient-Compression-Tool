@@ -37,15 +37,14 @@ add_executable(ect
   apng.cpp
   gztools.cpp
   jpegtran.cpp
-  LzFind.c
   support.cpp
   zopflipng.cpp
   # Add headers so they get added to things like Xcode projects
   apng.h
+  fastdeflate.h
   gztools.h
   imagescore.h
   parallel.h
-  LzFind.h
   main.h
   pngusr.h
   support.h

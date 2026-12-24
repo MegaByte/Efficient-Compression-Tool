@@ -17,121 +17,79 @@ Author: lode.vandevenne@gmail.com (Lode Vandevenne)
 Author: jyrki.alakuijala@gmail.com (Jyrki Alakuijala)
 */
 
-/*
-Several utilities, including: #defines to try different compression results,
-basic deflate specification values and generic program options.
-*/
-
 /*Modified by Felix Hanau*/
 
 #ifndef ZOPFLI_UTIL_H_
 #define ZOPFLI_UTIL_H_
 
-#ifdef __cplusplus
-extern "C" {
-#endif
+/* Values and symbols of the deflate format. This header can also be used from C. */
 
-#include <stdlib.h>
-#include <limits.h>
+#include <stddef.h>
 
-/* Minimum and maximum length that can be encoded in deflate. */
-#define ZOPFLI_MAX_MATCH 258
+/* Minimum and maximum length of a match. */
 #define ZOPFLI_MIN_MATCH 3
+#define ZOPFLI_MAX_MATCH 258
 
-/*
-The window size for deflate. Must be a power of two. This should be 32768, the
-maximum possible by the deflate spec. Anything less hurts compression more than
-speed.
-*/
+/* The size of the window, a power of two. */
 #define ZOPFLI_WINDOW_SIZE 32768
-
-/*
-The window mask used to wrap indices into the window. This is why the
-window size must be a power of two.
-*/
 #define ZOPFLI_WINDOW_MASK (ZOPFLI_WINDOW_SIZE - 1)
 
-/*
-A block structure of huge, non-smart, blocks to divide the input into, to allow
-operating on huge files without exceeding memory, such as the 1GB wiki9 corpus.
-The whole compression algorithm, including the smarter block splitting, will
-be executed independently on each huge block.
-Dividing into huge blocks hurts compression, but not much relative to the size.
-Set this to, for example, 20MB (20000000). Set it to 0 to disable master blocks.
-*/
+/* Large inputs are divided into parts of this size, which are compressed one after the
+other to limit the memory use. This makes the result only a little larger. */
 #define ZOPFLI_MASTER_BLOCK_SIZE 5000000
 
-/*
-Used to initialize costs for example
-*/
-#define ZOPFLI_LARGE_FLOAT 1e30
-
-/*
-Gets the symbol for the given length, cfr. the DEFLATE spec.
-Returns the symbol in the range [257-285] (inclusive)
-*/
-unsigned ZopfliGetLengthSymbol(unsigned l);
-
-/* Gets the amount of extra bits for the given length, cfr. the DEFLATE spec. */
-unsigned ZopfliGetLengthExtraBits(unsigned l);
-
-/* Gets value of the extra bits for the given length, cfr. the DEFLATE spec. */
-unsigned ZopfliGetLengthExtraBitsValue(unsigned l);
-
-/* Gets the symbol for the given dist, cfr. the DEFLATE spec. */
-int ZopfliGetDistSymbol(int dist);
-int ZopfliNextDistSymbol(int dist);
-
-/* Gets the amount of extra bits for the given dist, cfr. the DEFLATE spec. */
-unsigned ZopfliGetDistExtraBits(unsigned dist);
-
-/* Gets value of the extra bits for the given dist, cfr. the DEFLATE spec. */
-unsigned ZopfliGetDistExtraBitsValue(unsigned dist);
-
 #ifdef __GNUC__
-#define likely(x)      __builtin_expect(!!(x), 1)
-#define unlikely(x)    __builtin_expect(!!(x), 0)
+#define likely(x) __builtin_expect(!!(x), 1)
+#define unlikely(x) __builtin_expect(!!(x), 0)
 #else
-#define likely(x)      x
-#define unlikely(x)    x
-#endif
-
-/*
-Appends value to dynamically allocated memory, doubling its allocation size
-whenever needed.
-
-value: the value to append, type T
-data: pointer to the dynamic array to append to, type T**
-size: pointer to the size of the array to append to, type size_t*. This is the
-size that you consider the array to be, not the internal allocation size.
-Precondition: allocated size of data is at least a power of two greater than or
-equal than *size.
-*/
-#ifdef __cplusplus /* C++ cannot assign void* from malloc to *data */
-#define ZOPFLI_APPEND_DATA(/* T */ value, /* T** */ data, /* size_t* */ size) {\
-  if (!((*size) & ((*size) - 1))) {\
-    /*double alloc size if it's a power of two*/\
-    void** data_void = reinterpret_cast<void**>(data);\
-    *data_void = (*size) == 0 ? malloc(sizeof(**data))\
-                              : realloc((*data), (*size) * 2 * sizeof(**data));\
-  }\
-  (*data)[(*size)] = (value);\
-  (*size)++;\
-}
-#else /* C gives problems with strict-aliasing rules for (void**) cast */
-#define ZOPFLI_APPEND_DATA(/* T */ value, /* T** */ data, /* size_t* */ size) {\
-  if (!((*size) & ((*size) - 1))) {\
-    /*double alloc size if it's a power of two*/\
-    (*data) = (*size) == 0 ? malloc(sizeof(**data))\
-                           : realloc((*data), (*size) * 2 * sizeof(**data));\
-  }\
-  (*data)[(*size)] = (value);\
-  (*size)++;\
-}
+#define likely(x) x
+#define unlikely(x) x
 #endif
 
 #ifdef __cplusplus
-}
+
+/* The numbers of codes. The last two literal/length and distance codes are not used. */
+enum { kNumLitLens = 288, kNumDists = 32 };
+
+struct LengthCode {
+  unsigned short symbol;  /* 257 to 285 */
+  unsigned char extrabits;
+  unsigned char extravalue;
+};
+
+/* The codes for all lengths. */
+extern const LengthCode* const kLengthCodes;
+
+inline unsigned GetLengthSymbol(unsigned length) { return kLengthCodes[length].symbol; }
+inline unsigned GetLengthExtraBits(unsigned length) { return kLengthCodes[length].extrabits; }
+inline unsigned GetLengthExtraBitsValue(unsigned length) { return kLengthCodes[length].extravalue; }
+
+inline unsigned Log2Floor(unsigned value) {
+#ifdef __GNUC__
+  return 31 ^ __builtin_clz(value);
+#else
+  unsigned result = 0;
+  while (value >>= 1) result++;
+  return result;
 #endif
+}
+
+/* The symbol for a distance, or -1 for 0. */
+inline int GetDistSymbol(unsigned dist) {
+  if (dist < 5) return (int)dist - 1;
+  unsigned log = Log2Floor(dist - 1);
+  return (int)(log * 2 + ((dist - 1) >> (log - 1) & 1));
+}
+
+inline unsigned GetDistSymbolExtraBits(unsigned symbol) { return symbol < 4 ? 0 : symbol / 2 - 1; }
+inline unsigned GetDistExtraBits(unsigned dist) { return dist < 5 ? 0 : Log2Floor(dist - 1) - 1; }
+inline unsigned GetDistExtraBitsValue(unsigned dist) { return (dist - 1) & ((1u << GetDistExtraBits(dist)) - 1); }
+
+/* The first distance after those of the symbol. */
+inline unsigned GetDistSymbolEnd(unsigned symbol) {
+  return symbol < 4 ? symbol + 2 : (3 + (symbol & 1)) * (1u << GetDistSymbolExtraBits(symbol)) + 1;
+}
+
+#endif  /* __cplusplus */
 
 #endif  /* ZOPFLI_UTIL_H_ */

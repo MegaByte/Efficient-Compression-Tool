@@ -22,110 +22,72 @@ Author: jyrki.alakuijala@gmail.com (Jyrki Alakuijala)
 #ifndef ZOPFLI_ZOPFLI_H_
 #define ZOPFLI_ZOPFLI_H_
 
-#include <stddef.h>
-#include <stdlib.h> /* for size_t */
-#include <limits.h>
-
-#ifdef __cplusplus
-extern "C" {
-#endif
-
-/*
-Options used throughout the program.
-*/
-typedef struct ZopfliOptions {
-
-  /*
-  Maximum amount of times to rerun forward and backward pass to optimize LZ77
-  compression cost. Good values: 10, 15 for small files, 5 for files over
-  several MB in size or it will be too slow.
-  */
+/* Options used throughout the compressor. ZopfliInitOptions() sets those of a mode. */
+struct ZopfliOptions {
+  /* The most times that a block is parsed with the statistics of the previous time. */
   int numiterations;
 
-  /* Number of times to rerun passes without improvement in compression. */
+  /* Stops after this many iterations without improvement. */
   int numstagnations;
 
-  unsigned filter_style;
-
-  /* Don't try to use dynamic block under this size. */
+  /* Blocks up to this many bytes only use the fixed code. */
   unsigned skipdynamic;
 
-  /* Try static block if dynamic block is smaller than this. Needs to be much higher than skipdynamic. */
+  /* Also tries the fixed code for blocks with fewer literals and matches than this. */
   unsigned trystatic;
 
-  /* Don't blocksplit under this size. */
+  /* Inputs with fewer bytes than this are not split into blocks. */
   unsigned noblocksplit;
 
-  /* Don't blocksplit under this size (LZ77'd data). */
-  unsigned noblocksplitlz;
-
-  /* Number of parallel block split point searches*/
+  /* The number of points that are compared at a time in the search for the best place to
+  split a block, 9 at most. */
   unsigned num;
 
-  /* Search longer for best huffman header compression:
-     Value outstream important less important
-     0:    1         1         1
-     1:    10        10        1
-     2:    32        32        32
-   */
+  /* Effort for the Huffman codes and the blocks: 0 is for estimates by a single method, 1
+  compares some ways to encode the code lengths, 2 all of them, and also improves the
+  blocks after parsing. 3 tries more changes for that. */
   unsigned searchext;
 
+  /* Starts with the final statistics of the previous block. */
   unsigned reuse_costmodel;
-  /*Perturbs the optimal parser's randomized restarts. The parse is a heuristic
-    search, so different seeds land in different local optima; extreme mode runs
-    several and keeps the smallest result.*/
+
+  /* The parser randomizes the statistics if it does not improve any more. Different seeds
+  have slightly different results. */
   unsigned seed;
-  /*How heavily the previous iteration's statistics are mixed into the next
-    cost model (zopfli-krzymod's --si; 0.5 means half as important as the
-    current ones). Steers where the iteration converges.*/
+
+  /* The weight of the statistics of the previous iteration, compared to the last one. */
   float statweight;
-  /*One in this many symbol frequencies is randomized on a stagnated restart
-    (krzymod's --rm). Controls how far a restart jumps.*/
+
+  /* One of this many frequencies is changed when they are randomized. */
   unsigned ranmod;
 
-  /*When using more than one iteration, this will save the found matches on the first run so they don't need to be found again. Uses large amounts of memory.*/
-  unsigned useCache;
-
-  /*Use per block multithreading*/
+  /* The number of threads for a single stream. */
   unsigned multithreading;
 
-  /*Use tuning for PNG files*/
+  /* The input is a filtered image. */
   unsigned isPNG;
 
-  /*Replace short lengths with literals if that improves compression. Higher numbers mean more aggressive behaviour.*/
+  /* How often to look for matches that literals can replace. */
   unsigned replaceCodes;
 
-  /*Block split twice*/
+  /* The number of times that the result is used to split the blocks better. */
   unsigned twice;
 
-  /*Sorry, can't figure out a better name. Leads to better final LZ costmodel*/
+  /* How often to parse with the exact code lengths at the end: 1 for once or more, 2 and 3
+  also consider more matches. */
   unsigned ultra;
 
-  /*Use greedy search instead of lazy search above this value.*/
+  /* The parser for the block splitter uses matches of at least this length right away. */
   unsigned greed;
 
-  /*Use shannon entropy instead of real code lengths in blocksplitting.*/
-  unsigned entropysplit;
-
-  /*Use advanced huffman and header optimizations.*/
+  /* Tries several ways to choose the code lengths. */
   unsigned advanced;
-} ZopfliOptions;
+};
 
-typedef struct ZopfliOptionsMin {
-  int numiterations;
-  int numstagnations;
-  unsigned searchext;
-  unsigned short filter_style;
-  unsigned noblocksplit;
-  unsigned trystatic;
-  unsigned skipdynamic;
-  unsigned noblocksplitlz;
-} ZopfliOptionsMin;
-/* Initializes options with default values. */
-void ZopfliInitOptions(ZopfliOptions* options, unsigned mode, unsigned multithreading, unsigned isPNG, unsigned iterations, unsigned stagnations, unsigned ultra);
-
-#ifdef __cplusplus
-}  // extern "C"
-#endif
+/* mode is 2 to 9. More than that is a number of iterations, and 10000 for each time that
+the blocks are split again. iterations and ultra can be UINT_MAX for the values of the
+mode, and stagnations 0 for no limit. */
+void ZopfliInitOptions(ZopfliOptions* options, unsigned mode, unsigned multithreading, unsigned isPNG,
+                       unsigned iterations, unsigned stagnations, unsigned ultra);
 
 #endif  /* ZOPFLI_ZOPFLI_H_ */

@@ -1,31 +1,34 @@
 cmake_minimum_required(VERSION 3.10 FATAL_ERROR)
-project(zopfli LANGUAGES C CXX)
+project(zopfli LANGUAGES CXX)
 
 add_library(zopfli
-	blocksplitter.c
+	blocksplitter.cpp
 	deflate.cpp
-	katajainen.cpp
-	lz77.c
-	squeeze.c
-	util.c
-	zlib_container.c
-	zopfli_gzip.cpp
-	
+	huffman.cpp
+	lz77.cpp
+	refine.cpp
+	squeeze.cpp
+	tree.cpp
+	util.cpp
+
 	blocksplitter.h
 	deflate.h
-	katajainen.h
+	hashchain.h
+	huffman.h
 	lz77.h
 	match.h
+	matchfinder.h
+	refine.h
 	squeeze.h
+	tree.h
 	util.h
-	zlib_container.h
 	zopfli.h)
 
 add_library(zopfli::zopfli ALIAS zopfli)
 
 target_compile_features(zopfli
 	PRIVATE
-		cxx_std_11)
+		cxx_std_17)
 
 if(NOT ECT_MULTITHREADING)
 	target_compile_definitions(zopfli

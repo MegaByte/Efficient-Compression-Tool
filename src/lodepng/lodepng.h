@@ -562,9 +562,6 @@ typedef struct LodePNGEncoderSettings {
   unsigned text_compression;
 #endif /*LODEPNG_COMPILE_ANCILLARY_CHUNKS*/
 
-  /*unused*/
-  unsigned short filter_style;
-
   /*For LFS_BRUTE_FORCE: how many of the rows above are compressed together with each
   candidate. 2 compresses better, 0 is much faster. Default: 2*/
   unsigned char ctxrows;

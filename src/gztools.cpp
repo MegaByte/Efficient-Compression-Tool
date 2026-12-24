@@ -7,12 +7,21 @@
 //
 
 #include "gztools.h"
+#include "fastdeflate.h"
 #include "libdeflate/libdeflate.h"
 #include "support.h"
 #include "unaligned.h"
+#include "zopfli/deflate.h"
 #include <algorithm>
 
 typedef std::vector<unsigned char> Bytes;
+
+std::vector<unsigned char> CompressData(const unsigned char* in, size_t size, const ECTOptions& Options) {
+  if (Options.Mode < 2) return FastDeflate(in, size, 6);
+  ZopfliOptions options;
+  ZopfliInitOptions(&options, Options.Mode, Options.DeflateMultithreading, 0, Options.Iterations, Options.Stagnations, Options.Ultra);
+  return ZopfliDeflate(options, in, size);
+}
 
 struct GzipHeader {
   uint32_t mtime = 0;
@@ -139,30 +148,17 @@ GzipResult OptimizeGzip(const char* Infile, const ECTOptions& Options) {
     inflated.swap(file);
   }
 
-  // The deflate code allocates its output with malloc.
-  size_t outsize = 0;
-  unsigned char* out = (unsigned char*)malloc(10 + header.name.size() + 1);
-  if (!out) exit(1);
-  const unsigned char start[4] = {31, 139, 8, (unsigned char)(header.has_name ? kFName : 0)};
-  memcpy(out, start, 4);
-  ECTStoreLE32(out + 4, header.mtime);
-  out[8] = 2;  // slowest compression
-  out[9] = header.os;
-  outsize = 10;
-  if (header.has_name) {
-    memcpy(out + outsize, header.name.c_str(), header.name.size() + 1);
-    outsize += header.name.size() + 1;
-  }
-  ZopfliBuffer(Options.Mode, Options.DeflateMultithreading, inflated.data(), size, &out, &outsize, Options.Iterations, Options.Stagnations, Options.Ultra);
-  out = (unsigned char*)realloc(out, outsize + 8);
-  if (!out) exit(1);
-  ECTStoreLE32(out + outsize, libdeflate_crc32(0, inflated.data(), size));
-  ECTStoreLE32(out + outsize + 4, (uint32_t)size);
-  outsize += 8;
+  Bytes packed = {31, 139, 8, (unsigned char)(header.has_name ? kFName : 0), 0, 0, 0, 0, 2 /* slowest compression */, header.os};
+  ECTStoreLE32(&packed[4], header.mtime);
+  if (header.has_name) packed.insert(packed.end(), header.name.c_str(), header.name.c_str() + header.name.size() + 1);
+  const Bytes compressed = CompressData(inflated.data(), size, Options);
+  packed.insert(packed.end(), compressed.begin(), compressed.end());
+  packed.resize(packed.size() + 8);
+  ECTStoreLE32(&packed[packed.size() - 8], libdeflate_crc32(0, inflated.data(), size));
+  ECTStoreLE32(&packed[packed.size() - 4], (uint32_t)size);
 
   GzipResult result = GZIP_FAILED;
-  Bytes packed(out, out + outsize), check;
-  free(out);
+  Bytes check;
   size_t checksize = 0;
   if (!Gunzip(Infile, packed, &check, &checksize) || checksize != size || memcmp(check.data(), inflated.data(), size)) {
     fprintf(stderr, "%s: verification of compressed data failed, keeping original file\n", Infile);

@@ -305,18 +305,15 @@ bool OptimizeMember(const uint8_t* data, size_t size, const string& name, const 
 
 // Raw DEFLATE of |in|, or false if the result does not decode to it again.
 bool Deflate(const uint8_t* in, size_t size, const ECTOptions& Options, vector<uint8_t>* out) {
-  uint8_t* packed = nullptr;
-  size_t packed_size = 0;
-  ZopfliBuffer(Options.Mode, Options.DeflateMultithreading, in, size, &packed, &packed_size, Options.Iterations, Options.Stagnations, Options.Ultra);
-  uint8_t* check = (uint8_t*)malloc(size ? size : 1);
+  vector<uint8_t> packed = CompressData(in, size, Options);
+  vector<uint8_t> check(size + 1);
   size_t check_size = 0;
-  bool ok = check &&
-            libdeflate_deflate_decompress(GetDecompressor(), packed, packed_size, check, size, &check_size) == LIBDEFLATE_SUCCESS &&
-            check_size == size && !memcmp(check, in, size);
-  if (ok) out->assign(packed, packed + packed_size);
-  free(check);
-  free(packed);
-  return ok;
+  if (libdeflate_deflate_decompress(GetDecompressor(), packed.data(), packed.size(), check.data(), size, &check_size) != LIBDEFLATE_SUCCESS ||
+      check_size != size || memcmp(check.data(), in, size)) {
+    return false;
+  }
+  out->swap(packed);
+  return true;
 }
 
 // Returns false if a file to be added cannot be read.

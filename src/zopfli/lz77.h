@@ -17,79 +17,71 @@ Author: lode.vandevenne@gmail.com (Lode Vandevenne)
 Author: jyrki.alakuijala@gmail.com (Jyrki Alakuijala)
 */
 
-/*
-Functions for basic LZ77 compression and utilities for the "squeeze" LZ77
-compression.
-*/
-
 /*Modified by Felix Hanau*/
 
 #ifndef ZOPFLI_LZ77_H_
 #define ZOPFLI_LZ77_H_
 
+#include <stddef.h>
+#include <stdint.h>
+
+#include <vector>
+
+#include "util.h"
 #include "zopfli.h"
 
-#ifdef __cplusplus
-extern "C" {
-#endif
+/* A literal or a match. */
+struct LZ77Token {
+  uint16_t litlen;  /* The byte or the length. */
+  uint16_t dist;  /* 0 for literals. */
 
-/*
-Stores lit/length and dist pairs for LZ77.
-Parameter litlens: Contains the literal symbols or length values.
-Parameter dists: Contains the distances. A value is 0 to indicate that there is
-no dist and the corresponding litlens value is a literal instead of a length.
-Parameter size: The size of both the litlens and dists arrays.
-The memory can best be managed by using ZopfliInitLZ77Store to initialize it
-and ZopfliCleanLZ77Store to destroy it.
+  /* The number of bytes that it stands for. */
+  size_t length() const { return dist ? litlen : 1; }
+};
 
-*/
-typedef struct ZopfliLZ77Store {
-  unsigned short* litlens;  /* Lit or len. */
-  unsigned short* dists;  /* If 0: indicates literal in corresponding litlens,
-      if > 0: length in corresponding litlens, this is the distance. */
-  size_t size;
-  unsigned char symbols;
-} ZopfliLZ77Store;
+typedef std::vector<LZ77Token> LZ77Store;
 
-void ZopfliInitLZ77Store(ZopfliLZ77Store* store);
-void ZopfliCleanLZ77Store(ZopfliLZ77Store* store);
-void ZopfliCopyLZ77Store(const ZopfliLZ77Store* source, ZopfliLZ77Store* dest);
+/* The number of bytes that the tokens stand for. */
+size_t GetByteSize(const LZ77Token* tokens, size_t numtokens);
 
-/*
-Verifies if length and dist are indeed valid, only used for assertion.
-*/
-void ZopfliVerifyLenDist(const unsigned char* data, size_t datasize, size_t pos,
-                         unsigned short dist, unsigned short length);
+/* Whether the tokens stand for these bytes, for assertions. */
+bool VerifyLZ77(const LZ77Token* tokens, size_t numtokens, const unsigned char* in, size_t start, size_t end);
 
-/*
-Counts the number of literal, length and distance symbols in the given lz77
-arrays.
-litlens: lz77 lit/lengths
-dists: ll77 distances
-start: where to begin counting in litlens and dists
-end: where to stop counting in litlens and dists (not inclusive)
-ll_count: count of each lit/len symbol, must have size 288 (see deflate
-    standard)
-d_count: count of each dist symbol, must have size 32 (see deflate standard)
-*/
-void ZopfliLZ77Counts(const unsigned short* litlens,
-                      const unsigned short* dists,
-                      size_t start, size_t end,
-                      size_t* ll_count, size_t* d_count, unsigned char symbols);
+/* How often each symbol occurs. */
+struct SymbolCounts {
+  size_t litlens[kNumLitLens];
+  size_t dists[kNumDists];
+};
 
-/*
-Does LZ77 using an algorithm similar to gzip, with lazy matching, rather than
-with the slow but better "squeeze" implementation.
-The result is placed in the ZopfliLZ77Store.
-If instart is larger than 0, it uses values before instart as starting
-dictionary.
-*/
-void ZopfliLZ77Lazy(const ZopfliOptions* options, const unsigned char* in,
-                      size_t instart, size_t inend,
-                      ZopfliLZ77Store* store);
+/* Counts the symbols of the tokens and one end symbol. */
+void CountSymbols(const LZ77Token* tokens, size_t numtokens, SymbolCounts* counts);
 
-#ifdef __cplusplus
-}
-#endif
+/* LZ77 data in the form for the block splitter, which has to count symbols often. */
+class LZ77Symbols {
+ public:
+  /* Finds matches like gzip does, with lazy matching. Bytes before start are used as the
+  dictionary. */
+  LZ77Symbols(const ZopfliOptions& options, const unsigned char* in, size_t start, size_t end);
+  LZ77Symbols(const LZ77Token* tokens, size_t numtokens);
+
+  size_t size() const { return dists_.size(); }
+
+  /* The number of bytes that a token stands for. */
+  size_t length(size_t i) const {
+    unsigned symbol = litlens_[i] & 511;
+    return symbol < 256 ? 1 : ZOPFLI_MIN_MATCH + (litlens_[i] >> 9) + 128 * (symbol >= 281);
+  }
+
+  /* Counts the symbols from start to end and one end symbol. */
+  void Count(size_t start, size_t end, SymbolCounts* counts) const;
+
+ private:
+  void Add(unsigned litlen, unsigned dist);
+
+  /* The symbols, with the lengths in the upper 7 bits. */
+  std::vector<uint16_t> litlens_;
+  /* The symbols plus 1, or 0 for literals. */
+  std::vector<unsigned char> dists_;
+};
 
 #endif  /* ZOPFLI_LZ77_H_ */
