@@ -32,6 +32,8 @@ struct ECTOptions{
   /* Keep the gAMA and cHRM an sRGB chunk makes redundant, for decoders that
      do not understand sRGB. */
   bool SRGBCompat = false;
+  /* Only write gzip and ZIP data that the decoder of macOS and iOS can read. */
+  bool AppleCompat = false;
   /* How many orientations to encode for real when looking for the one that
      compresses smallest. 0 disables. */
   unsigned TryOrientations = 0;

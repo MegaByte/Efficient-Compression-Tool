@@ -82,6 +82,10 @@ struct ZopfliOptions {
 
   /* 1 tries several ways to choose the code lengths, 2 also searches for better ones. */
   unsigned advanced;
+
+  /* Does without a valid sequence that Apple's libcompression and the decmpfs decoder of the
+  macOS kernel can not read, see tree.cpp. */
+  unsigned applecompat;
 };
 
 /* mode is 2 to 9. More than that is a number of iterations, and 10000 for each time that

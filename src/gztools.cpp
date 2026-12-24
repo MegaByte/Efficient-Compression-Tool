@@ -20,6 +20,7 @@ std::vector<unsigned char> CompressData(const unsigned char* in, size_t size, co
   if (Options.Mode < 2) return FastDeflate(in, size, 6);
   ZopfliOptions options;
   ZopfliInitOptions(&options, Options.Mode, Options.DeflateMultithreading, 0, Options.Iterations, Options.Stagnations, Options.Ultra);
+  if (Options.AppleCompat) options.applecompat = 1;
   return ZopfliDeflate(options, in, size);
 }
 

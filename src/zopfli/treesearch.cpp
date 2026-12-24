@@ -361,7 +361,7 @@ bool TreeSearch::Find(const SymbolCounts& counts, const TreeEncoding& encoding, 
 
 }  // namespace
 
-bool ImproveCodeLengths(const SymbolCounts& counts, CodeLengths* lengths, TreeEncoding* tree) {
+bool ImproveCodeLengths(const SymbolCounts& counts, bool applecompat, CodeLengths* lengths, TreeEncoding* tree) {
   const size_t extrabits = GetSymbolSize(counts, CodeLengths());
   size_t best = GetSymbolSize(counts, *lengths) + tree->size;
   size_t lastsize = 0;
@@ -375,7 +375,7 @@ bool ImproveCodeLengths(const SymbolCounts& counts, CodeLengths* lengths, TreeEn
     const size_t limit = best + 1;
     CodeLengths next;
     if (limit <= rest || !search->Find(counts, encoding, limit - rest, &next)) break;
-    GetBestTreeEncoding(next, &encoding);
+    GetBestTreeEncoding(next, applecompat, &encoding);
     const size_t size = GetSymbolSize(counts, next) + encoding.size;
     if (size == lastsize) break;
     lastsize = size;

@@ -58,6 +58,8 @@ static void Usage() {
             " --strict          Enable strict losslessness\n"
             " --srgb-compat     Keep the gAMA/cHRM chunks an sRGB chunk makes redundant,\n"
             "                   for decoders that do not understand sRGB\n"
+            " --apple-compat    Avoid valid but rare codes in GZIP and ZIP files that\n"
+            "                   libcompression of macOS and iOS can not decode\n"
             " --try-orientations[=i]\n"
             "                   Store PNGs turned the way that compresses best and record in\n"
             "                   eXIf how to turn them back. Tries i of 7 ways (default 4).\n"
@@ -476,6 +478,7 @@ static bool ParseArguments(int argc, const char * argv[], ECTOptions& Options, s
         else if (!strcmp(arg, "--disable-jpeg") || !strcmp(arg, "--disable-jpg")) {Options.JPEG_ACTIVE = false;}
         else if (!strcmp(arg, "--disable-png")) {Options.PNG_ACTIVE = false;}
         else if (!strcmp(arg, "--srgb-compat")) {Options.SRGBCompat = true;}
+        else if (!strcmp(arg, "--apple-compat")) {Options.AppleCompat = true;}
         else if (!strcmp(arg, "--strict")) {Options.Strict = true;}
         else if (!strcmp(arg, "--reuse")) {Options.Reuse = true;}
         else if (!strcmp(arg, "--allfilters")) {Options.Allfilters = true;}

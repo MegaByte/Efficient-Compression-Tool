@@ -99,4 +99,9 @@ void ZopfliInitOptions(ZopfliOptions* options, unsigned mode, unsigned multithre
   options->ultra = ultra != UINT_MAX ? ultra : mode >= 5;
   options->greed = isPNG && mode <= 3 ? 50 : 258;
   options->advanced = mode >= 5 ? 2 : 1;
+#ifdef ZOPFLI_NO_REPEAT_AFTER_ZERO_RUN
+  options->applecompat = 1;
+#else
+  options->applecompat = 0;
+#endif
 }

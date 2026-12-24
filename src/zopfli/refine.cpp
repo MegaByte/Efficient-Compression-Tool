@@ -454,7 +454,7 @@ Block Refiner::Encode(size_t start, const LZ77Store& tokens) const {
   CountSymbols(block.tokens.data(), block.tokens.size(), &counts);
   if (options_.advanced) GetBestCodeLengths(counts, &block.lengths);
   else GetCodeLengths(counts, &block.lengths);
-  GetBestTreeEncoding(block.lengths, &block.tree);
+  GetBestTreeEncoding(block.lengths, options_.applecompat, &block.tree);
   block.size = 3 + block.tree.size + GetSymbolSize(counts, block.lengths);
 
   const size_t fixedsize = GetFixedBlockSize(tokens.data(), tokens.size());
@@ -471,7 +471,7 @@ void Refiner::ImproveCode(Block* block) const {
   if (block->fixed || options_.advanced < 2) return;
   SymbolCounts counts;
   CountSymbols(block->tokens.data(), block->tokens.size(), &counts);
-  if (ImproveCodeLengths(counts, &block->lengths, &block->tree)) {
+  if (ImproveCodeLengths(counts, options_.applecompat, &block->lengths, &block->tree)) {
     block->size = 3 + block->tree.size + GetSymbolSize(counts, block->lengths);
   }
 }

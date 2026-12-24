@@ -205,10 +205,9 @@ shortest path from each position to the end.
 A 16 right after a 17 or 18 repeats a zero. Apple's libcompression and the decmpfs decoder
 of the macOS kernel repeat the last length before these instead. If that is not zero, the
 code is invalid for them. zlib, libdeflate and ImageIO follow the standard. With
-ZOPFLI_NO_REPEAT_AFTER_ZERO_RUN, this does not use the sequence, for streams that those two
-have to read. EncodeSimple never uses it.
+applecompat, this does not use the sequence. EncodeSimple never uses it.
 */
-void FindTreeEncoding(const LengthSequence& sequence, const unsigned* prices, TreeEncoding* encoding, size_t* counts) {
+void FindTreeEncoding(const LengthSequence& sequence, const unsigned* prices, bool applecompat, TreeEncoding* encoding, size_t* counts) {
   enum { MAX_SIZE = kNumLitLens + kNumDists };
   struct Step {
     unsigned cost;
@@ -219,12 +218,9 @@ void FindTreeEncoding(const LengthSequence& sequence, const unsigned* prices, Tr
   const unsigned char* lengths = sequence.lengths;
   Step steps[MAX_SIZE + 1];  /* The best way from each position to the end. */
   steps[size].cost = 0;
-#ifdef ZOPFLI_NO_REPEAT_AFTER_ZERO_RUN
-  Step norepeat[MAX_SIZE + 1];  /* The same without a 16 as the first symbol. */
-  norepeat[size].cost = 0;
-#else
-  const Step* const norepeat = steps;
-#endif
+  Step others[MAX_SIZE + 1];  /* The same without a 16 as the first symbol. */
+  others[size].cost = 0;
+  const Step* const afterzeros = applecompat ? others : steps;
 
   unsigned zeros = 0;
   for (unsigned i = size; i--;) {
@@ -234,12 +230,10 @@ void FindTreeEncoding(const LengthSequence& sequence, const unsigned* prices, Tr
     };
     zeros = lengths[i] ? 0 : std::min(zeros + 1, 138u);
     for (unsigned n = 3; n <= zeros; n++) {
-      if (n <= 10) consider(17, prices[17] + 3 + norepeat[i + n].cost, n);
-      else consider(18, prices[18] + 7 + norepeat[i + n].cost, n);
+      if (n <= 10) consider(17, prices[17] + 3 + afterzeros[i + n].cost, n);
+      else consider(18, prices[18] + 7 + afterzeros[i + n].cost, n);
     }
-#ifdef ZOPFLI_NO_REPEAT_AFTER_ZERO_RUN
-    norepeat[i] = best;
-#endif
+    others[i] = best;
     for (unsigned n = 1; i && n <= 6 && i + n <= size && lengths[i + n - 1] == lengths[i - 1]; n++) {
       const unsigned cost = prices[16] + 2 + steps[i + n].cost;
       if (n >= 3 && (cost < best.cost || (cost == best.cost && best.symbol > 16))) best = {cost, 16, (unsigned char)n};
@@ -249,10 +243,10 @@ void FindTreeEncoding(const LengthSequence& sequence, const unsigned* prices, Tr
 
   std::fill(counts, counts + 19, 0);
   encoding->numsymbols = 0;
-  bool afterzeros = false;
+  unsigned last = 0;
   for (unsigned i = 0; i < size;) {
-    const Step& step = afterzeros ? norepeat[i] : steps[i];
-    afterzeros = step.symbol > 16;
+    const Step& step = last > 16 ? afterzeros[i] : steps[i];
+    last = step.symbol;
     encoding->symbols[encoding->numsymbols] = step.symbol;
     encoding->extra[encoding->numsymbols] = step.symbol < 16 ? 0 : step.length - (step.symbol == 18 ? 11 : 3);
     encoding->numsymbols++;
@@ -344,7 +338,7 @@ size_t GetFixedBlockSize(const LZ77Token* tokens, size_t numtokens) {
   return 3 + GetSymbolSize(counts, lengths);
 }
 
-void GetBestTreeEncoding(const CodeLengths& lengths, TreeEncoding* best) {
+void GetBestTreeEncoding(const CodeLengths& lengths, bool applecompat, TreeEncoding* best) {
   /* The best symbols depend on their code lengths, and these on the symbols, so this
   alternates between them until nothing improves. The result depends on the start. */
   const LengthSequence sequence(lengths);
@@ -375,7 +369,7 @@ void GetBestTreeEncoding(const CodeLengths& lengths, TreeEncoding* best) {
       unsigned prices[19];
       for (unsigned i = 0; i < 19; i++) prices[i] = encoding.lengths[i] ? encoding.lengths[i] : 15;
       const size_t lastsize = encoding.size;
-      FindTreeEncoding(sequence, prices, &encoding, counts);
+      FindTreeEncoding(sequence, prices, applecompat, &encoding, counts);
       encoding.size = FinishTreeEncoding(counts, encoding.lengths, &encoding.hclen);
       if (encoding.size >= lastsize) break;
     }

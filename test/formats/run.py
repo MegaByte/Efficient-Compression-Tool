@@ -8,7 +8,7 @@ raises if something is wrong. Names on the command line select tests by
 substring. The JPEG tests need Pillow and are skipped without it; everything
 else uses only the standard library.
 """
-import concurrent.futures, gzip, io, os, stat, struct, subprocess, sys, tempfile, traceback, zipfile, zlib
+import concurrent.futures, ctypes, gzip, io, os, stat, struct, subprocess, sys, tempfile, traceback, zipfile, zlib
 
 try:
     from PIL import Image, ImageChops
@@ -350,6 +350,62 @@ def test_gzip_create(d):
     write(d, "tiny", b"x")
     ect(d, "-gzip", "tiny")
     assert gzip.decompress(read(os.path.join(d, "tiny.gz"))) == b"x"
+
+
+def repeats_after_zeros(stream):
+    """Whether the code lengths of the first deflate block have a 16 right after a 17 or 18."""
+    bits, position = int.from_bytes(stream[:400], "little"), 3
+    if bits >> 1 & 3 != 2:
+        return False
+
+    def take(n):
+        nonlocal position
+        position += n
+        return bits >> (position - n) & ((1 << n) - 1)
+    hlit, hdist, hclen = take(5), take(5), take(4)
+    lengths = [0] * 19
+    for symbol in (16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15)[:hclen + 4]:
+        lengths[symbol] = take(3)
+    codes, code = {}, 0
+    for length in range(1, 8):
+        for symbol in range(19):
+            if lengths[symbol] == length:
+                codes[length, code] = symbol
+                code += 1
+        code <<= 1
+    done = last = 0
+    while done < hlit + hdist + 258:
+        length = code = 0
+        while (length, code) not in codes:
+            length, code = length + 1, code << 1 | take(1)
+        symbol = codes[length, code]
+        if symbol == 16 and last > 16:
+            return True
+        done += 1 if symbol < 16 else 3 + take(2) if symbol == 16 else 3 + take(3) if symbol == 17 else 11 + take(7)
+        last = symbol
+    return False
+
+
+def test_apple_compat(d):
+    samples = [" ".join("%s%d" % (chr(65 + i * k % (20 + k % 30)), i * k % 89) for i in range(100 + 7 * k)).encode() for k in range(1, 100)]
+    for k, sample in enumerate(samples):
+        write(d, "%d.txt" % k, sample)
+    found = {}
+    for option in ([], ["--apple-compat"]):
+        ect(d, "-3", "-gzip", *option, ".")
+        streams = [read(os.path.join(d, "%d.txt.gz" % k)) for k in range(len(samples))]
+        assert [gzip.decompress(s) for s in streams] == samples
+        streams = [s[s.index(b"\0", 10) + 1:-8] for s in streams]  # without the header with the name
+        found[len(option)] = sum(map(repeats_after_zeros, streams))
+        if option and sys.platform == "darwin":
+            decode = ctypes.CDLL("/usr/lib/libcompression.dylib").compression_decode_buffer
+            decode.restype, decode.argtypes = ctypes.c_size_t, [ctypes.c_char_p, ctypes.c_size_t, ctypes.c_char_p, ctypes.c_size_t, ctypes.c_void_p, ctypes.c_int]
+            for stream, sample in zip(streams, samples):
+                out = ctypes.create_string_buffer(len(sample) + 1)
+                assert decode(out, len(out), stream, len(stream), None, 0x205) == len(sample) and out.raw[:-1] == sample
+        for k in range(len(samples)):
+            os.remove(os.path.join(d, "%d.txt.gz" % k))
+    assert found[0] and not found[1], "samples with a 16 after a 17 or 18: %s" % found
 
 
 # ---- files in general ----

@@ -14,6 +14,6 @@ of the encoded lengths at the same time. tree is the encoding of the lengths. If
 better ones, this changes both and returns true.
 The counts of all symbols without a code have to be 0.
 */
-bool ImproveCodeLengths(const SymbolCounts& counts, CodeLengths* lengths, TreeEncoding* tree);
+bool ImproveCodeLengths(const SymbolCounts& counts, bool applecompat, CodeLengths* lengths, TreeEncoding* tree);
 
 #endif  /* ZOPFLI_TREESEARCH_H_ */

@@ -52,6 +52,10 @@ photos, motion photos and stereo images, is supported.
 and folders. This also works for formats based on ZIP, such as JAR, EPUB, DOCX and ODT.
 `-gzip` optimizes `.gz` files and compresses all others to new ones.
 
+Apple's libcompression, which CoreText and other parts of macOS and iOS use, can not decode some
+valid deflate streams. `--apple-compat` does not write these, which costs a few bytes at most.
+Streams in existing files are only replaced if the result is smaller.
+
 Performance (v0.9.2)
 -------------------------
 All tests were run on macOS 12.5 using an Intel i7-7700HQ and clang.  
