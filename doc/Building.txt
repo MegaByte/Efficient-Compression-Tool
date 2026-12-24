@@ -1,24 +1,21 @@
-To build ECT, you need to recursively clone it, just downloading isn’t enough, i. e. git clone --recursive https://github.com/fhanau/Efficient-Compression-Tool.git
+Clone the repository with its submodules; downloading an archive of it is not enough:
 
-CMake Build:
-ECT is built with cmake
+git clone --recursive https://github.com/fhanau/Efficient-Compression-Tool.git
+
+Build ECT with CMake:
+
+cd Efficient-Compression-Tool
 mkdir build
 cd build
 cmake ../src
 make
 
-Makefile Build (deprecated and unsupported):
-Use the Makefile to build dependencies and the binary:
-cd src/
-make
+You need:
+CMake 3.10 or later
+A compiler with support for C++17
+NASM, on x86
 
-Dependencies:
-CMake
-Make
-NASM
+ECT is tested on macOS and Ubuntu with Clang and GCC, and on Windows with MSYS2 (MinGW).
 
-Tested Operating Systems and Compilers:
-Debian Wheezy (GCC)
-Mac OS X 10.10 (GCC and LLVM/Clang)
-Windows 8 (MinGW)
-For using other compilers than GCC, you may need to change the Makefile.
+CMake options:
+-DECT_MULTITHREADING=OFF  Build without support for threads

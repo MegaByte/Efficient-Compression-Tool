@@ -25,6 +25,7 @@ jobs:
             mingw-w64-x86_64-cmake
             mingw-w64-x86_64-make
             mingw-w64-x86_64-gcc
+            mingw-w64-x86_64-python-pillow
 
     - name: cmake
       working-directory: src
@@ -33,6 +34,11 @@ jobs:
     - name: build
       working-directory: src\build
       run: cmake --build . --config ${{env.BUILD_TYPE}} -j 2
+
+    - name: test
+      run: |
+        python test/png/run.py src/build/ect.exe
+        python test/formats/run.py src/build/ect.exe
 
 #disable artifacts for now, compile and package proper cross-platform, cross-architecture binaries later
 #    - uses: actions/upload-artifact@v1

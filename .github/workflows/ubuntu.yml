@@ -7,7 +7,10 @@ env:
 
 jobs:
   build:
-    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        os: [ubuntu-latest, ubuntu-24.04-arm]
+    runs-on: ${{matrix.os}}
 
     steps:
     - uses: actions/checkout@v7
@@ -15,6 +18,7 @@ jobs:
         submodules: 'true'
 
     - name: Set up NASM
+      if: matrix.os == 'ubuntu-latest'
       uses: ilammy/setup-nasm@v1.5.2
 
     - name: cmake
@@ -24,3 +28,10 @@ jobs:
     - name: build
       working-directory: src/build
       run: make -j2
+
+    - name: test
+      run: |
+        python3 -m venv venv && venv/bin/pip install pillow
+        venv/bin/python test/png/run.py src/build/ect
+        venv/bin/python test/formats/run.py src/build/ect
+        PATH="$PWD/venv/bin:$PATH" test/apng/run.sh src/build/ect
