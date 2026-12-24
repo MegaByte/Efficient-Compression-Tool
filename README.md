@@ -2,28 +2,55 @@ Efficient Compression Tool
 ============================
 
 Efficient Compression Tool (or ECT) is a C++ file optimizer.  
-It supports PNG, APNG, JPEG, GZIP and ZIP files.
+It makes PNG, APNG, JPEG, GZIP and ZIP files smaller without changing what they contain.
+
+```
+ect -5 image.png
+ect -9 -strip -recurse folder
+```
+
+`ect -help` lists all options. Levels go from `-1` (fast) to `-9` (small); the default is `-3`.
+A file is only replaced if the result is smaller and decodes to the same contents. The new file
+is written next to the old one first, so an interruption or a full disk does no damage.
+
+## Formats
+
+### PNG
+ECT looks for the best color type, palette order and filters and compresses the image with its
+own version of [zopfli].
+
+- The colors of fully transparent pixels are changed if that saves space. `--strict` keeps them.
+- `-strip` removes all metadata. Without it, metadata is kept, but
+  - an ICC profile that is equivalent to sRGB is replaced with an `sRGB` chunk. The primaries and
+    the tone curves have to match, not just the name. `--strict` keeps the profile.
+  - `gAMA` and `cHRM` chunks are removed next to an `sRGB` chunk if they say the same thing.
+    `--srgb-compat` keeps them for software that does not support `sRGB`.
+- Files with a digital signature are left alone unless `-strip` is given.
+- `-autorotate`, which needs `-strip`, turns images the way their eXIf orientation says and
+  removes the orientation. Not all software supports it for PNG.
+- `--try-orientations[=i]` stores images turned the way that compresses best and records in eXIf
+  how to turn them back. On a sample of images this saved 2.2%. Software that ignores the
+  orientation will show them turned.
 
 ### Animated PNG
-An APNG is optimized as an animation rather than as a still image with extra
-chunks attached. ECT decodes the animation into the canvases it displays and
-rebuilds it from those, re-deriving each frame's region, blend operation and
-dispose operation from what actually changes between frames, dropping frames
-that display nothing new, choosing one colour mode from all frames at once,
-and re-encoding every frame's data stream with the same filter search and
-zopfli backend it uses for still PNGs. The result is decoded and composited
-again and compared against the original animation before it is allowed to
-replace anything; anything it cannot reproduce exactly — an `OVER` blend with
-partial alpha over partial alpha, whose result is decoder-dependent — keeps its
-original layout and pixels and only has its streams recompressed. 16-bit
-animations are optimized like any other, and are re-encoded as 8-bit ones when
-every sample turns out to fit.
+ECT decodes the animation and builds it again from the images that it displays. It only stores
+the area that changes from one frame to the next, drops frames that change nothing, chooses one
+color type for all frames, and compresses each of them like a still image. The result is decoded
+and compared with the original. Animations that blend partly transparent pixels keep their
+frames, as the result of that depends on the software, and are only recompressed.
 
-Over a 23-file, 20MB corpus of real APNGs at `-3`, this saves 30.3% where the
-previous release saved 1.2%. `--strict` keeps the hidden RGB of fully
-transparent pixels byte for byte and saves 24.9%. Animations are optimized at
-`-2` or above; `-1` has no zopfli backend to rebuild frames with, so it uses
-`-2` for them, the same way `--reuse` does.
+On 23 animations with 20 MB in total this saves 30.3% at `-3`, or 24.9% with `--strict`. The
+lowest level for animations is `-2`; `-1` uses that as well.
+
+### JPEG
+The image data is stored more efficiently, but not changed. Progressive files stay progressive if
+that is smaller; `-progressive` tries it for all files. More than one image in a file, as in HDR
+photos, motion photos and stereo images, is supported.
+
+### ZIP and GZIP
+`-zip` optimizes an archive, including the images and archives in it, or creates one from files
+and folders. This also works for formats based on ZIP, such as JAR, EPUB, DOCX and ODT.
+`-gzip` optimizes `.gz` files and compresses all others to new ones.
 
 Performance (v0.9.2)
 -------------------------
@@ -51,56 +78,19 @@ File: enwik8, 100,000,000 bytes, compressed into gzip format
 [zopfli]: https://github.com/google/zopfli
 
 ## Building
-To build ECT, you need to recursively clone it, just downloading isn’t enough, i. e. `git clone --recursive https://github.com/fhanau/Efficient-Compression-Tool.git`  
-You may also need to install `nasm` if it is not available already.
+Clone the repository with its submodules; downloading an archive of it is not enough. On x86 you
+also need `nasm`.
 
-An embedded ICC profile that *is* sRGB is replaced by the one-byte `sRGB`
-chunk, which says the same thing for a few hundred bytes less. The profile is
-checked for what it does rather than what it is called — its colorants and all
-three tone curves have to match sRGB — because a profile can carry sRGB's exact
-primaries and still render differently. `--strict` keeps the profile.
-
-An `sRGB` chunk also makes `gAMA` and `cHRM` redundant, since a decoder that
-understands it must ignore them, so those are dropped as well — but only when
-they agree with sRGB. A file whose `gAMA` says something else is contradicting
-itself, and dropping would quietly pick a side. `--srgb-compat` keeps them for
-decoders that do not understand `sRGB`.
-
-`-autorotate` (with `-strip`) also applies to PNGs carrying an eXIf
-orientation: the pixels are turned once and the tag reset, so every viewer
-agrees afterwards — support for acting on that tag in PNG is inconsistent in a
-way it is not for JPEG. Turning an image changes which direction the filters
-predict along, so the file size moves a few percent either way as a side
-effect; measured over a sample it is ±3% per image and ~0% on average, so this
-is a correctness feature rather than a compression one.
-
-`--try-orientations[=i]` goes the other way, as an opt-in: it stores the image
-whichever way up compresses smallest and records the inverse in `eXIf`, so a
-viewer still shows it upright. Measured over a sample this is about −2.2%, and
-up to −7.7% on one image. The eight orientations are ranked by a cheap proxy
-and only the best few encoded for real (default 4, which recovers everything
-trying all eight would find). It is off by default because it only displays
-correctly where the viewer honours `eXIf` orientation in PNG, which is not
-universal the way it is for JPEG. With `-strip` the orientation is the one
-thing kept, since it is what makes the stored pixels mean the right picture.
-
-### Testing
-`make check-apng` (or `test/apng/run.sh <path-to-ect> [options]`) optimizes a
-set of hand-built animations and checks each result against its input with a
-compositor that shares no code with ECT, so a rewrite that changes what an
-animation displays fails there. See [test/apng/README.md](test/apng/README.md).
-
-### Command line
-ECT is built with `cmake`  
 ```bash
+git clone --recursive https://github.com/fhanau/Efficient-Compression-Tool.git
+cd Efficient-Compression-Tool
 mkdir build
 cd build
 cmake ../src
 make
 ```
 
-In addition, you can add the following arguments to the cmake call to turn various features on and off:  
-- `-DECT_MULTITHREADING=OFF`: Turn off multithreading support
+Add `-DECT_MULTITHREADING=OFF` to the cmake call to build without support for threads.
 
 ### With Xcode
 You can use cmake to generate an Xcode project.  Just add `-G Xcode` to the end of the cmake command:
@@ -117,3 +107,15 @@ You will run into a slight issue in that Xcode doesn't know how to compile some 
 and set `$(BUILT_PRODUCTS_DIR)/x86_64/${INPUT_FILE_BASE}.o` as the output files.
 
 If you are using Xcode for development and do not need maximum speed, you can also disable the asm files by adding `-DWITH_SIMD=OFF` to the cmake.
+
+## Testing
+The tests need Python 3, and most of them [Pillow](https://python-pillow.org/). They share no code
+with ECT.
+
+```bash
+test/png/run.py build/ect      # PNG: all color types and many options
+test/formats/run.py build/ect  # ZIP, GZIP, JPEG and how files are replaced
+test/apng/run.sh build/ect     # animations, see test/apng/README.md
+```
+
+`bench/compare.py` compares the output size and the CPU cost of two or more builds.
