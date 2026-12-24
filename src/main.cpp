@@ -7,10 +7,12 @@
 #include "apng.h"
 #include "support.h"
 #include "gztools.h"
+#include "parallel.h"
 #include "leanify/zip.h"
 #include <algorithm>
 #include <atomic>
-#include <limits.h>
+#include <cctype>
+#include <climits>
 
 #ifndef NOMULTI
 #include <thread>
@@ -30,17 +32,13 @@ static void Usage() {
     printf (
             "Efficient Compression Tool\n"
             "(c) 2014-2026 Felix Hanau.\n"
-            "Version 0.9.5"
+            "Version " ECT_VERSION
 #ifdef __DATE__
-            " compiled on %s\n"
+            " compiled on " __DATE__
 #endif
-            "Folder support "
-            "enabled\n"
-
+            "\n"
             "Losslessly optimizes GZIP, ZIP, JPEG and PNG files\n"
-            "Usage: ect [Options] files"
-            "/folders"
-            "...\n"
+            "Usage: ect [Options] [--] files/folders...\n"
             "Options:\n"
             " -1 to -9          Set compression level (Default: 3)\n"
             " -strip            Strip metadata\n"
@@ -61,19 +59,17 @@ static void Usage() {
             " --srgb-compat     Keep the gAMA/cHRM chunks an sRGB chunk makes redundant,\n"
             "                   for decoders that do not understand sRGB\n"
             " --try-orientations[=i]\n"
-            "                   Store a PNG whichever way up compresses smallest, recording\n"
-            "                   the inverse in eXIf so it still displays upright (default 4\n"
-            "                   of the 8, max 8). Needs a viewer that honours eXIf\n"
-            "                   orientation in PNG, which is not universal: off by default\n"
+            "                   Store PNGs turned the way that compresses best and record in\n"
+            "                   eXIf how to turn them back. Tries i of 7 ways (default 4).\n"
+            "                   Not all viewers support the eXIf orientation of a PNG\n"
             " --reuse           Keep PNG filter and colortype\n"
+            " --allfilters-c    Try a few fast PNG filter modes\n"
             " --allfilters      Try all PNG filter modes\n"
             " --allfilters-b    Try all PNG filter modes, including brute force strategies\n"
             " --genetic         Try all PNG filter modes, then a genetic algorithm filter finder\n"
-            " --extreme[=i]     Race i perturbed parses per deflate and keep the smallest\n"
-            "                   (default 8, max 64). Runs them in parallel: i times the\n"
-            "                   CPU, but little extra wall time on an idle machine\n"
-            " --pal_sort=i      Try i of the distinct PNG palette orderings (max 135, of\n"
-            "                   which only 45 exist for a palette without alpha)\n"
+            " --extreme[=i]     Compress PNG data i times with varied settings, in parallel,\n"
+            "                   and keep the smallest result (default 8, max 64)\n"
+            " --pal_sort=i      Try i ways to sort PNG palettes (max 135)\n"
             " --ultra=i         Ultra level (0-3)\n"
 #ifndef NOMULTI
             " --mt-deflate      Use per block multithreading in Deflate\n"
@@ -84,47 +80,32 @@ static void Usage() {
             //" --arithmetic   Use arithmetic encoding for JPEGs, incompatible with most software\n"
             " --iterations=i    Absolute maximum number of iterations (overrides compression level)\n"
             " --stagnations=i   Number of iterations without improvement\n"
-#ifdef __DATE__
-            ,__DATE__
-#endif
             );
 }
 
-static void ECT_ReportSavings(){
-    size_t localProcessedFiles = processedfiles.load(std::memory_order_seq_cst);
-    size_t localBytes = bytes.load(std::memory_order_seq_cst);
-    long long localSavings = savings.load(std::memory_order_seq_cst);
-    if (localProcessedFiles){
-        printf("Processed %zu file%s\n", localProcessedFiles, localProcessedFiles > 1 ? "s":"");
-        if (localSavings < 0){
-            printf("Result is bigger\n");
-            return;
-        }
+static std::string FormatSize(double size){
+    static const char* const units[] = {"B", "KB", "MB", "GB", "TB"};
+    int unit = 0;
+    while (size >= 1024 && unit < 4) {size /= 1024; unit++;}
+    char text[32];
+    snprintf(text, sizeof(text), unit ? "%0.2f%s" : "%0.0f%s", size, units[unit]);
+    return text;
+}
 
-        int bk = 0;
-        int k = 0;
-        double smul = localSavings;
-        double bmul = localBytes;
-        while (smul > 1024) {smul /= 1024; k++;}
-        while (bmul > 1024) {bmul /= 1024; bk++;}
-        char *counter;
-        if (k == 1) {counter = (char *)"K";}
-        else if (k == 2) {counter = (char *)"M";}
-        else if (k == 3) {counter = (char *)"G";}
-        else {counter = (char *)"";}
-        char *counter2;
-        if (bk == 1){counter2 = (char *)"K";}
-        else if (bk == 2){counter2 = (char *)"M";}
-        else if (bk == 3){counter2 = (char *)"G";}
-        else {counter2 = (char *)"";}
-        printf("Saved ");
-        if (k == 0){printf("%0.0f", smul);}
-        else{printf("%0.2f", smul);}
-        printf("%sB out of ", counter);
-        if (bk == 0){printf("%0.0f", bmul);}
-        else{printf("%0.2f", bmul);}
-        printf("%sB (%0.4f%%)\n", counter2, (100.0 * localSavings)/localBytes);}
-    else {printf("No compatible files found\n");}
+static void ECT_ReportSavings(){
+    const size_t files = processedfiles.load();
+    const size_t before = bytes.load();
+    const long long saved = savings.load();
+    if (!files) {
+        printf("No compatible files found\n");
+        return;
+    }
+    printf("Processed %zu file%s\n", files, files > 1 ? "s" : "");
+    if (saved < 0) {
+        printf("Result is bigger\n");
+    } else {
+        printf("Saved %s out of %s (%0.4f%%)\n", FormatSize(saved).c_str(), FormatSize(before).c_str(), before ? 100.0 * saved / before : 0.0);
+    }
 }
 
 //A dSIG chunk signs the bytes of the file, so any change makes the signature
@@ -279,17 +260,22 @@ enum FileType {TYPE_OTHER, TYPE_PNG, TYPE_JPEG};
 
 static FileType GetFileType(const std::string& path){
     std::string x = path.substr(path.find_last_of(".") + 1);
-    if (x == "PNG" || x == "png") {return TYPE_PNG;}
-    if (x == "jpg" || x == "JPG" || x == "JPEG" || x == "jpeg") {return TYPE_JPEG;}
+    for (char& c : x) {c = (char)tolower((unsigned char)c);}
+    if (x == "png" || x == "apng") {return TYPE_PNG;}
+    if (x == "jpg" || x == "jpeg") {return TYPE_JPEG;}
     return TYPE_OTHER;
+}
+
+//Whether there is anything to do for a file.
+static bool IsHandled(const std::string& path, const ECTOptions& Options){
+    if (Options.Gzip) {return true;}
+    const FileType type = GetFileType(path);
+    return (type == TYPE_PNG && Options.PNG_ACTIVE) || (type == TYPE_JPEG && Options.JPEG_ACTIVE);
 }
 
 unsigned fileHandler(const char * Infile, const ECTOptions& Options, int internal){
     const FileType type = GetFileType(Infile);
     const bool gzip = Options.Gzip && !internal;
-    if (!gzip && !(type == TYPE_PNG && Options.PNG_ACTIVE) && !(type == TYPE_JPEG && Options.JPEG_ACTIVE)) {
-        return 0;
-    }
 
     const long long size = filesize(Infile);
     if (size < 0) {
@@ -439,223 +425,166 @@ static unsigned zipHandler(const std::vector<std::string>& args, const ECTOption
     return error;
 }
 
-static void multithreadFileLoop(const std::vector<std::string> &fileList, std::atomic<size_t> *pos, const ECTOptions &options, std::atomic<unsigned> *error) {
-    while (true) {
-        size_t nextPos = pos->fetch_add(1);
-        if (nextPos >= fileList.size()) {
-            break;
+//Short options can be abbreviated.
+static bool IsFlag(const char* arg, const char* flag){
+    const size_t length = strlen(arg);
+    return length > 1 && !strncmp(arg, flag, length);
+}
+
+//Whether arg is "name=...", which is then stored in value.
+static bool HasValue(const char* arg, const char* name, const char** value){
+    const size_t length = strlen(name);
+    if (strncmp(arg, name, length) || arg[length] != '=') {return false;}
+    *value = arg + length + 1;
+    return true;
+}
+
+//Parses a number of at least min. Bigger ones than max are set to that.
+static bool ParseNumber(const char* text, unsigned min, unsigned max, unsigned* number){
+    if (!*text || strspn(text, "0123456789") != strlen(text)) {return false;}
+    const unsigned long long value = strtoull(text, nullptr, 10);
+    if (value < min) {return false;}
+    *number = (unsigned)std::min(value, (unsigned long long)max);
+    return true;
+}
+
+//Parses the command line. Returns false after printing a message if there is
+//something wrong with it.
+static bool ParseArguments(int argc, const char * argv[], ECTOptions& Options, std::vector<std::string>& files){
+    const unsigned max_threads = 256;
+    bool options_ended = false;
+    for (int i = 1; i < argc; i++) {
+        const char* arg = argv[i];
+        const char* value;
+        bool valid = true;
+        if (options_ended || arg[0] != '-') {files.push_back(arg);}
+        else if (!strcmp(arg, "--")) {options_ended = true;}
+        else if (isdigit((unsigned char)arg[1])) {
+            valid = ParseNumber(arg + 1, 0, UINT_MAX, &Options.Mode);
+            if (!Options.Mode) {Options.Mode = 1;}
+            valid &= Options.Mode % 10000 != 0;
         }
-        unsigned localError = fileHandler(fileList[nextPos].c_str(), options, 0);
-        error->fetch_or(localError);
+        else if (IsFlag(arg, "-strip")) {Options.strip = true;}
+        else if (IsFlag(arg, "-progressive")) {Options.Progressive = true;}
+        else if (IsFlag(arg, "-autorotate")) {Options.Autorotate = 2;} //Transform only if 'perfect'
+        else if (IsFlag(arg, "-autorotate=force")) {Options.Autorotate = 1;} //Always transform
+        else if (IsFlag(arg, "-gzip")) {Options.Gzip = true;}
+        else if (IsFlag(arg, "-zip")) {Options.Zip = true; Options.Gzip = true;}
+        else if (IsFlag(arg, "-quiet")) {Options.SavingsCounter = false;}
+        else if (IsFlag(arg, "-keep")) {Options.keep = true;}
+        else if (IsFlag(arg, "-recurse")) {Options.Recurse = true;}
+        else if (!strcmp(arg, "--disable-jpeg") || !strcmp(arg, "--disable-jpg")) {Options.JPEG_ACTIVE = false;}
+        else if (!strcmp(arg, "--disable-png")) {Options.PNG_ACTIVE = false;}
+        else if (!strcmp(arg, "--srgb-compat")) {Options.SRGBCompat = true;}
+        else if (!strcmp(arg, "--strict")) {Options.Strict = true;}
+        else if (!strcmp(arg, "--reuse")) {Options.Reuse = true;}
+        else if (!strcmp(arg, "--allfilters")) {Options.Allfilters = true;}
+        else if (!strcmp(arg, "--allfilters-b")) {Options.Allfiltersbrute = Options.Allfilters = true;}
+        else if (!strcmp(arg, "--allfilters-c")) {Options.Allfilterscheap = true;}
+        else if (!strcmp(arg, "--genetic")) {Options.Genetic = Options.Allfilters = true;}
+        else if (!strcmp(arg, "--arithmetic")) {Options.Arithmetic = true;}
+        else if (!strcmp(arg, "--try-orientations")) {Options.TryOrientations = 4;}
+        else if (!strcmp(arg, "--extreme")) {Options.Extreme = 8;}
+        else if (HasValue(arg, "--try-orientations", &value)) {valid = ParseNumber(value, 0, 7, &Options.TryOrientations);}
+        else if (HasValue(arg, "--extreme", &value)) {valid = ParseNumber(value, 0, 64, &Options.Extreme);}
+        //4 sort orders x 5 priorities x 3 ways to treat transparency x 2
+        //directions, and 5 orders that only depend on the transparency
+        else if (HasValue(arg, "--pal_sort", &value)) {valid = ParseNumber(value, 0, 135, &Options.palette_sort);}
+        else if (HasValue(arg, "--iterations", &value)) {valid = ParseNumber(value, 1, INT_MAX, &Options.Iterations);}
+        else if (HasValue(arg, "--stagnations", &value)) {valid = ParseNumber(value, 1, INT_MAX, &Options.Stagnations);}
+        else if (HasValue(arg, "--ultra", &value)) {valid = ParseNumber(value, 0, 3, &Options.Ultra);}
+#ifndef NOMULTI
+        else if (!strcmp(arg, "--mt-deflate")) {Options.DeflateMultithreading = std::thread::hardware_concurrency();}
+        else if (!strcmp(arg, "--mt-file")) {Options.FileMultithreading = std::thread::hardware_concurrency();}
+        else if (HasValue(arg, "--mt-deflate", &value)) {valid = ParseNumber(value, 0, max_threads, &Options.DeflateMultithreading);}
+        else if (HasValue(arg, "--mt-file", &value)) {valid = ParseNumber(value, 0, max_threads, &Options.FileMultithreading);}
+#endif
+        else {
+            fprintf(stderr, "Unknown flag: %s\n", arg);
+            return false;
+        }
+        if (!valid) {
+            fprintf(stderr, "Invalid number: %s\n", arg);
+            return false;
+        }
     }
+    if (Options.Autorotate && !Options.strip) {
+        fprintf(stderr, "Flag -autorotate requires -strip\n");
+        return false;
+    }
+    if (Options.TryOrientations && Options.Autorotate) {
+        fprintf(stderr, "Flag --try-orientations cannot be used with -autorotate: one writes an\n"
+                        "orientation and the other removes it\n");
+        return false;
+    }
+    if (Options.TryOrientations && Options.Strict) {
+        fprintf(stderr, "Flag --try-orientations cannot be used with --strict: not all viewers\n"
+                        "support the eXIf orientation of a PNG\n");
+        return false;
+    }
+    if (Options.Reuse) {
+        Options.Allfilters = Options.Allfiltersbrute = Options.Genetic = false;
+    }
+    return true;
+}
+
+//Lists the files to optimize. Returns false if some of them can't be read.
+static bool ListFiles(const std::vector<std::string>& args, const ECTOptions& Options, std::vector<std::string>* files){
+    bool ok = true;
+    for (const std::string& arg : args) {
+        if (isDirectory(arg.c_str())) {
+            std::vector<std::filesystem::path> paths;
+            ok &= ListFolder(arg, Options.Recurse, &paths);
+            for (const std::filesystem::path& path : paths) {
+                std::error_code ec;
+                if (IsHandled(path.string(), Options) && std::filesystem::is_regular_file(path, ec)) {files->push_back(path.string());}
+            }
+        } else if (!exists(arg.c_str())) {
+            fprintf(stderr, "%s: can't read file\n", arg.c_str());
+            ok = false;
+        } else if (IsHandled(arg, Options)) {
+            files->push_back(arg);
+        }
+    }
+    return ok;
 }
 
 int main(int argc, const char * argv[]) {
-    std::atomic<unsigned> error(0);
-    ECTOptions Options;
-    Options.strip = false;
-    Options.Progressive = false;
-    Options.Autorotate = 0;
-    Options.Mode = 3;
-    Options.Recurse = false;
-    Options.PNG_ACTIVE = true;
-    Options.JPEG_ACTIVE = true;
-    Options.Arithmetic = false;
-    Options.Gzip = false;
-    Options.Zip = 0;
-    Options.SavingsCounter = true;
-    Options.Strict = false;
-    Options.DeflateMultithreading = 0;
-    Options.FileMultithreading = 0;
-    Options.Reuse = 0;
-    Options.Allfilters = 0;
-    Options.Allfiltersbrute = 0;
-    Options.Allfilterscheap = 0;
-    Options.palette_sort = 0;
-    Options.keep = false;
-    Options.Iterations = UINT_MAX;
-    Options.Stagnations = 0;
-    Options.Genetic = false;
-    Options.Extreme = 0;
-    Options.Ultra = UINT_MAX;
-    std::vector<int> args;
-    int files = 0;
-    if (argc >= 2){
-        for (int i = 1; i < argc; i++) {
-            int strlen = strnlen(argv[i], 64);  //File names may be longer and are unaffected by this check
-            if (strncmp(argv[i], "-", 1) != 0){
-                args.push_back(i);
-                files++;
-            }
-            else if (strncmp(argv[i], "-strip", strlen) == 0){Options.strip = true;}
-            else if (strncmp(argv[i], "-progressive", strlen) == 0) {Options.Progressive = true;}
-            else if (strncmp(argv[i], "-autorotate", strlen) == 0) {Options.Autorotate = 2;} //Transform only if 'perfect'
-            else if (strncmp(argv[i], "-autorotate=force", strlen) == 0) {Options.Autorotate = 1;} //Always transform
-            else if (argv[i][0] == '-' && isdigit(argv[i][1])) {
-                int l = atoi(argv[i] + 1);
-                if (!l) {
-                    l = 1;
-                }
-                Options.Mode = l;
-            }
-            else if (strncmp(argv[i], "-gzip", strlen) == 0) {Options.Gzip = true;}
-            else if (strncmp(argv[i], "-zip", strlen) == 0) {Options.Zip = true; Options.Gzip = true;}
-            else if (strncmp(argv[i], "-help", strlen) == 0) {Usage(); return 0;}
-            else if (strncmp(argv[i], "-quiet", strlen) == 0) {Options.SavingsCounter = false;}
-            else if (strncmp(argv[i], "-keep", strlen) == 0) {Options.keep = true;}
-            else if (strcmp(argv[i], "--disable-jpeg") == 0 || strcmp(argv[i], "--disable-jpg") == 0 ){Options.JPEG_ACTIVE = false;}
-            else if (strcmp(argv[i], "--disable-png") == 0){Options.PNG_ACTIVE = false;}
-            else if (strncmp(argv[i], "-recurse", strlen) == 0)  {Options.Recurse = 1;}
-            else if (strncmp(argv[i], "--try-orientations", 18) == 0) {
-                if (strncmp(argv[i], "--try-orientations=", 19) == 0) {
-                    int n = atoi(argv[i] + 19);
-                    Options.TryOrientations = n < 0 ? 0 : (n > 8 ? 8 : (unsigned)n);
-                }
-                else {Options.TryOrientations = 4;}
-            }
-            else if (strcmp(argv[i], "--srgb-compat") == 0) {Options.SRGBCompat = true;}
-            else if (strcmp(argv[i], "--strict") == 0) {Options.Strict = true;}
-            else if (strcmp(argv[i], "--reuse") == 0) {Options.Reuse = true;}
-            else if (strcmp(argv[i], "--allfilters") == 0) {Options.Allfilters = true;}
-            else if (strcmp(argv[i], "--allfilters-b") == 0) {Options.Allfiltersbrute = Options.Allfilters = true;}
-            else if (strcmp(argv[i], "--allfilters-c") == 0) {Options.Allfilterscheap = true;}
-            else if (strcmp(argv[i], "--genetic") == 0) {Options.Genetic = Options.Allfilters = true;}
-            else if (strcmp(argv[i], "--extreme") == 0) {Options.Extreme = 8;}
-            else if (strncmp(argv[i], "--extreme=", 10) == 0) {
-                Options.Extreme = atoi(argv[i] + 10);
-                if (Options.Extreme > 64) {Options.Extreme = 64;}
-            }
-            else if (strncmp(argv[i], "--pal_sort=", 11) == 0){
-                //The trial loop enumerates order x priority x transparency x
-                //direction. Orders 4-8 rank every entry outright, so priority
-                //and direction cannot change their result and are skipped,
-                //leaving 4*5*3*2 + 5*1*3*1 = 135 distinct palettes for an image
-                //with alpha and 4*5*1*2 + 5*1*1*1 = 45 without. The old cap of
-                //300 was more than twice the space that exists: everything
-                //above 135 asked for palettes the enumeration cannot produce.
-                Options.palette_sort = std::min(atoi(argv[i] + 11), 135);
-            }
-
-
-#ifndef NOMULTI
-            else if (strncmp(argv[i], "--mt-deflate", 12) == 0) {
-                if (strncmp(argv[i], "--mt-deflate=", 13) == 0){
-                    Options.DeflateMultithreading = atoi(argv[i] + 13);
-                }
-                else if (strcmp(argv[i], "--mt-deflate") == 0) {
-                    Options.DeflateMultithreading = std::thread::hardware_concurrency();
-                }
-            }
-            else if (strncmp(argv[i], "--mt-file", 9) == 0) {
-                if (strncmp(argv[i], "--mt-file=", 10) == 0){
-                    Options.FileMultithreading = atoi(argv[i] + 10);
-                }
-                else if (strcmp(argv[i], "--mt-file") == 0) {
-                    Options.FileMultithreading = std::thread::hardware_concurrency();
-                }
-            }
-#endif
-            else if (strcmp(argv[i], "--arithmetic") == 0) {Options.Arithmetic = true;}
-            else if (strncmp(argv[i], "--iterations=", 13) == 0){
-                Options.Iterations = atoi(argv[i] + 13);
-            }
-            else if (strncmp(argv[i], "--stagnations=", 14) == 0){
-                Options.Stagnations = atoi(argv[i] + 14);
-                if (Options.Stagnations < 1) Options.Stagnations = 1;
-            }
-            else if (strncmp(argv[i], "--ultra=", 8) == 0){
-                Options.Ultra = atoi(argv[i] + 8);
-                if (Options.Ultra > 3) Options.Ultra = 3;
-            }
-            else {printf("Unknown flag: %s\n", argv[i]); return 1;}
+    for (int i = 1; i < argc && strcmp(argv[i], "--"); i++) {
+        if (IsFlag(argv[i], "-help") || !strcmp(argv[i], "--help")) {
+            Usage();
+            return 0;
         }
-        if(Options.Autorotate > 0) {
-            if (!Options.strip) {printf("Flag -autorotate requires -strip\n"); return 0;}
-        }
-        if (Options.TryOrientations) {
-            //The whole trick is the eXIf tag that turns the picture back, so
-            //anything that removes or overrides it has to be refused rather
-            //than quietly producing a file that displays sideways.
-            if (Options.Autorotate) {
-                printf("Flag --try-orientations cannot be used with -autorotate: one writes an\n"
-                       "orientation and the other removes it\n");
-                return 0;
-            }
-            if (Options.Strict) {
-                printf("Flag --try-orientations cannot be used with --strict: what it displays is\n"
-                       "unchanged only where the viewer honours eXIf orientation in PNG\n");
-                return 0;
-            }
-        }
-        if(Options.Reuse){
-            Options.Allfilters = 0;
-        }
-        if(Options.Zip && files){
-            std::vector<std::string> names;
-            for (int i : args) {names.push_back(argv[i]);}
-            error |= zipHandler(names, Options);
-        }
-        else {
-            std::vector<std::string> fileList;
-            for (int j = 0; j < files; j++){
-                const char* path = argv[args[j]];
-                if (isDirectory(path)) {
-                    std::vector<std::filesystem::path> paths;
-                    if (!ListFolder(path, Options.Recurse, &paths)) {error = 1;}
-                    for (const std::filesystem::path& p : paths) {
-                        std::error_code ec;
-                        if (std::filesystem::is_regular_file(p, ec)) {fileList.push_back(p.string());}
-                    }
-                }
-                else if (exists(path)) {
-                    fileList.push_back(path);
-                }
-                else {
-                    fprintf(stderr, "%s: can't read file\n", path);
-                    error = 1;
-                }
-            }
-#ifndef NOMULTI
-            /* Per-file threading is byte-identical to serial and scales nearly
-               linearly, so use it by default for multi-file runs. It must be
-               clamped to the file count: OptimizePNG sizes the --allfilters
-               trial pool as cores/FileMultithreading, so an unclamped default
-               would collapse that pool to one thread on a single-file run. */
-            ECTOptions RunOptions = Options;
-            if (!RunOptions.FileMultithreading && fileList.size() > 1) {
-                unsigned cores = std::thread::hardware_concurrency();
-                if (!cores) cores = 1;
-                RunOptions.FileMultithreading = cores;
-            }
-            if (RunOptions.FileMultithreading > fileList.size()) {
-                RunOptions.FileMultithreading = fileList.size();
-            }
-            if (RunOptions.FileMultithreading > 1) {
-                std::vector<std::thread> threads;
-                std::atomic<size_t> pos(0);
-                for (unsigned i = 0; i < RunOptions.FileMultithreading; i++) {
-                    threads.emplace_back(multithreadFileLoop, fileList, &pos, RunOptions, &error);
-                }
-                for (auto &thread : threads) {
-                    thread.join();
-                }
-            }
-            else {
-                for (const auto& file : fileList) {
-                    error |= fileHandler(file.c_str(), Options, 0);
-                }
-            }
-#else
-            for (const auto& file : fileList) {
-                error |= fileHandler(file.c_str(), Options, 0);
-            }
-#endif
-        }
-
-        if(!files){Usage();}
-
-        if(Options.SavingsCounter){ECT_ReportSavings();}
     }
-    else {Usage();}
-    return error.load(std::memory_order_seq_cst);
+    ECTOptions Options;
+    std::vector<std::string> args;
+    if (!ParseArguments(argc, argv, Options, args)) {
+        return 1;
+    }
+    if (args.empty()) {
+        Usage();
+        return 0;
+    }
+
+    std::atomic<unsigned> error(0);
+    if (Options.Zip) {
+        error = zipHandler(args, Options);
+    } else {
+        std::vector<std::string> files;
+        error = !ListFiles(args, Options, &files);
+        //Files are the best unit to run in parallel, as every one of them
+        //contains steps that use a single thread.
+#ifndef NOMULTI
+        if (!Options.FileMultithreading) {
+            Options.FileMultithreading = std::max(std::thread::hardware_concurrency(), 1u);
+        }
+#endif
+        //A file gets its share of the threads, so this has to be exact.
+        Options.FileMultithreading = (unsigned)std::min((size_t)Options.FileMultithreading, files.size());
+        RunJobs(files.size(), Options.FileMultithreading, [&](size_t i) {
+            error |= fileHandler(files[i].c_str(), Options, 0);
+        });
+    }
+    if (Options.SavingsCounter) {ECT_ReportSavings();}
+    return error;
 }

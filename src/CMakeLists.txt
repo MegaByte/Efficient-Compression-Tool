@@ -53,6 +53,7 @@ add_executable(ect
 )
 
 add_executable(ect::ect ALIAS ect)
+target_compile_definitions(ect PRIVATE ECT_VERSION="${PROJECT_VERSION}")
 
 if(MINGW)
   add_compile_options($<$<COMPILE_LANGUAGE:CXX>:-mno-ms-bitfields>)

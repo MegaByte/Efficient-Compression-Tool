@@ -292,7 +292,7 @@ bool OptimizeMember(const uint8_t* data, size_t size, const string& name, const 
 
   size_t dot = name.find_last_of('.');
   string extension = dot == string::npos ? "" : Uppercase(name.substr(dot));
-  const char* suffix = extension == ".PNG" ? ".png" : extension == ".JPG" || extension == ".JPEG" ? ".jpg" : nullptr;
+  const char* suffix = extension == ".PNG" || extension == ".APNG" ? ".png" : extension == ".JPG" || extension == ".JPEG" ? ".jpg" : nullptr;
   if (!suffix || !(suffix[1] == 'p' ? Options.PNG_ACTIVE : Options.JPEG_ACTIVE)) return false;
 
   string temp = WriteTempFile(suffix, data, size);
