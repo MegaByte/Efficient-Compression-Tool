@@ -29,6 +29,8 @@ if(NOT MSVC)
 	set(CMAKE_C_FLAGS "${CMAKE_C_FLAGS} -Wno-null-pointer-subtraction")
 endif()
 
+# libpng is only linked in; exporting it would require exporting our zlib too.
+set(SKIP_INSTALL_ALL ON)
 add_subdirectory(../libpng libpng EXCLUDE_FROM_ALL)
 target_link_libraries(optipng
 	png_static)

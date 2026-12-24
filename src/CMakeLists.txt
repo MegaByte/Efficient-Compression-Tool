@@ -139,10 +139,6 @@ endif()
 # Enable ZLIB_CONST for everything
 add_definitions(-DZLIB_CONST)
 
-# Ensure that zlib target points to our custom zlib zlib
-set(ZLIB_ROOT "zlib/")
-find_package(ZLIB)
-
 option(ECT_MULTITHREADING "Enable multithreaded processing support" ON)
 option(ECT_MP3_SUPPORT "Enable MP3 support (not currently working)" OFF)
 
@@ -150,13 +146,12 @@ add_subdirectory(leanify EXCLUDE_FROM_ALL)
 add_subdirectory(lodepng EXCLUDE_FROM_ALL)
 add_subdirectory(miniz EXCLUDE_FROM_ALL)
 add_subdirectory(zlib EXCLUDE_FROM_ALL)
-# Point any later find_package(ZLIB) call (e.g. from the bundled libpng, via
-# optipng below) at the zlib target we just configured above, instead of
-# letting it independently resolve a different system/vcpkg copy. Two zlibs
-# ending up linked into the same binary means two definitions of the same
-# symbols (inflate, deflate, crc32, ...); GNU ld silently keeps the first one
-# it sees, but stricter linkers (e.g. MSVC's link.exe) treat that as a hard
-# "already defined" error.
+# Make the find_package(ZLIB) call in the bundled libpng (via optipng below) use
+# the zlib target above. Otherwise it finds a system or vcpkg copy, and two zlibs
+# in one binary define the same symbols twice: GNU ld and Apple's ld silently
+# pick one, MSVC's link.exe reports an error. The ZLIB::ZLIB alias has to exist
+# before that call, because FindZLIB only defines the target if it is missing.
+add_library(ZLIB::ZLIB ALIAS zlib)
 set(ZLIB_LIBRARY ${CMAKE_CURRENT_BINARY_DIR}/zlib/${CMAKE_STATIC_LIBRARY_PREFIX}zlib${CMAKE_STATIC_LIBRARY_SUFFIX})
 set(ZLIB_INCLUDE_DIR ${CMAKE_CURRENT_SOURCE_DIR}/zlib)
 

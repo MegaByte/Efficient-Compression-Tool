@@ -33,3 +33,4 @@ add_library(zlib
 	zutil.h)
 
 add_library(zlib::zlib ALIAS zlib)
+target_include_directories(zlib INTERFACE ${CMAKE_CURRENT_SOURCE_DIR})
