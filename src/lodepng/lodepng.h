@@ -464,26 +464,21 @@ typedef enum LodePNGPaletteOrderStrategy {
   LPOS_GLOBAL = 0,
   /*Order by nearest color (Euclidean distance in RGB space)*/
   LPOS_NEAREST = 1,
-  /*Order by nearest color (Euclidean distance in RGB space) multiplied by overall popularity*/
+  /*Like LPOS_NEAREST, but frequent colors count as nearer*/
   LPOS_NEAREST_WEIGHT = 2,
-  /*Order by nearest color (Euclidean distance in RGB space), only taking into account neighbors*/
+  /*Like LPOS_NEAREST, but colors that are often adjacent in the image count as nearer*/
   LPOS_NEAREST_NEIGHBOR = 3,
-  /*Zeng (canonical): one-step-lookahead greedy chain on the spatial co-occurrence
-    matrix only (no color distance). Places frequently-adjacent colors at nearby
-    indices to shrink filtered residuals.*/
+  /*Zeng's method: put colors that are often adjacent in the image next to each other in
+  the palette, by adding colors to both ends of one chain*/
   LPOS_ZENG = 4,
-  /*Memon pairwise merging: agglomerative max-co-occurrence chain merging over the
-    same matrix. Survey-best (more global than Zeng).*/
+  /*Memon's method: like LPOS_ZENG, but starts with many short chains and joins them*/
   LPOS_MEMON = 5,
-  /*PCA principal-axis: sort palette colors by projection onto their largest-
-    variance eigenvector (data-adaptive 1D color ordering).*/
+  /*Sort by position along the principal axis of the colors in RGB space*/
   LPOS_PCA = 6,
-  /*Morton/Z-order space-filling curve through the RGB cube (locality-preserving
-    1D ordering of colors).*/
+  /*Sort by position on a Z-order curve through RGB space*/
   LPOS_MORTON = 7,
-  /*Genetic algorithm over palette permutations; fitness = Huffman cost of the
-    filtered-residual distribution (DEFLATE-target-adaptive). Seeded by the other
-    orderings.*/
+  /*Genetic search that starts with the other orders and compares the size after filtering
+  and a fast deflate. Very slow.*/
   LPOS_GA = 8
 } LodePNGPaletteOrderStrategy;
 
@@ -492,15 +487,13 @@ typedef struct LodePNGPaletteSettings{
   LodePNGPaletteDirectionStrategy direction;
   LodePNGPaletteTransparencyStrategy trans;
   LodePNGPaletteOrderStrategy order;
-  /*Optional palette-order dedup set, owned by the caller of encode. When
-  non-NULL, encoding fails with error 96 if the produced palette order was
-  already seen by an earlier encode using the same handle, letting trial loops
-  skip identical palettes. Create with lodepng_palette_dedup_new(), free with
-  lodepng_palette_dedup_free(). NULL disables deduplication.*/
+  /*Optional set from lodepng_palette_dedup_new() to skip palettes that were already tried.
+  If an earlier encode with this set had the same palette, encoding fails with error 96.
+  The caller owns the set. 0 disables this.*/
   void* dedup;
 } LodePNGPaletteSettings;
 
-/*Create/destroy a palette-order dedup set for LodePNGPaletteSettings.dedup.*/
+/*A set for LodePNGPaletteSettings.dedup. Must not be used by several threads at once.*/
 void* lodepng_palette_dedup_new(void);
 void lodepng_palette_dedup_free(void* dedup);
 
@@ -538,9 +531,8 @@ typedef struct GeneticAlgorithmSettings
   float crossover_probability;
   unsigned number_of_offspring;
   unsigned tournament_size;
-  /*Which tuning the genome-scoring deflate uses. Only the ranking matters, so
-  it can sit far below a real encode; which tuning ranks best is file-dependent,
-  so callers may race them. 0 is the default.*/
+  /*Which of the deflate settings in gaScore() to compare candidates with, 0 to 2. The best
+  one depends on the image. Default: 0*/
   unsigned scorer_variant;
 } GeneticAlgorithmSettings;
 
@@ -552,7 +544,7 @@ typedef struct LodePNGEncoderSettings {
 
   unsigned clean_alpha;
 
-  /*Which filter strategy to use. Default: LFS_MINSUM*/
+  /*Which filter strategy to use. Default: LFS_ENTROPY*/
   LodePNGFilterStrategy filter_strategy;
   /*used if filter_strategy is LFS_PREDEFINED. In that case, this must point to a buffer with
   the same length as the amount of scanlines in the image, and each value must <= 5. You
@@ -570,20 +562,17 @@ typedef struct LodePNGEncoderSettings {
   unsigned text_compression;
 #endif /*LODEPNG_COMPILE_ANCILLARY_CHUNKS*/
 
-  /* filter_style for LFS_BRUTE_FORCE*/
+  /*unused*/
   unsigned short filter_style;
 
-  /*How many rows of already-committed output a filter candidate is priced
-  against when the strategy scores by deflating (brute force). 2 prices the
-  cross-row matches and is worth 0.27% at the top mode; 0 scores the row alone
-  and is much cheaper. Only strategies that deflate each attempt read this.*/
+  /*For LFS_BRUTE_FORCE: how many of the rows above are compressed together with each
+  candidate. 2 compresses better, 0 is much faster. Default: 2*/
   unsigned char ctxrows;
 
   unsigned quiet;
 
-  /*How many threads the genetic filter finder may use to score candidates in
-  parallel. 0 or 1 keeps it single threaded. The caller owns the machine-wide
-  budget, so this must already account for any outer level of threading.*/
+  /*How many threads the genetic filter search may use. 0 and 1 both mean one. The caller
+  has to allow for other threads that it runs.*/
   unsigned threads;
 
   GeneticAlgorithmSettings ga;
@@ -617,7 +606,7 @@ typedef struct LodePNGState {
 #endif /*LODEPNG_COMPILE_ENCODER*/
   LodePNGColorMode info_raw; /*specifies the format in which you would like to get the raw pixel buffer*/
   LodePNGInfo info_png; /*info of the PNG image obtained after decoding*/
-  LodePNGColorMode out_mode;
+  LodePNGColorMode out_mode; /*the color mode that auto_convert chose for the last image*/
   unsigned error;
   int note;
   unsigned div;

@@ -120,40 +120,21 @@ static unsigned CustomPNGDeflate(unsigned char** out, size_t* outsize, const uns
   ZopfliOptions options;
   ZopfliInitOptions(&options, png_options->Mode, png_options->multithreading, 1, png_options->iterations, png_options->stagnations, png_options->ultra);
 
-  /* Extreme mode: the optimal parser is a heuristic search with randomized
-     restarts, and its result is chaotically sensitive to where those restarts
-     land -- differently seeded runs of the SAME settings differ by up to 0.57%
-     on large photographic images. There is no way to know in advance which seed
-     wins, so race several and keep the smallest. Every candidate is a complete,
-     valid encoding of the same data, so this cannot be lossy and cannot be
-     worse than one attempt; the seeds are fixed, so it stays deterministic. */
+  /* The parser is a randomized search, so runs with other seeds or settings give
+     slightly different sizes, and which is smallest depends on the data. --extreme
+     tries several and keeps the smallest. The seeds are fixed, so the result is
+     reproducible. */
   if (png_options->extreme > 1) {
     unsigned n = png_options->extreme;
     std::vector<unsigned char*> outs(n, 0);
     std::vector<size_t> sizes(n, 0);
-    /* Two independent things perturb where the search lands, and they are
-       worth different amounts: the randomized-restart seed, and skipdynamic,
-       the size under which a block is parsed against a fixed tree instead of
-       an iterated one. skipdynamic looks like a rule about tiny blocks but
-       every block's parse is coupled to its neighbours' through shared
-       matchfinder state, so changing it reshapes the whole stream -- on one
-       1.7MB photo the mode's own value costs 1.8% against another. Variant 0
-       is always the untouched baseline, so racing can only help. */
-    /* Axes, in the order they earn their place. skipdynamic and the restart
-       seed were measured here; num, greed, statweight and ranmod are the four
-       knobs zopfli-krzymod exposes (--bsr, --mls, --si, --rm) that ECT had
-       compiled in. Its other two search knobs are already covered: --ohh is
-       the fuse_7/fuse_8 flags, which the shortest-path code-length parse
-       subsumes, and --brotli is OptimizeHuffmanCountsForRlezop, which
-       GetAdvancedLengths already races. Zero means "leave the mode's value".
-       num is bounded by blocksplitter.c's NUM (9): it indexes fixed-size stack
-       arrays there, so unlike krzymod's --bsr it cannot be raised freely. */
+    /* Zero means the value of the mode, and the first variant changes nothing.
+       --extreme=N uses the first N, so they are sorted by how much they help.
+       skipdynamic affects more than small blocks: all blocks share the state of
+       the match finder. num must not be above NUM in blocksplitter.c. */
     struct Variant { unsigned seed, skipdynamic, num, greed, ranmod; float statweight; };
     static const Variant variants[] = {
-      /* Ordered by measured worth, because --extreme=N takes the first N:
-         skipdynamic and the seed are the two that were measured here, so they
-         fill the first eight; the krzymod axes extend the table beyond that. */
-      {0,   0, 0,   0, 0, 0.0f},   /* untouched baseline, always first */
+      {0,   0, 0,   0, 0, 0.0f},
       {0, 400, 0,   0, 0, 0.0f},
       {1,   0, 0,   0, 0, 0.0f},
       {0, 800, 0,   0, 0, 0.0f},
@@ -180,7 +161,7 @@ static unsigned CustomPNGDeflate(unsigned char** out, size_t* outsize, const uns
       if (v.greed) o.greed = v.greed;
       if (v.ranmod) o.ranmod = v.ranmod;
       if (v.statweight > 0.0f) o.statweight = v.statweight;
-      o.multithreading = 0;  /* the race already uses the cores */
+      o.multithreading = 0;
       unsigned char bp2 = 0;
       ZopfliDeflate(&o, 1, in, insize, &bp2, &outs[k], &sizes[k]);
     };
@@ -275,6 +256,11 @@ static void CleanTransparent16(unsigned char* image, size_t pixels) {
   }
 }
 
+static unsigned char PaethPredictor(int a, int b, int c) {
+  const int pa = abs(b - c), pb = abs(a - c), pc = abs(a + b - 2 * c);
+  return pa <= pb && pa <= pc ? a : pb <= pc ? b : c;
+}
+
 // Replaces the RGB values of fully transparent pixels with ones that compress
 // well with the given filter.
 static void CleanTransparent(unsigned char* image, unsigned w, unsigned h, int filter) {
@@ -292,233 +278,63 @@ static void CleanTransparent(unsigned char* image, unsigned w, unsigned h, int f
   const size_t colors = CountColors(image, pixels);
   const bool palette_possible = colors <= 256 && 12 + colors * 4 <= pixels / 2;
 
-  unsigned unused_color = 0xFF000000;
-  if (key_possible && (unused_color = FindUnusedColor(image, pixels)) != 0xFF000000) {
-    unsigned char* uc = (unsigned char*)&unused_color;
-    unsigned char r = uc[0];
-    unsigned char g = uc[1];
-    unsigned char b = uc[2];
-
+  const unsigned kNone = 0xFF000000;
+  const unsigned unused_color = key_possible ? FindUnusedColor(image, pixels) : kNone;
+  if (unused_color != kNone || !filter || palette_possible) {
+    const unsigned char rgb[3] = {(unsigned char)unused_color, (unsigned char)(unused_color >> 8), (unsigned char)(unused_color >> 16)};
     for (size_t i = 0; i < pixels; i++) {
-      if (image[i * 4 + 3] == 0) {
-        image[i * 4] = r;
-        image[i * 4 + 1] = g;
-        image[i * 4 + 2] = b;
+      if (!image[i * 4 + 3]) memcpy(&image[i * 4], rgb, 3);
+    }
+    return;
+  }
+
+  const size_t linebytes = (size_t)w * 4;
+  const std::vector<unsigned char> zeros(linebytes);
+  if (filter == LFS_SUB) {
+    // The next visible pixel to the right, or else to the left
+    for (size_t y = 0; y < h; y++) {
+      unsigned char* row = image + y * linebytes;
+      unsigned char color[4] = {0, 0, 0, 0};
+      for (size_t x = w; x-- && !color[3];) memcpy(color, row + x * 4, 4);
+      if (!color[3]) memset(color, 0, 4);
+      for (size_t x = w; x--;) {
+        unsigned char* p = row + x * 4;
+        if (p[3]) memcpy(color, p, 4);
+        else memcpy(p, color, 3);
       }
     }
-  } else {
-    int pre = 0, pgr = 0, pbl = 0;
-
-    if (!filter || palette_possible){
-      for (size_t i = 0; i < pixels; i++) {
-        // if alpha is 0, alter the RGB values to 0.
-        if (image[i * 4 + 3] == 0) {
-          image[i * 4] = 0;
-          image[i * 4 + 1] = 0;
-          image[i * 4 + 2] = 0;
-        }
+  } else if (filter == LFS_UP) {
+    // The next visible pixel below, or else above
+    const auto copy_row = [&](size_t y, const unsigned char* from) {
+      unsigned char* row = image + y * linebytes;
+      for (size_t i = 0; i < linebytes; i += 4) {
+        if (!row[i + 3]) memcpy(row + i, from + i, 3);
       }
-    }
-    else if (filter == 1){
-      for (size_t i = 0; i < (((size_t)w << 2) * h); i += (w << 2)) {
-        for (size_t j = 3; j < (w << 2); j += 4) {
-          // if alpha is 0, set the RGB values to those of the pixel on the
-          // left.
-          if (image[i + j] == 0) {
-            image[i + j - 3] = pre;
-            image[i + j - 2] = pgr;
-            image[i + j - 1] = pbl;
-          } else {
-            // Use the last encountered RGB value.
-            pre = image[i + j - 3];
-            pgr = image[i + j - 2];
-            pbl = image[i + j - 1];
-          }
-        }
-        if (w > 1) {
-          for (size_t j = ((w - 2) << 2) + 3; j + 1 > 0; j -= 4) {
-            // if alpha is 0, set the RGB values to those of the pixel on the
-            // right.
-            if (image[i + j] == 0) {
-              image[i + j - 3] = pre;
-              image[i + j - 2] = pgr;
-              image[i + j - 1] = pbl;
-            } else {
-              // Use the last encountered RGB value.
-              pre = image[i + j - 3];
-              pgr = image[i + j - 2];
-              pbl = image[i + j - 1];
-            }
-          }
-        }
-        pre = pgr = pbl = 0;   // reset to zero at each new line
-      }
-
-    }
-    else if (filter == 2){
-      for (size_t j = 3; j < (w << 2); j += 4) {
-        // if alpha is 0, set the RGB values to zero (black), first line only.
-        if (image[j] == 0) {
-          image[j - 3] = 0;
-          image[j - 2] = 0;
-          image[j - 1] = 0;
-        }
-      }
-      if (h > 1) {
-        for (size_t j = 3; j < (w << 2); j += 4) {
-          for (size_t i = (w << 2); i < (((size_t)w << 2) * h); i += (w << 2)) {
-            // if alpha is 0, set the RGB values to those of the upper pixel.
-            if (image[i + j] == 0) {
-              image[i + j - 3] = image[i + j - 3 - (w << 2)];
-              image[i + j - 2] = image[i + j - 2 - (w << 2)];
-              image[i + j - 1] = image[i + j - 1 - (w << 2)];
-            }
-          }
-          for (size_t i = ((size_t)w << 2) * (h - 2); i + (w << 2) > 0; i -= (w << 2)) {
-            // if alpha is 0, set the RGB values to those of the lower pixel.
-            if (image[i + j] == 0) {
-              image[i + j - 3] = image[i + j - 3 + (w << 2)];
-              image[i + j - 2] = image[i + j - 2 + (w << 2)];
-              image[i + j - 1] = image[i + j - 1 + (w << 2)];
-            }
-          }
-        }
-      }
-    }
-    else if (filter == 3){
-      for (size_t j = 3; j < (w << 2); j += 4) {
-        // if alpha is 0, set the RGB values to the half of those of the pixel
-        // on the left, first line only.
-        if (image[j] == 0) {
-          pre = pre >> 1;
-          pgr = pgr >> 1;
-          pbl = pbl >> 1;
-          image[j - 3] = pre;
-          image[j - 2] = pgr;
-          image[j - 1] = pbl;
-        } else {
-          pre = image[j - 3];
-          pgr = image[j - 2];
-          pbl = image[j - 1];
-        }
-      }
-      if (h > 1) {
-        for (size_t i = (w << 2); i < (((size_t)w << 2) * h); i += (w << 2)) {
-          pre = pgr = pbl = 0;   // reset to zero at each new line
-          for (size_t j = 3; j < (w << 2); j += 4) {
-            // if alpha is 0, set the RGB values to the half of the sum of the
-            // pixel on the left and the upper pixel.
-            if (image[i + j] == 0) {
-              pre = (pre + (int)image[i + j - (3 + (w << 2))]) >> 1;
-              pgr = (pgr + (int)image[i + j - (2 + (w << 2))]) >> 1;
-              pbl = (pbl + (int)image[i + j - (1 + (w << 2))]) >> 1;
-              image[i + j - 3] = pre;
-              image[i + j - 2] = pgr;
-              image[i + j - 1] = pbl;
-            } else {
-              pre = image[i + j - 3];
-              pgr = image[i + j - 2];
-              pbl = image[i + j - 1];
-            }
-          }
-        }
-      }
-    }
-    else if (filter == 4){
-      for (size_t j = 3; j < (w << 2); j += 4) {  // First line (border effects)
-        // if alpha is 0, alter the RGB value to a possibly more efficient one.
-        if (image[j] == 0) {
-          image[j - 3] = pre;
-          image[j - 2] = pgr;
-          image[j - 1] = pbl;
-        } else {
-          pre = image[j - 3];
-          pgr = image[j - 2];
-          pbl = image[j - 1];
-        }
-      }
-      if (h > 1) {
-        int a, b, c, pa, pb, pc, p;
-        for (size_t i = (w << 2); i < (((size_t)w << 2) * h); i += (w << 2)) {
-          pre = pgr = pbl = 0;   // reset to zero at each new line
-          for (size_t j = 3; j < (w << 2); j += 4) {
-            // if alpha is 0, set the RGB values to the Paeth predictor.
-            if (image[i + j] == 0) {
-              if (j != 3) {  // not in first column
-                a = pre;
-                b = (int)image[i + j - (3 + (w << 2))];
-                c = (int)image[i + j - (7 + (w << 2))];
-                p = b - c;
-                pc = a - c;
-                pa = abs(p);
-                pb = abs(pc);
-                pc = abs(p + pc);
-                pre = (pa <= pb && pa <=pc) ? a : (pb <= pc) ? b : c;
-
-                a = pgr;
-                b = (int)image[i + j - (2 + (w << 2))];
-                c = (int)image[i + j - (6 + (w << 2))];
-                p = b - c;
-                pc = a - c;
-                pa = abs(p);
-                pb = abs(pc);
-                pc = abs(p + pc);
-                pgr = (pa <= pb && pa <=pc) ? a : (pb <= pc) ? b : c;
-
-                a = pbl;
-                b = (int)image[i + j - (1 + (w << 2))];
-                c = (int)image[i + j - (5 + (w << 2))];
-                p = b - c;
-                pc = a - c;
-                pa = abs(p);
-                pb = abs(pc);
-                pc = abs(p + pc);
-                pbl = (pa <= pb && pa <=pc) ? a : (pb <= pc) ? b : c;
-
-                image[i + j - 3] = pre;
-                image[i + j - 2] = pgr;
-                image[i + j - 1] = pbl;
-              } else {
-                // first column, set the RGB values to those of the upper pixel.
-                pre = (int)image[i + j - (3 + (w << 2))];
-                pgr = (int)image[i + j - (2 + (w << 2))];
-                pbl = (int)image[i + j - (1 + (w << 2))];
-                image[i + j - 3] = pre;
-                image[i + j - 2] = pgr;
-                image[i + j - 1] = pbl;
-              }
-            } else {
-              pre = image[i + j - 3];
-              pgr = image[i + j - 2];
-              pbl = image[i + j - 1];
-            }
-          }
+    };
+    copy_row(0, zeros.data());
+    for (size_t y = 1; y < h; y++) copy_row(y, image + (y - 1) * linebytes);
+    for (size_t y = h - 1; y--;) copy_row(y, image + (y + 1) * linebytes);
+  } else if (filter == LFS_AVG || filter == LFS_PAETH) {
+    // What the filter predicts
+    for (size_t y = 0; y < h; y++) {
+      unsigned char* row = image + y * linebytes;
+      const unsigned char* up = y ? row - linebytes : zeros.data();
+      for (size_t i = 0; i < linebytes; i += 4) {
+        if (row[i + 3]) continue;
+        for (size_t k = i; k < i + 3; k++) {
+          const int left = i ? row[k - 4] : 0, upleft = i ? up[k - 4] : 0;
+          row[k] = filter == LFS_AVG ? (left + up[k]) >> 1 : PaethPredictor(left, up[k], upleft);
         }
       }
     }
   }
 }
 
-/* Trial order. The four axes (order x priority x transparency x direction)
-   give 135 distinct palettes with alpha and 45 without, and --pal_sort is a
-   budget that truncates this list -- so the ORDER decides what a small
-   budget buys. Enumerating axis-major spent the early budget on many
-   variants of one order before trying a second one.
-
-   This sequence is greedy-optimal on 40 indexed images: repeatedly take the
-   configuration that most reduces the summed per-image best. Measured
-   against axis-major on those images, a budget of 1 improves by 19631 bytes
-   and a budget of 5 by 5932, and 5 entries land within 377 bytes (0.018%) of
-   searching all of them. Configurations never observed to win are appended
-   afterwards in the original order, so nothing becomes unreachable and a
-   full budget still searches the identical set.
-
-   Cost-aware: the greedy is run over every order EXCEPT 8 (the palette GA),
-   which is a ~900-encode genetic search per trial rather than a palette
-   construction like the others. Ranked purely on size it lands at position
-   6 -- on diversity, not merit, since as a single pick it is one of the
-   worst -- and a budget of 20 then cost 2.1x the time for 0.12%. It now
-   sits at 133, so only a near-full budget pays for it. */
+/* The palettes to try, as {order, priority, transparency, direction}. These are all
+   combinations that make a difference. A smaller --pal_sort uses the first ones,
+   so they are sorted by how much each adds to those before it, measured on 40
+   images. Order 8 is a genetic search that takes hundreds of times longer than the
+   others, so it comes last. */
 static const unsigned char kPaletteTrialOrder[135][4] = {
   {0,1,0,0}, {2,2,0,0}, {2,2,0,1}, {2,0,0,1}, {5,4,0,1},
   {0,2,0,0}, {3,1,0,0}, {0,4,0,0}, {2,0,0,0}, {0,0,0,1},
@@ -560,12 +376,9 @@ void ECTPaletteTrial(unsigned i, int k[4]) {
   k[3] = kPaletteTrialOrder[i][3];
 }
 
-/* --- APNG bridge ---------------------------------------------------------
-   One frame of an animation, encoded as a standalone PNG whose IDAT payload
-   the APNG system transplants into an fdAT chunk. The colour mode is pinned on
-   both sides because IHDR/PLTE are shared by every frame, so none of the
-   colour-mode candidates TryOptimize weighs apply here -- that choice is made
-   once for the whole animation. Everything below it is the still-PNG path. */
+/* Encodes one frame of an animation as a PNG, whose image data the caller moves to
+   an fdAT chunk. All frames share IHDR and PLTE, so the color mode is given and none
+   of the alternatives in TryOptimize() apply. */
 unsigned ECTEncodeAPNGFrame(const unsigned char* raw, size_t rawsize, unsigned w, unsigned h,
                             const LodePNGColorMode* raw_mode, const LodePNGColorMode* png_mode,
                             const ECTOptions& Options, unsigned threads, bool clean_alpha, int filter,
@@ -585,17 +398,8 @@ unsigned ECTEncodeAPNGFrame(const unsigned char* raw, size_t rawsize, unsigned w
 
   ZopfliOptions dummyoptions;
   ZopfliInitOptions(&dummyoptions, Options.Mode, 0, 0, Options.Iterations, Options.Stagnations, Options.Ultra);
-  /* Priced against 2 rows of committed output only where that pays. Scoring by
-     deflate (brute force, strategy 5) is the expensive filter path; since the
-     optipng level-3 change it is what the default path runs at every mode from
-     3 up whenever optipng's filtered trial wins. At -8/-9 the context is worth
-     0.27% for ~3% more time and stays on. At -3 it was costing 1.5s of a 7s
-     run to find 917 bytes, so below -8 the row is scored alone. Strategies
-     that never deflate a candidate are byte-identical either way. (The same
-     gate was measured a strict no-op for the raced --allfilters trials, and
-     APNG's raced -7 trial keeps its context below.) */
-  /* The APNG ladder races brute force from -7, where its context is as free
-     as in the --allfilters batch. */
+  /* Taking the rows above into account when filters are scored by deflate is only
+     worth the time at high levels. */
   state.encoder.ctxrows = (Options.Mode % 10000) >= 7 ? 2 : 0;
   state.encoder.filter_style = dummyoptions.filter_style;
   state.encoder.text_compression = 0;
@@ -610,18 +414,13 @@ unsigned ECTEncodeAPNGFrame(const unsigned char* raw, size_t rawsize, unsigned w
   pal.order = LPOS_NONE;
   pal.dedup = 0;
   out->clear();
-  /* state.out_mode is only written by an auto_convert encode, and neither
-     lodepng_state_init nor the destructor touches it -- so with the mode
-     pinned it stays uninitialized and must not be cleaned up. */
   return lodepng::encode(*out, raw, rawsize, w, h, state, pal);
 }
 
-// Tries to optimize given a single PNG filter strategy.
-// Returns 0 if ok, other value for error
-
+// Encodes an image with one filter strategy and keeps the smallest result of several
+// color modes and palettes. Returns 0 if ok, other value for error.
 static unsigned TryOptimize(unsigned char* image, size_t imagesize, unsigned w, unsigned h, bool bit16, const lodepng::State& inputstate,
                             const ZopfliPNGOptions* png_options, std::vector<unsigned char>* out, int best_filter, const std::vector<unsigned char>& filters) {
-  const unsigned palette_filter = png_options->palette_trials;
   lodepng::State state;
   state.encoder.zlibsettings.custom_deflate = CustomPNGDeflate;
   state.encoder.zlibsettings.custom_context = png_options;
@@ -629,22 +428,15 @@ static unsigned TryOptimize(unsigned char* image, size_t imagesize, unsigned w, 
   state.encoder.quiet = png_options->quiet;
   state.encoder.threads = png_options->threads;
   state.encoder.color_family = png_options->color_family;
-  /* The genetic filter finder stops when it stops improving (stagnations), not
-     after a fixed number of generations, and its default cap is unbounded. It
-     used to be capped by --iterations, which means zopfli iterations -- so
-     asking for MORE deflate effort silently gave the GA LESS search:
-     `--genetic --iterations=500` came out 70 bytes BIGGER than plain --genetic
-     on a 23KB image, because 500 generations is fewer than the default run to
-     500 stagnations. Use --stagnations to bound the GA. */
+  /* --iterations is not used for the genetic search: it counts iterations of the
+     parser, and limiting the generations makes the result worse. */
   state.encoder.ga.number_of_generations = UINT_MAX;
   if (png_options->stagnations > 0) state.encoder.ga.number_of_stagnations = png_options->stagnations;
   state.encoder.ga.scorer_variant = png_options->ga_scorer_variant;
 
   ZopfliOptions dummyoptions;
   ZopfliInitOptions(&dummyoptions, png_options->Mode, 0, 0, png_options->iterations, png_options->stagnations, png_options->ultra);
-  /* See the note above: 2 rows only where scoring by deflate pays. Giving the
-     raced --allfilters brute-force trial its context back was measured a strict
-     no-op at -3 and -5 (byte-identical output), so the gate stays mode-only. */
+  /* See ECTEncodeAPNGFrame(). */
   state.encoder.ctxrows = (png_options->Mode % 10000) >= 8 ? 2 : 0;
   state.encoder.filter_style = dummyoptions.filter_style;
   state.encoder.text_compression = 0;
@@ -685,77 +477,46 @@ static unsigned TryOptimize(unsigned char* image, size_t imagesize, unsigned w, 
   lodepng_color_mode_init(&ref_color);
   lodepng_color_mode_copy(&ref_color, &state.out_mode);
 
-  // Default path (no --pal_sort): for palette images with transparency, try one
-  // extra encode with the transparent-first sorted palette; it frequently beats
-  // the unsorted order (see the TODO below) at the cost of a single encode.
-  if (!palette_filter && state.out_mode.colortype == LCT_PALETTE && state.out_mode.palettesize > 1
-      && lodepng_has_palette_alpha(&state.out_mode)) {
-    std::vector<unsigned char> out2;
-    p.order = (LodePNGPaletteOrderStrategy)3;
-    p.priority = (LodePNGPalettePriorityStrategy)0;
-    p.trans = (LodePNGPaletteTransparencyStrategy)0;
-    p.direction = (LodePNGPaletteDirectionStrategy)1;
-    lodepng_color_mode_cleanup(&state.out_mode);
-    lodepng::encode(out2, image, imagesize, w, h, state, p);
-    if (out2.size() < out->size() && !state.note){
-      out->swap(out2);
-    }
+  // Try different ways to sort the palette. They rarely help without transparency.
+  unsigned palette_trials = png_options->palette_trials;
+  if (!palette_trials && lodepng_has_palette_alpha(&state.out_mode)) {
+    palette_trials = png_options->Mode % 10000 < 8 ? 1 : 3;
   }
-
-  // Try different ways to sort palette
-  if (!error && state.out_mode.colortype == LCT_PALETTE && palette_filter && state.out_mode.palettesize > 1) {
-    /* Trial-local palette-order dedup set; freed unconditionally at loop exit
-       (the old file-static leaked on duplicate-detected or truncated loops and
-       raced under concurrent --mt-file encodes). */
+  if (state.out_mode.colortype == LCT_PALETTE && palette_trials && state.out_mode.palettesize > 1) {
     p.dedup = lodepng_palette_dedup_new();
     std::vector<unsigned char> out2;
     unsigned tries = 0;
     const unsigned kPaletteStale = 15;
     unsigned stale = 0;
 
-    for (unsigned t = 0; t < sizeof(kPaletteTrialOrder) / sizeof(kPaletteTrialOrder[0]); t++) {
-      int k4 = kPaletteTrialOrder[t][0], k3 = kPaletteTrialOrder[t][1];
-      int k2 = kPaletteTrialOrder[t][2], k1 = kPaletteTrialOrder[t][3];
-      /* Orders 4+ rank every entry outright, so priority and direction cannot
-         change the result; the table already holds only one of each. Without
-         alpha the transparency strategy is equally inert. */
-      if (k2 && !lodepng_can_have_alpha(&state.out_mode)) continue;
+    for (const unsigned char* trial : kPaletteTrialOrder) {
+      /* Without alpha, all transparency strategies give the same palette. */
+      if (trial[2] && !lodepng_can_have_alpha(&state.out_mode)) continue;
 
-      p.order = (LodePNGPaletteOrderStrategy)k4;
-      p.priority = (LodePNGPalettePriorityStrategy)k3;
-      p.trans = (LodePNGPaletteTransparencyStrategy)k2;
-      p.direction = (LodePNGPaletteDirectionStrategy)k1;
+      p.order = (LodePNGPaletteOrderStrategy)trial[0];
+      p.priority = (LodePNGPalettePriorityStrategy)trial[1];
+      p.trans = (LodePNGPaletteTransparencyStrategy)trial[2];
+      p.direction = (LodePNGPaletteDirectionStrategy)trial[3];
 
-      lodepng_color_mode_cleanup(&state.out_mode);
       lodepng::encode(out2, image, imagesize, w, h, state, p);
 
       if (out2.size() < out->size() && !state.note){
         out->swap(out2);
         stale = 0;
       } else if (++stale >= kPaletteStale) {
-        /* The trial order is front-loaded by measured worth, so the winner
-           turns up early: over 37 indexed images its median position is 3 and
-           it is never later than 11. Giving up after 15 consecutive trials
-           that beat nothing halves the sweep at no cost on that corpus, and
-           only bites at large --pal_sort (the default budget of 1 stops
-           first). Sizes still vary between trials even when the best does not
-           move, so a stricter "this axis is inert" test never fires. */
-        out2.clear();
+        /* The best palettes come early in the list, so more tries are pointless
+           after this many without an improvement. */
         break;
       }
       out2.clear();
-      if (++tries == palette_filter) break;
+      if (++tries == palette_trials) break;
     }
     lodepng_palette_dedup_free(p.dedup);
     p.dedup = 0;
   }
 
-  // The palette bit depth is chosen as the theoretical minimum for the colour
-  // count (1/2/4/8 bits) and never checked against a real encode. Sub-byte
-  // packing saves raw bytes but destroys byte alignment, so the PNG filters
-  // and LZ77 both work on interleaved samples -- for many images the 8-bit
-  // form compresses better despite being 8x larger before deflate. Try it as
-  // a competing candidate whenever the heuristic picked under 8 bits.
+  // With less than 8 bits per pixel there is less raw data, but filters and matches
+  // work on whole bytes, so 8 bits can be smaller.
   if (!error && !png_options->keep_color && state.out_mode.colortype == LCT_PALETTE
       && state.out_mode.bitdepth < 8) {
     std::vector<unsigned char> out2;
@@ -814,7 +575,6 @@ static unsigned TryOptimize(unsigned char* image, size_t imagesize, unsigned w, 
 
   if(!error){
     lodepng_color_mode_cleanup(&ref_color);
-    lodepng_color_mode_cleanup(&state.out_mode);
   }
   return error;
 }
@@ -849,17 +609,14 @@ static bool HasChunk(const std::vector<unsigned char>& png, const char* name) {
   return false;
 }
 
-/* APNG detection. Any of the three animation chunks means the file carries
-   frame data in the IHDR colour mode: fdAT frames are raw filtered scanlines
-   in that mode, so converting colour type/bit depth/palette would corrupt
-   them. Checking only acTL missed files whose acTL is absent or damaged but
-   which still carry fcTL/fdAT (those decode as garbage once a repair tool or
-   a lenient decoder reads the frames). */
+/* The frames of an animation use the color mode in IHDR and the palette, so those
+   must not change. Files without acTL can have frames too, which repair tools and
+   lenient decoders use. */
 static bool IsAPNG(const std::vector<unsigned char>& png) {
   return HasChunk(png, "acTL") || HasChunk(png, "fcTL") || HasChunk(png, "fdAT");
 }
 
-// ---- Embedded-stream recompression (iCCP / zTXt / iTXt / tEXt) ----
+// ---- Compressed metadata (iCCP, zTXt, iTXt, tEXt) ----
 
 // Compress with zopfli and wrap in a zlib container (header + adler32).
 static void ZopfliZlib(const ZopfliPNGOptions* png_options, const unsigned char* in, size_t insize, std::vector<unsigned char>& out) {
@@ -885,14 +642,9 @@ static void ZopfliZlib(const ZopfliPNGOptions* png_options, const unsigned char*
   free(deflated);
 }
 
-// Inflate a zlib stream, verifying the header and adler32 checksum.
-// Returns 0 on success.
-/* Ancillary chunks come from untrusted files, so cap the expansion: an iCCP
-   that inflates to gigabytes would otherwise be decompressed in full just to
-   decide whether it is worth recompressing. */
+// Limit for the uncompressed size of one chunk, as files are not trusted.
 static const size_t kMaxChunkInflate = 64u << 20;
 
-/* Reused per thread, because files can be processed concurrently. */
 static struct libdeflate_decompressor* GetChunkDecompressor() {
   static thread_local struct libdeflate_decompressor* d = nullptr;
   if (!d) {
@@ -902,20 +654,14 @@ static struct libdeflate_decompressor* GetChunkDecompressor() {
   return d;
 }
 
-/* Streaming zlib inflate that stops as soon as the output would exceed the
-   cap, so a hostile chunk cannot force a large allocation before we notice.
-   (Inflating first and checking the size afterwards still let a 500KB iCCP
-   drive peak RSS past 500MB.) */
+// Decompresses a zlib stream of up to kMaxChunkInflate bytes. Returns 0 on success.
 static unsigned InflateZlib(const unsigned char* in, size_t insize, std::vector<unsigned char>& out) {
   if (insize < 6) return 1;
   if ((in[0] * 256 + in[1]) % 31 != 0) return 1;      /*FCHECK*/
   if ((in[0] & 15) != 8 || ((in[0] >> 4) & 15) > 7) return 1; /*CM/CINFO*/
   if ((in[1] >> 5) & 1) return 1;                     /*FDICT*/
 
-  /* libdeflate is whole-buffer only, so the output size has to be guessed.
-     Grow geometrically from a generous first guess (real ICC profiles and text
-     chunks land on the first try) and stop at the cap, which keeps the
-     decompression-bomb bound while being markedly faster than streaming. */
+  /* libdeflate needs a buffer for all of the output, whose size is unknown. */
   size_t guess = insize * 8 + 4096;
   if (guess > kMaxChunkInflate) guess = kMaxChunkInflate;
   for (;;) {
@@ -925,7 +671,7 @@ static unsigned InflateZlib(const unsigned char* in, size_t insize, std::vector<
                                                           out.data(), guess, &actual);
     if (r == LIBDEFLATE_SUCCESS) {
       out.resize(actual);
-      return 0;                 /* the zlib wrapper's adler32 is checked by libdeflate */
+      return 0;
     }
     if (r != LIBDEFLATE_INSUFFICIENT_SPACE || guess >= kMaxChunkInflate) {
       out.clear();
@@ -1183,9 +929,7 @@ bool PNGOrientCtx::Encode(unsigned t, unsigned* final_tag, std::vector<unsigned 
   LodePNGPaletteSettings pal;
   pal.order = LPOS_NONE;
   pal.dedup = 0;
-  lodepng_color_mode_init(&state.out_mode);
   unsigned error = lodepng::encode(*result, pixels.data(), pixels.size(), nw, nh, state, pal);
-  lodepng_color_mode_cleanup(&state.out_mode);
   if (error) return false;
 
   unsigned char* check = 0;
@@ -1271,25 +1015,13 @@ int PNGSetOrientation(const char* Infile, unsigned tag) {
   return ReplaceFile(Infile, png.data(), png.size()) ? -1 : 0;
 }
 
-// ---- iCCP -> sRGB ------------------------------------------------------
+// ---- iCCP to sRGB ----
 //
-// An embedded ICC profile that IS sRGB says nothing the one-byte sRGB chunk
-// does not, and costs a few hundred bytes to say it. Substituting is only safe
-// if the profile really is sRGB, and "named sRGB" is not good enough: the
-// system ITU-709 profile carries byte-identical colorants and white point to
-// sRGB and differs only in its transfer function, so anything that stops at
-// the primaries would silently regrade every such image.
-//
-// So the profile is checked for what it does, not what it is called: RGB data
-// in an XYZ connection space, the three colorants matching sRGB's D50-adapted
-// primaries, and all three tone curves tracking the sRGB transfer function
-// across their whole range. Profiles that merely approximate sRGB -- a plain
-// gamma 2.2 curve, say, which departs by more than the tolerance in the
-// shadows -- fail the check and are left alone.
-//
-// The white point is deliberately not checked: v2 profiles in the wild store
-// D65 there (the system sRGB profile does) and v4 ones store D50, and both are
-// sRGB. The colorants are what pin the primaries down.
+// An sRGB chunk is much smaller than an ICC profile for sRGB. A profile is replaced
+// if it has the primaries and the transfer function of sRGB; its name proves
+// nothing, and profiles with the same primaries but another curve (ITU-709, gamma
+// 2.2) must stay. The white point is not checked, because version 2 profiles store
+// D65 and version 4 profiles D50.
 
 static unsigned ICCRead32(const unsigned char* p) {
   return ((unsigned)p[0] << 24) | ((unsigned)p[1] << 16) | ((unsigned)p[2] << 8) | p[3];
@@ -1324,9 +1056,7 @@ static bool ICCColorant(const unsigned char* p, size_t n, const char* sig, doubl
   return true;
 }
 
-/* Evaluates a tone curve at x in [0,1]. Returns false for a curve type this
-   does not understand, which is then treated as "not sRGB" rather than as a
-   match. */
+/* Evaluates a tone curve at x in [0,1]. Returns false for unknown curve types. */
 static bool ICCCurveEval(const unsigned char* p, size_t off, size_t size, double x, double* y) {
   if (size < 12) return false;
   if (!memcmp(p + off, "curv", 4)) {
@@ -1378,9 +1108,6 @@ static double SRGBTransfer(double x) {
 static bool ICCCurveIsSRGB(const unsigned char* p, size_t n, const char* sig) {
   size_t off, size;
   if (!ICCFindTag(p, n, sig, &off, &size)) return false;
-  /* 33 samples across the range, which catches both a wrong exponent and a
-     wrong toe -- a plain gamma 2.2 curve matches in the midtones and misses
-     here in the shadows. */
   for (int i = 0; i <= 32; i++) {
     double x = i / 32.0, y = 0.0;
     if (!ICCCurveEval(p, off, size, x, &y)) return false;
@@ -1395,10 +1122,7 @@ static bool ICCCurveIsSRGB(const unsigned char* p, size_t n, const char* sig) {
 static bool IsSRGBProfile(const unsigned char* p, size_t n) {
   if (n < 132) return false;
   if (memcmp(p + 16, "RGB ", 4) || memcmp(p + 20, "XYZ ", 4)) return false;
-  /* sRGB's primaries, chromatically adapted to the D50 connection space. The
-     two system profiles that are sRGB sit within 3e-4 of these; the nearest
-     profile that is not (ITU-709, same primaries) is separated by its curve,
-     and every other RGB profile on the machine is orders of magnitude away. */
+  /* The primaries of sRGB, adapted to D50 */
   static const double kSRGB[3][3] = {
     {0.4360747, 0.2225045, 0.0139322},
     {0.3850649, 0.7168786, 0.0971045},
@@ -1443,12 +1167,10 @@ static void RecompressChunks(ChunkList chunks[3], const ZopfliPNGOptions* png_op
           if (!InflateZlib(data + nul + 2, datasize - nul - 2, profile) && !profile.empty()
               && IsSRGBProfile(&profile[0], profile.size())) {
             if (have_srgb) {
-              // A file saying sRGB twice is not legal, and the chunk already
-              // there says everything this one did.
+              // Only one sRGB chunk is allowed
               chunk.clear();
             } else {
-              // The profile's own rendering intent, which is the same 0..3
-              // enumeration the PNG chunk uses.
+              // The rendering intent has the same values in both
               unsigned char intent = profile.size() > 67 ? profile[67] : 0;
               if (intent > 3) intent = 0;
               std::vector<unsigned char> newchunk, payload(1, intent);
@@ -1504,15 +1226,9 @@ static void RecompressChunks(ChunkList chunks[3], const ZopfliPNGOptions* png_op
     }
   }
 
-  /* An sRGB chunk defines the transfer function and the primaries, and a
-     decoder that understands it is required to ignore gAMA and cHRM. They are
-     kept in the format for decoders that do not, which is what --srgb-compat
-     is for; by default they go, because for everything that does understand
-     sRGB they are 56 bytes saying nothing.
-     Only when they agree with sRGB, though. A file whose gAMA or cHRM says
-     something else is contradicting itself, and the two kinds of decoder are
-     already seeing different images -- dropping the chunks would quietly pick
-     a side, so those are left exactly as they were. */
+  /* Decoders that support sRGB chunks ignore gAMA and cHRM. The other ones need
+     them, which is what --srgb-compat is for. If the values are not those of sRGB,
+     they stay, as removing them would change what the other decoders show. */
   if (have_srgb && !png_options->keep_srgb_hints) {
     static const unsigned char kSRGBGama[4] = {0, 0, 0xb1, 0x8f};  /* 45455 */
     static const unsigned kSRGBChrm[8] = {31270, 32900, 64000, 33000, 30000, 60000, 15000, 6000};
@@ -1537,8 +1253,6 @@ static void RecompressChunks(ChunkList chunks[3], const ZopfliPNGOptions* png_op
   }
 }
 
-/* Same pass, for the APNG system: an animation carries the identical ancillary
-   chunks a still PNG does, and they compress the same way. */
 void ECTRecompressChunks(ChunkList chunks[3], const ECTOptions& Options) {
   ZopfliPNGOptions png_options(Options);
   RecompressChunks(chunks, &png_options);
@@ -1624,16 +1338,13 @@ static std::vector<unsigned char> KeepImageData(const std::vector<unsigned char>
   return result;
 }
 
-/* Last check before the input is overwritten. The encoders here can only be lossy
-   through a bug, but the file being replaced may be the only copy, so decode the
-   result and compare it with the original. RGB under fully transparent pixels is
-   not compared when the caller is allowed to rewrite it. */
+/* Decodes both files and compares them. With ignore_hidden, pixels that are fully
+   transparent in both may have different colors. */
 static bool SamePixels(const std::vector<unsigned char>& origpng, const std::vector<unsigned char>& resultpng, bool ignore_hidden) {
   unsigned w, h, rw, rh;
   lodepng::State inspect;
   if (lodepng_inspect(&w, &h, &inspect, origpng.data(), origpng.size())) return false;
-  /* Compared at the original's sample width: 16-bit samples that fit in 8 may
-     have been narrowed, and nothing is ever widened. */
+  /* 16 bit samples may have become 8 bit samples, but never the other way around. */
   unsigned bitdepth = inspect.info_png.color.bitdepth == 16 ? 16 : 8;
   size_t channel = bitdepth / 8, pixel = 4 * channel;
 
@@ -1716,9 +1427,8 @@ int Zopflipng(const char* Infile, const ECTOptions& Options, const std::vector<i
   for (int filter : strategies) {
     ZopfliPNGOptions o(base);
     o.lossy_transparent = !Options.Strict && filter != LFS_PREDEFINED && !apng;
-    /* The genetic search ranks candidates with a cut-down deflate, and which
-       tuning of it ranks them best depends on the file: over 18 mixed files
-       each of the three wins on some and none dominates. */
+    /* Which of the three ways to estimate the size works best for the genetic
+       search depends on the image. */
     for (o.ga_scorer_variant = 0; o.ga_scorer_variant < (genetic ? 3u : 1u); o.ga_scorer_variant++) {
       trials.push_back({o, filter, {}, {}, 1});
     }
@@ -1744,10 +1454,8 @@ int Zopflipng(const char* Infile, const ECTOptions& Options, const std::vector<i
   }
 
   if (preselect && trials.size() > 1) {
-    /* A quick encode ranks the strategies well enough to drop those that lose
-       clearly. Running both on 82 images saved 0.25% for 1.58 times the CPU
-       time of one; dropping the ones that are 1% behind saves 0.22% for 1.19
-       times. */
+    /* Drop the strategies that are clearly worse in a quick encode. Compared to
+       running all of them this keeps most of the gain for a third of the time. */
     std::vector<PNGTrial> quick(trials);
     RunJobs(quick.size(), threads, [&](size_t i) {
       PNGTrial& t = quick[i];

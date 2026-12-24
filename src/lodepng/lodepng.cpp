@@ -38,7 +38,7 @@ Rename this file to lodepng.cpp to use it for C++, or to lodepng.c to use it for
 #include "../libdeflate/libdeflate.h"
 #include "../unaligned.h"
 
-/* defined below, used by both genetic algorithms */
+/* defined below */
 static size_t GADeflateSize(const unsigned char* in, size_t insize, int level);
 
 #include <math.h>
@@ -293,9 +293,7 @@ static unsigned lodepng_save_file(const unsigned char* buffer, size_t buffersize
   FILE* file;
   file = fopen(filename, "wb");
   if(!file) return 79;
-  /* A short write (ENOSPC/EDQUOT) must be reported: callers write to a temp
-     file and rename it over the original, so silently returning success here
-     replaces the user's file with a truncated one. */
+  /* If the disk is full, fwrite or fclose fails and the file is incomplete. */
   if(fwrite(buffer, 1, buffersize, file) != buffersize) {
     fclose(file);
     return 79;
@@ -324,7 +322,7 @@ unsigned lodepng_inflate(unsigned char** out, size_t* outsize,
   inf.next_in = (z_const Byte*)in;
   inf.avail_in = (uInt)insize;
 
-  //The reallocation speed on windows(or at least mingw) is pretty bad which makes this a lot faster. A bigger buffer would be even better on large images.
+  //realloc is slow on Windows (at least with mingw), so use a larger buffer there.
 #if defined(_WIN32) || defined(WIN32)
 #define BUFSIZE 1024 * 128
   unsigned char* buf = (unsigned char*)lodepng_malloc(BUFSIZE);
@@ -934,8 +932,7 @@ unsigned lodepng_add_text(LodePNGInfo* info, const char* key, const char* str) {
 
 void lodepng_clear_text(LodePNGInfo* info) {
   LodePNGText_cleanup(info);
-  /*cleanup only deconstructs; re-init so the pointers and count are not left
-    dangling for the next cleanup to free a second time (upstream c572511)*/
+  /*reset the pointers and the count, or the next cleanup frees them again*/
   LodePNGText_init(info);
 }
 
@@ -1158,9 +1155,7 @@ static int color_tree_inc(ColorTree* tree,
   return ++(tree->index);
 }
 
-/*Caller-owned palette-order dedup set (see LodePNGPaletteSettings.dedup).
-Owned by the encode trial loop instead of a file-scope static so that
-concurrent encodes cannot race and cleanup is unconditional.*/
+/*The caller owns the set, as several encodes can run at the same time.*/
 void* lodepng_palette_dedup_new(void) {
   ColorTree* tree = (ColorTree*)lodepng_malloc(sizeof(ColorTree));
   if(tree) color_tree_init(tree);
@@ -1812,13 +1807,13 @@ unsigned lodepng_compute_color_stats(LodePNGColorStats* stats,
   return 0;
 }
 
-/* ---- DEFLATE-adaptive palette ordering helpers ----------------------------
-   Shared by the co-occurrence (Zeng/Memon) and the GA/PCA/Morton orderings. */
+/* ---- Palette orders for the initial population of LPOS_GA ---- */
 #include <limits.h>
 #include <stdlib.h>
-static char windowbits(unsigned long len);   /* defined later; used by the palette GA fitness */
+static char windowbits(unsigned long len);   /* defined below */
 
-/* Dense symmetric spatial co-occurrence matrix over H+V adjacencies. */
+/* Counts how often each pair of colors is adjacent, horizontally or vertically. C is a
+   symmetric matrix of n * n counts, which the caller has to set to 0. */
 static void pal_build_cooccurrence(const uint32_t* image, unsigned w, unsigned h,
                                    const uint32_t* palette_in, int n, uint32_t* C) {
   ColorTree pt; color_tree_init(&pt);
@@ -1843,11 +1838,8 @@ static void pal_build_cooccurrence(const uint32_t* image, unsigned w, unsigned h
   color_tree_cleanup(&pt);
 }
 
-/* Co-occurrence over the PNG PAETH context (left, up, up-left) = horizontal +
-   vertical + up-left diagonal. This is the union of all PNG filters' prediction
-   contexts (Sub=left, Up=up, Avg=left+up, Paeth=left+up+up-left), so it is the
-   format-correct generalization of Zeng's first-order H/V co-occurrence — the
-   PNG-legal projection of Chan/Lui/Lun's adaptive index prediction. */
+/* Like pal_build_cooccurrence, but also counts diagonal neighbors, which the Paeth filter
+   uses as well. They have half the weight. */
 static void pal_build_cooccurrence_paeth(const uint32_t* image, unsigned w, unsigned h,
                                          const uint32_t* palette_in, int n, uint32_t* C) {
   ColorTree pt; color_tree_init(&pt);
@@ -1857,12 +1849,12 @@ static void pal_build_cooccurrence_paeth(const uint32_t* image, unsigned w, unsi
     int a = color_tree_get(&pt, c[0], c[1], c[2], c[3]);
     if(x + 1 < w) { const unsigned char* c2 = (const unsigned char*)&image[y * w + x + 1]; int b = color_tree_get(&pt, c2[0], c2[1], c2[2], c2[3]); if(a != b) { C[a*n+b] += 2; C[b*n+a] += 2; } }       /* H */
     if(y + 1 < h) { const unsigned char* c2 = (const unsigned char*)&image[(y + 1) * w + x]; int b = color_tree_get(&pt, c2[0], c2[1], c2[2], c2[3]); if(a != b) { C[a*n+b] += 2; C[b*n+a] += 2; } } /* V */
-    if(x + 1 < w && y + 1 < h) { const unsigned char* c2 = (const unsigned char*)&image[(y + 1) * w + x + 1]; int b = color_tree_get(&pt, c2[0], c2[1], c2[2], c2[3]); if(a != b) { C[a*n+b]++; C[b*n+a]++; } } /* up-left diagonal, lighter */
+    if(x + 1 < w && y + 1 < h) { const unsigned char* c2 = (const unsigned char*)&image[(y + 1) * w + x + 1]; int b = color_tree_get(&pt, c2[0], c2[1], c2[2], c2[3]); if(a != b) { C[a*n+b]++; C[b*n+a]++; } } /* diagonal */
   }
   color_tree_cleanup(&pt);
 }
 
-/* Zeng order (one-step-lookahead greedy chain) over a co-occurrence matrix. */
+/* The order of LPOS_ZENG for a matrix of adjacent colors. */
 static std::vector<int> pal_zeng_order(const uint32_t* C, int n) {
   std::vector<int> ord; std::vector<char> pl(n, 0);
   uint32_t bw = 0; int si = 0, sj = 1;
@@ -1877,7 +1869,7 @@ static std::vector<int> pal_zeng_order(const uint32_t* C, int n) {
   return ord;
 }
 
-/* Memon pairwise-merging order (max-weight Hamiltonian path) over a matrix. */
+/* The order of LPOS_MEMON for a matrix of adjacent colors. */
 static std::vector<int> pal_memon_order(const uint32_t* C, int n) {
   std::vector<int> l0(n, -1), l1(n, -1), dg(n, 0), uf(n); for(int a = 0; a < n; a++) uf[a] = a;
   std::vector<std::pair<uint32_t, std::pair<int,int> > > ed;
@@ -1894,16 +1886,9 @@ static std::vector<int> pal_memon_order(const uint32_t* C, int n) {
   return ord;
 }
 
-/* Single-ended greedy chain on RECENCY-WEIGHTED co-occurrence: seed with the
-   highest-degree node, then repeatedly append the unused entry maximising
-   sum_k M[e][placed[k]] * (k+1), so recently-placed neighbours count for more.
-   Distinct from ZENG (head/tail deque) and MEMON (Hamiltonian path), which
-   weigh all placed entries equally.
-
-   As a standalone ordering this loses to the others (2/23 wins, both noise;
-   net +2478B against the best static order), so it is not offered as a trial.
-   It is retained only as a GA seed, where a distinct-but-weak ordering still
-   contributes diversity to the starting population. */
+/* Repeatedly adds the color that is adjacent most often to the ones already placed, where
+   recently placed ones count more. This is worse than the other orders by itself, so it
+   is only used to make the initial population of LPOS_GA more diverse. */
 static std::vector<int> pal_recency_weighted_chain(const uint32_t* C, int n) {
   std::vector<int> placed; std::vector<char> used(n, 0);
   int seed = 0; uint64_t bestdeg = 0;
@@ -1922,10 +1907,9 @@ static std::vector<int> pal_recency_weighted_chain(const uint32_t* C, int n) {
   return placed;
 }
 
-/* Greedy nearest-in-RGB chain shared by the NEAREST family, for use as GA seeds.
-   Euclidean color distance, optionally divided by candidate popularity (pop != 0)
-   and/or current->candidate co-occurrence (C != 0): pop only = NEAREST_WEIGHT,
-   C only = NEAREST_NEIGHBOR, both = NEAREST_COMBINED, neither = plain NEAREST. */
+/* Repeatedly adds the color that is nearest to the last one in RGB space. The distance is
+   divided by the frequency of the color if pop is given, and by how often the two colors
+   are adjacent if C is given. */
 static std::vector<int> pal_nn_chain(const uint32_t* pal, int n,
                                      const uint64_t* pop, const uint32_t* C) {
   std::vector<char> used(n, 0); std::vector<int> s; int cur = 0; used[0] = 1; s.push_back(0);
@@ -1944,13 +1928,7 @@ static std::vector<int> pal_nn_chain(const uint32_t* pal, int n,
   return s;
 }
 
-/* Color distance for the NEAREST family. Plain squared-Euclidean in RGB. (The
-   historical formula here had a typo — the green term was the signed-linear
-   2*(g-g2) rather than (g-g2)^2 — but a full sweep showed it was inert: fixing
-   it to true Euclidean changed final DEFLATE size by <0.01% on real indexed
-   PNGs, because this kernel only breaks ties while building the greedy chain;
-   the ordering quality is governed by the popularity/co-occurrence divisor, not
-   the color metric.) */
+/* Squared distance in RGB space. Other color metrics give nearly the same results. */
 static double nn_cdist(int r, int g, int b, int r2, int g2, int b2) {
   int dr = r - r2, dg = g - g2, db = b - b2;
   return (double)dr*dr + (double)dg*dg + (double)db*db;
@@ -1983,7 +1961,7 @@ static void optimize_palette(LodePNGColorMode* mode_out, const uint32_t* image,
   uint32_t* palette_in = (uint32_t*)(mode_out->palette);
   for(i = 0; i != count; ++i) { /*all priority values will run through this for loop*/
     const unsigned char* c = (unsigned char*)&palette_in[i];
-    if(priority == LPPS_POPULARITY) sortfield[i] |= (color_tree_get(&tree, c[0], c[1], c[2], c[3]) + 1) << 8;
+    if(priority == LPPS_POPULARITY) sortfield[i] |= uint64_t(color_tree_get(&tree, c[0], c[1], c[2], c[3]) + 1) << 8;
     else if(priority == LPPS_RGB)   sortfield[i] |= uint64_t(c[0]) << 32 | uint64_t(c[1]) << 24 | uint64_t(c[2]) << 16;
     else { /*LPPS_YUV, LPPS_LAB, LPPS_MSB*/
       const uint64_t r = c[0];
@@ -2136,11 +2114,7 @@ static void optimize_palette(LodePNGColorMode* mode_out, const uint32_t* image,
             const int a2 = c2[3];
             dist += (a - a2) * (a - a2);
           }
-          /* Divide the colour distance by popularity SQUARED. Sweeping the exponent
-             (ECT_POPEXP experiments) found the NEAREST_WEIGHT chain is unimodally best at
-             ~pop^2 on indexed corpora (css-ig, Cocos): k=0/1 and k>3 are worse. Squaring
-             pulls the chain harder toward frequent colours, which is what the popularity
-             weighting is for. */
+          /* The square works best. Exponents of 1 and of more than 3 are worse. */
           { double pop = (double)(color_tree_get(&tree, c2[0], c2[1], c2[2], c2[3]) + 1);
             dist /= pop * pop; }
           if (dist < bestdist) {
@@ -2160,8 +2134,8 @@ static void optimize_palette(LodePNGColorMode* mode_out, const uint32_t* image,
         const unsigned char* p = (unsigned char*)&palette_in[i];
         color_tree_add(&paltree, p[0], p[1], p[2], p[3], i);
       }
-      /* Direction-split co-occurrence: nbH (left/right) and nbV (above/below),
-         summed with equal weight == the original 4-neighbour sum. */
+      /* How often each pair of colors is adjacent, horizontally (nbH) and vertically
+         (nbV). color_tree_get returns the count minus 1. */
       ColorTree nbH, nbV;
       color_tree_init(&nbH); color_tree_init(&nbV);
       size_t k, l;
@@ -2213,9 +2187,9 @@ static void optimize_palette(LodePNGColorMode* mode_out, const uint32_t* image,
           }
           int ic = color_tree_get(&paltree, c[0], c[1], c[2], c[3]);
           int jc = color_tree_get(&paltree, c2[0], c2[1], c2[2], c2[3]);
-          long cooc = (long)color_tree_get(&nbH, ic, jc, 0, 0)
-                    + (long)color_tree_get(&nbV, ic, jc, 0, 0);
-          dist /= (double)(cooc + 1);
+          double cooc = (double)color_tree_get(&nbH, ic, jc, 0, 0) + 1
+                      + (double)color_tree_get(&nbV, ic, jc, 0, 0) + 1;
+          dist /= cooc + 1;
           if (dist != 0 && dist < bestdist) {
             bestdist = dist;
             best = j;
@@ -2230,19 +2204,15 @@ static void optimize_palette(LodePNGColorMode* mode_out, const uint32_t* image,
     case LPOS_ZENG:
     case LPOS_MEMON:
     {
-      /* Canonical co-occurrence palette reordering (Zeng 2000 / Memon pairwise
-         merging). Unlike LPOS_NEAREST_NEIGHBOR — which is color-distance-primary
-         with co-occurrence only as a divisor weight — these use the spatial
-         co-occurrence matrix ALONE: place frequently-adjacent colors at nearby
-         indices so the per-row PNG filters (Sub/Up/Paeth, which are predictors)
-         produce smaller, lower-entropy residuals. */
+      /* These orders only depend on how often colors are adjacent, not on how similar they
+         are. If adjacent colors have similar indexes, filtering leaves small values. */
       ColorTree paltree;
       color_tree_init(&paltree);
       for(i = 0; i != count; ++i) {
         const unsigned char* p = (unsigned char*)&palette_in[i];
         color_tree_add(&paltree, p[0], p[1], p[2], p[3], (unsigned)i);
       }
-      /* Dense symmetric co-occurrence over horizontal+vertical adjacencies. */
+      /* How often each pair of colors is adjacent, horizontally or vertically. */
       std::vector<uint32_t> C((size_t)count * count, 0u);
       for(size_t y = 0; y < h; ++y) {
         for(size_t x = 0; x < w; ++x) {
@@ -2267,9 +2237,8 @@ static void optimize_palette(LodePNGColorMode* mode_out, const uint32_t* image,
       const int n = (int)count;
 
       if(order == LPOS_ZENG) {
-        /* One-step-lookahead greedy chain (double-ended). Seed with the strongest
-           edge; repeatedly append the unplaced color with the largest co-occurrence
-           to either current end, at that end. */
+        /* Start with the pair that is adjacent most often. Then repeatedly add the color
+           that is adjacent most often to one of the two ends, at that end. */
         std::vector<char> placed(n, 0);
         uint32_t bestw = 0; int si = 0, sj = 1;
         for(int a = 0; a < n; a++) for(int b = a + 1; b < n; b++) {
@@ -2294,7 +2263,7 @@ static void optimize_palette(LodePNGColorMode* mode_out, const uint32_t* image,
           }
         }
         for(std::deque<int>::iterator it = dq.begin(); it != dq.end(); ++it) ord.push_back(*it);
-      } else { /* LPOS_MEMON: greedy max-weight Hamiltonian-path by chain merging */
+      } else { /* LPOS_MEMON: join chains at their ends, the most often adjacent pair first */
         std::vector<int> l0(n, -1), l1(n, -1), deg(n, 0), uf(n);
         for(int a = 0; a < n; a++) uf[a] = a;
         std::vector<std::pair<uint32_t, std::pair<int,int> > > edges;
@@ -2316,7 +2285,7 @@ static void optimize_palette(LodePNGColorMode* mode_out, const uint32_t* image,
           (l0[b] < 0 ? l0[b] : l1[b]) = a;
           deg[a]++; deg[b]++; uf[ra] = rb; merges++;
         }
-        /* concatenate the resulting simple paths (and any isolated colors) */
+        /* put the remaining chains one after another */
         std::vector<char> vis(n, 0);
         for(int s = 0; s < n; s++) {
           if(vis[s] || deg[s] > 1) continue;            /* start only at endpoints */
@@ -2331,7 +2300,7 @@ static void optimize_palette(LodePNGColorMode* mode_out, const uint32_t* image,
         for(int s = 0; s < n; s++) if(!vis[s]) { vis[s] = 1; ord.push_back(s); }
       }
 
-      /* materialize: position p holds original index ord[p] -> rank in bits 40-47 */
+      /* store the new position of each color in bits 40-47 */
       std::vector<int> pos(n);
       for(int p = 0; p < n; p++) pos[ord[p]] = p;
       for(i = 0; i < count; i++) {
@@ -2342,7 +2311,7 @@ static void optimize_palette(LodePNGColorMode* mode_out, const uint32_t* image,
       break;
     case LPOS_PCA:
     {
-      /* Sort by projection onto the palette's principal color axis (data-adaptive). */
+      /* Sort by position along the principal axis of the colors. */
       const int n = (int)count;
       double mean[3] = {0, 0, 0};
       for(int k = 0; k < n; k++) { const unsigned char* c = (const unsigned char*)&palette_in[k]; mean[0] += c[0]; mean[1] += c[1]; mean[2] += c[2]; }
@@ -2370,7 +2339,7 @@ static void optimize_palette(LodePNGColorMode* mode_out, const uint32_t* image,
       break;
     case LPOS_MORTON:
     {
-      /* Sort by 3D Morton/Z-order code of the RGB color (locality-preserving). */
+      /* Sort by the Morton code (Z-order) of the RGB color. */
       const int n = (int)count;
       std::vector<std::pair<uint32_t,int> > key(n);
       for(int k = 0; k < n; k++) {
@@ -2387,15 +2356,12 @@ static void optimize_palette(LodePNGColorMode* mode_out, const uint32_t* image,
       break;
     case LPOS_GA:
     {
-      /* Genetic search over palette permutations with a REAL fitness: relabel the
-         index image, per-row minsum-filter it, and fast-deflate (the same scorer
-         lodepng's filter chooser uses). Seeded by EVERY static ordering, with
-         elitism -> the result is guaranteed no worse than the best seed, and may
-         beat all of them. (The earlier co-occurrence-entropy proxy was unreliable
-         and is dropped.) */
+      /* Genetic search. The fitness of an order is the size of the image after filtering
+         and a fast deflate. The initial population contains variants of most other orders,
+         and the best one is always kept, so the result is at least as good as those. */
       const int n = (int)count;
 
-      /* Index image (1 byte/pixel) via the palette color->index map. */
+      /* The image as palette indexes, one byte per pixel. */
       ColorTree pt; color_tree_init(&pt);
       for(int k = 0; k < n; k++) { const unsigned char* p = (const unsigned char*)&palette_in[k]; color_tree_add(&pt, p[0], p[1], p[2], p[3], (unsigned)k); }
       std::vector<unsigned char> idximg((size_t)w * h);
@@ -2416,7 +2382,7 @@ static void optimize_palette(LodePNGColorMode* mode_out, const uint32_t* image,
       std::vector<int> idn(n); for(int k = 0; k < n; k++) idn[k] = k;
       auto posOf = [&](const std::vector<int>& perm, std::vector<int>& pos) { for(int p = 0; p < n; p++) pos[perm[p]] = p; };
 
-      /* ---- seeds: every static ordering ---- */
+      /* The initial population */
       std::vector<std::vector<int> > seeds;
       seeds.push_back(idn);                                         /* identity */
       auto sortBy = [&](std::vector<uint64_t>& key) { std::vector<int> v = idn; std::sort(v.begin(), v.end(), [&](int a, int b){ return key[a] < key[b]; }); seeds.push_back(v); };
@@ -2429,11 +2395,11 @@ static void optimize_palette(LodePNGColorMode* mode_out, const uint32_t* image,
         double cov[3][3]={{0,0,0},{0,0,0},{0,0,0}}; for(int a=0;a<n;a++){const unsigned char* c=(const unsigned char*)&palette_in[a]; double d[3]={c[0]-mean[0],c[1]-mean[1],c[2]-mean[2]}; for(int u=0;u<3;u++)for(int v=0;v<3;v++)cov[u][v]+=d[u]*d[v];}
         double vv[3]={1,1,1}; for(int it=0;it<32;it++){double nv[3]={0,0,0}; for(int u=0;u<3;u++)for(int v=0;v<3;v++)nv[u]+=cov[u][v]*vv[v]; double nr=sqrt(nv[0]*nv[0]+nv[1]*nv[1]+nv[2]*nv[2]); if(nr<1e-9)break; vv[0]=nv[0]/nr;vv[1]=nv[1]/nr;vv[2]=nv[2]/nr;}
         std::vector<std::pair<double,int> > pr(n); for(int a=0;a<n;a++){const unsigned char* c=(const unsigned char*)&palette_in[a]; pr[a]=std::make_pair((c[0]-mean[0])*vv[0]+(c[1]-mean[1])*vv[1]+(c[2]-mean[2])*vv[2],a);} std::sort(pr.begin(),pr.end()); std::vector<int> s(n); for(int p=0;p<n;p++)s[p]=pr[p].second; seeds.push_back(s); }
-      /* popularity counts (shared by several seeds) */
+      /* frequency of each color */
       std::vector<uint64_t> pop_cnt(n,0); for(size_t pix=0;pix<(size_t)w*h;pix++) pop_cnt[idximg[pix]]++;
-      /* NEAREST_WEIGHT seed: color-distance chain divided by popularity */
+      /* similar to LPOS_NEAREST_WEIGHT */
       seeds.push_back(pal_nn_chain(palette_in,n,pop_cnt.data(),0));
-      /* Zeng + Memon + recency-weighted + NEAREST_NEIGHBOR + NEAREST_COMBINED seeds (H+V co-occurrence) */
+      /* orders that depend on how often colors are adjacent */
       { std::vector<uint32_t> C((size_t)n*n,0u); pal_build_cooccurrence(image,w,h,palette_in,n,C.data());
         /* Zeng */
         { std::vector<char> pl(n,0); uint32_t bw=0; int si=0,sj=1; for(int a=0;a<n;a++)for(int b=a+1;b<n;b++){uint32_t wv=C[a*n+b]; if(wv>bw){bw=wv;si=a;sj=b;}}
@@ -2446,27 +2412,27 @@ static void optimize_palette(LodePNGColorMode* mode_out, const uint32_t* image,
           std::sort(ed.begin(),ed.end(),[](const std::pair<uint32_t,std::pair<int,int> >&x,const std::pair<uint32_t,std::pair<int,int> >&y){return x.first>y.first;});
           int mg=0; for(size_t e=0;e<ed.size()&&mg<n-1;++e){int a=ed[e].second.first,b=ed[e].second.second; if(dg[a]>=2||dg[b]>=2)continue; int ra=a;while(uf[ra]!=ra){uf[ra]=uf[uf[ra]];ra=uf[ra];} int rb=b;while(uf[rb]!=rb){uf[rb]=uf[uf[rb]];rb=uf[rb];} if(ra==rb)continue; (l0[a]<0?l0[a]:l1[a])=b;(l0[b]<0?l0[b]:l1[b])=a;dg[a]++;dg[b]++;uf[ra]=rb;mg++;}
           std::vector<char> vs(n,0); std::vector<int> s; for(int st=0;st<n;st++){if(vs[st]||dg[st]>1)continue;int cu=st,cm=-1;while(cu>=0&&!vs[cu]){vs[cu]=1;s.push_back(cu);int nx=(l0[cu]!=cm&&l0[cu]>=0&&!vs[l0[cu]])?l0[cu]:(l1[cu]!=cm&&l1[cu]>=0&&!vs[l1[cu]])?l1[cu]:-1;cm=cu;cu=nx;}} for(int st=0;st<n;st++)if(!vs[st]){vs[st]=1;s.push_back(st);} seeds.push_back(s); }
-        seeds.push_back(pal_recency_weighted_chain(C.data(),n));              /* recency-weighted */
-        seeds.push_back(pal_nn_chain(palette_in,n,0,C.data()));                /* NEAREST_NEIGHBOR */
-        seeds.push_back(pal_nn_chain(palette_in,n,pop_cnt.data(),C.data()));   /* NEAREST_COMBINED */
+        seeds.push_back(pal_recency_weighted_chain(C.data(),n));
+        seeds.push_back(pal_nn_chain(palette_in,n,0,C.data()));                /* similar to LPOS_NEAREST_NEIGHBOR */
+        seeds.push_back(pal_nn_chain(palette_in,n,pop_cnt.data(),C.data()));   /* both combined */
       }
       /* Morton (Z-order) seed */
       { std::vector<uint64_t> k(n); for(int a=0;a<n;a++){ const unsigned char* c=(const unsigned char*)&palette_in[a]; uint32_t m=0; for(int bit=0;bit<8;bit++) m|=((uint32_t)((c[0]>>bit)&1)<<(3*bit+2))|((uint32_t)((c[1]>>bit)&1)<<(3*bit+1))|((uint32_t)((c[2]>>bit)&1)<<(3*bit)); k[a]=m; } sortBy(k); }
-      /* popularity (most-popular first) — reuses pop_cnt */
+      /* most frequent first */
       { std::vector<uint64_t> k(n); for(int a=0;a<n;a++) k[a]=~pop_cnt[a]; sortBy(k); }
-      /* MSB bit-plane priority sort (GLOBAL MSB) */
+      /* LPPS_MSB */
       { std::vector<uint64_t> k(n); for(int a=0;a<n;a++){ const unsigned char* c=(const unsigned char*)&palette_in[a];
           uint64_t key=0; for(int bit=7;bit>=0;bit--) key=(key<<3)|((uint64_t)((c[0]>>bit)&1)<<2)|((uint64_t)((c[1]>>bit)&1)<<1)|((uint64_t)((c[2]>>bit)&1)); k[a]=key; } sortBy(k); }
-      /* CIE Lab L* sort (GLOBAL LAB) */
+      /* L* of CIE Lab */
       { std::vector<uint64_t> k(n); for(int a=0;a<n;a++){ const unsigned char* c=(const unsigned char*)&palette_in[a];
           double y=(0.2126729*c[0]+0.7151522*c[1]+0.0721750*c[2])/255.0; double f=y>216./24389.?pow(y,1./3.):(24389./27.*y+16.)/116.; k[a]=(uint64_t)((116.*f-16.)*1000.); } sortBy(k); }
-      /* NEAREST: greedy nearest-in-RGB chain (the color-distance method) */
+      /* LPOS_NEAREST */
       { std::vector<char> pl(n,0); std::vector<int> s; int cur=0; pl[0]=1; s.push_back(0);
         for(int m=1;m<n;m++){ const unsigned char* c=(const unsigned char*)&palette_in[cur]; long bd=-1; int bn=-1;
           for(int u=0;u<n;u++){ if(pl[u])continue; const unsigned char* c2=(const unsigned char*)&palette_in[u]; long d=(long)(c[0]-c2[0])*(c[0]-c2[0])+(long)(c[1]-c2[1])*(c[1]-c2[1])+(long)(c[2]-c2[2])*(c[2]-c2[2]); if(bd<0||d<bd){bd=d;bn=u;} }
           pl[bn]=1; s.push_back(bn); cur=bn; }
         seeds.push_back(s); }
-      /* Paeth-context (left+up+up-left) Zeng + Memon seeds — the strongest model */
+      /* Zeng and Memon with diagonal neighbors */
       { std::vector<uint32_t> Cp((size_t)n*n,0u); pal_build_cooccurrence_paeth(image,w,h,palette_in,n,Cp.data());
         seeds.push_back(pal_zeng_order(Cp.data(),n)); seeds.push_back(pal_memon_order(Cp.data(),n)); }
 
@@ -2481,13 +2447,13 @@ static void optimize_palette(LodePNGColorMode* mode_out, const uint32_t* image,
       for(int k = 1; k < POP; k++) if(fit[k] < bestf) { bestf = fit[k]; best = pop[k]; }
       for(int g = 0; g < GEN; g++) {
         std::vector<std::vector<int> > np; std::vector<double> nf;
-        np.push_back(best); nf.push_back(bestf);                   /* elitism: never lose the best seed */
+        np.push_back(best); nf.push_back(bestf);                   /* always keep the best one */
         while((int)np.size() < POP) {
           auto sel = [&]() -> int { int a = rnd()%POP, b = rnd()%POP; return fit[a] < fit[b] ? a : b; };
           int pa = sel(), pb = sel();
           std::vector<int> child(n, -1); std::vector<char> used(n, 0);
           int c1 = rnd()%n, c2 = rnd()%n; if(c1 > c2) std::swap(c1, c2);
-          for(int k = c1; k <= c2; k++) { child[k] = pop[pa][k]; used[pop[pa][k]] = 1; }   /* OX */
+          for(int k = c1; k <= c2; k++) { child[k] = pop[pa][k]; used[pop[pa][k]] = 1; }   /* order crossover */
           int kk = (c2+1)%n;
           for(int k = 0; k < n; k++) { int vv = pop[pb][(c2+1+k)%n]; if(!used[vv]) { child[kk] = vv; used[vv] = 1; kk = (kk+1)%n; } }
           if(rnd()%100 < 35) { int a = rnd()%n, b = rnd()%n; std::swap(child[a], child[b]); }
@@ -3489,12 +3455,14 @@ void lodepng_state_init(LodePNGState* state) {
 #endif /*LODEPNG_COMPILE_ENCODER*/
   lodepng_color_mode_init(&state->info_raw);
   lodepng_info_init(&state->info_png);
+  lodepng_color_mode_init(&state->out_mode);
   state->error = 1;
 }
 
 void lodepng_state_cleanup(LodePNGState* state) {
   lodepng_color_mode_cleanup(&state->info_raw);
   lodepng_info_cleanup(&state->info_png);
+  lodepng_color_mode_cleanup(&state->out_mode);
 }
 
 #endif /* defined(LODEPNG_COMPILE_DECODER) || defined(LODEPNG_COMPILE_ENCODER) */
@@ -3599,10 +3567,8 @@ static unsigned addChunk_IDAT(ucvector* out, const unsigned char* data, size_t d
   size_t zlibsize = 0;
 
   size_t pos = 0;
-  /* Max chunk length allowed by the specification is 2147483647 bytes, and
-     lodepng_chunk_createv takes the length as `unsigned`, so a single oversized
-     IDAT would have been written with a truncated or spec-invalid length rather
-     than rejected. Split it instead, as upstream does (0cc108e). */
+  /* A chunk can have at most 2147483647 bytes of data, so split the stream if it is
+     larger. */
   const size_t max_chunk_length = 2147483647u;
 
   error = lodepng_zlib_compress(&zlib, &zlibsize, data, datasize, zlibsettings);
@@ -3809,7 +3775,8 @@ void lodepng_filter_minsum(unsigned char* out, const unsigned char* in, size_t l
 
 static void filterScanline2(unsigned char* scanline, const unsigned char* prevline,
                            size_t length, unsigned char filterType) {
-  //The corresponding filtering for types 1 and 4 did not seem to improve compression and is no longer included.
+  //Sets the RGB of fully transparent pixels to what the filter predicts. Doing this for
+  //types 1 and 4 did not improve compression.
   if(!filterType) {
     for(size_t i = 0; i < length; i+=4) {
       if(!scanline[i + 3]) {
@@ -3863,7 +3830,7 @@ static void filterScanline2(unsigned char* scanline, const unsigned char* prevli
 }
 
 
-/* log2 approximation. A slight bit faster than std::log. */
+/* log2 approximation, slightly faster than std::log */
 static float flog2(float f)
 {
   float result = 0;
@@ -3926,14 +3893,8 @@ static char windowbits(unsigned long len) {
 }
 
 
-/* Compressed-size probe for the genetic algorithms' fitness function.
-   Both GAs deflate the ENTIRE filtered image once per candidate (the palette GA
-   ~900 times per image, the filter GA ~2500) purely to compare sizes, so the
-   compressed bytes are produced and immediately discarded.
-   libdeflate_deflate_compress_size() runs the identical parse and Huffman
-   construction but stops before emitting symbols, which is what makes it beat
-   zlib's size-only deflate_nooutput here -- plain libdeflate compression, which
-   must write the bytes, measured SLOWER than zlib at this task. */
+/* Returns the deflated size of a filtered image, for comparing candidates. libdeflate does
+   not write the output, which makes this faster than zlib. */
 static size_t GADeflateSize(const unsigned char* in, size_t insize, int level) {
   static thread_local struct libdeflate_compressor* c6 = 0;
   static thread_local struct libdeflate_compressor* c3 = 0;
@@ -3945,12 +3906,10 @@ static size_t GADeflateSize(const unsigned char* in, size_t insize, int level) {
   return libdeflate_deflate_compress_size(*slot, in, insize);
 }
 
-/* Filter a whole image with one genetic-algorithm genome: genome[y] is the
-   filter type for scanline y. dst must hold h * (linebytes + 1) bytes.
-   With alpha cleaning on, each row is first rewritten in place by
-   filterScanline2, so the caller passes two linebytes-sized scratch rows rather
-   than the routine owning any state. That is what makes it reentrant, and hence
-   what lets the GA score several candidates at once. */
+/* Filters a whole image, where genome has the filter type of each row. dst must have room
+   for h * (linebytes + 1) bytes. With clean, filterScanline2 changes a copy of each row
+   first, for which linebuf and prevlinebuf need linebytes bytes each. Threads can use this
+   at the same time if each has its own buffers. */
 static void applyGenome(unsigned char* dst, const unsigned char* in, const unsigned char* genome,
                         unsigned h, size_t linebytes, size_t bytewidth, int clean,
                         unsigned char* linebuf, unsigned char* prevlinebuf) {
@@ -3971,24 +3930,13 @@ static void applyGenome(unsigned char* dst, const unsigned char* in, const unsig
   }
 }
 
-/* GA fitness: the compressed size of a filtered image. Only the size is wanted,
-   so this uses zlib's size-only entry point; one z_stream per caller keeps it
-   reentrant. */
+/* The fitness for the genetic filter search: the size of a filtered image after a fast
+   deflate, which does not write its output. Each thread needs its own stream. */
 static size_t gaScore(z_stream* stream, const unsigned char* data, size_t size, unsigned variant) {
-  /* The GA only needs to rank candidates, not size them, and this scorer does
-     not have to resemble the final encoder to do that: a zlib level-3 deflate
-     ranks filter vectors as well as a low-iteration zopfli does, and better
-     than one. There is, however, a floor. Scoring the filtered bytes by order-0
-     entropy or by the classic sum-of-absolute-differences -- no LZ matching at
-     all -- collapses the search completely: the GA then finds nothing beyond
-     the plain --allfilters result. What filtering buys is repeated byte
-     patterns for LZ77 to match, which an entropy measure cannot see.
-     Above that floor the match search can be cut hard for free: dropping
-     max_chain from 200 to 32 costs nothing in aggregate (it is smaller on four
-     corpora of six and larger on one) and saves 12-16% of the CPU of these
-     modes. */
-  /* Tunings for the scoring deflate, default first. None dominates: over 18
-     mixed files each of the three wins on some file, so callers may race them. */
+  /* A fast deflate is good enough to rank candidates, even with a max_chain of 32. But it
+     has to search for matches: with the entropy or the sum of absolute differences, the
+     search finds nothing better than the other filter strategies. */
+  /* Which of these ranks best depends on the image, so callers can try them all. */
   static const unsigned short tune[3][4] = {
     {16, 258, 258, 32}, {16, 258, 258, 200}, {8, 64, 64, 8},
   };
@@ -4062,15 +4010,9 @@ static unsigned filter(unsigned char* out, const unsigned char* in, unsigned w, 
     size_t smallest = 0;
     unsigned type = 0, bestType = 0;
 
-    /* Rows of already-committed output a candidate is priced against. Scoring a
-       row on its own asks the wrong question: the row's real cost in the final
-       stream is dominated by how well it matches the rows above it, and every
-       filter choice looks nearly the same in isolation (five candidates
-       typically land within a few bytes of each other). Prefixing the bytes that
-       will actually precede it -- filter type bytes included, so this is the
-       real stream -- prices the cross-row matches instead of just the row.
-       Deflate is causal, so the prefix costs the same for all five candidates
-       and cancels out of the comparison. */
+    /* Compress up to ctxrows of the finished rows above together with each candidate. How
+       well a row compresses mostly depends on how well it matches them, and on its own all
+       filter types are nearly equal. The rows above add the same to all candidates. */
     const size_t ctxrows = settings->ctxrows;
     size_t scratchcap = (ctxrows + 1) * (linebytes + 1);
     unsigned char* scratch = (unsigned char*)lodepng_malloc(scratchcap);
@@ -4091,7 +4033,7 @@ static unsigned filter(unsigned char* out, const unsigned char* in, unsigned w, 
 
     for(y = 0; y != h && !error; ++y) { /*try the 5 filter types*/
       memcpy(rem, &in2[y * linebytes], linebytes * clean);
-      /*The context is the same for all five candidates, so stage it once.*/
+      /*the rows above are the same for all five candidates*/
       size_t ctx = y < ctxrows ? y : ctxrows;
       size_t ctxlen = ctx * (linebytes + 1);
       memcpy(scratch, &out[(y - ctx) * (linebytes + 1)], ctxlen);
@@ -4105,19 +4047,10 @@ static unsigned filter(unsigned char* out, const unsigned char* in, unsigned w, 
         }
 
         {
-          /* Measured twice: libdeflate's size-only probe is FASTER here once
-             its matchfinder tables are size-dispatched (-10.5% on
-             -3 --allfilters, identical output there), but it changes which
-             filter wins on the DEFAULT path and costs +25KB over a 196-file
-             corpus (+0.064%). Ratio wins, so the scorer stays on zlib. */
+          /* libdeflate can do this faster, but then picks filters that compress worse. */
           scratch[ctxlen] = (unsigned char)type;
           memcpy(scratch + ctxlen + 1, attempt[type], linebytes);
-          /* max_chain 550. It used to be 550 + filter_style*100, but
-             filter_style is one of the fields shifted by opt[]'s 8-field
-             struct being fed 7 values per row, so it actually holds the
-             searchext column -- 2000 below mode 6, i.e. a max_chain of 200550,
-             an exhaustive match search per candidate row. Pinning it is both
-             smaller and, where this strategy is chosen, much faster. */
+          /* a max_chain of much more than 550 is far slower and no better */
           deflateTune(&stream, 258, 258, 258, 550);
           stream.next_in = (z_const unsigned char *)scratch;
           stream.avail_in = ctxlen + 1 + linebytes;
@@ -4155,9 +4088,9 @@ static unsigned filter(unsigned char* out, const unsigned char* in, unsigned w, 
 
   } else if(strategy == LFS_INCREMENTAL || strategy == LFS_INCREMENTAL2 || strategy == LFS_INCREMENTAL3) {
     /*Incremental brute force filter chooser.
-     Keep a buffer of each tested scanline and deflate the entire buffer after every filter attempt to see which one deflates best.
-     Now implemented with streaming, which reduces complexity to O(n)
-     This is slow.*/
+     Compresses each row with every filter type as a continuation of the rows before it.
+     The state of the deflate stream is copied for this, so that those are only compressed
+     once.*/
     unsigned char* attempt[5]; /*five filtering attempts, one for each filter type*/
     size_t smallest = 0;
     unsigned type, bestType = 0;
@@ -4373,8 +4306,8 @@ static unsigned filter(unsigned char* out, const unsigned char* in, unsigned w, 
     unsigned char* attempt[5]; /*five filtering attempts, one for each filter type*/
     size_t smallest = 0;
     unsigned type, bestType = 0;
-    /*Generation-counter array: a slot is "seen" iff it holds the current
-    generation id, so no per-attempt 64KB memset or 64K scan is needed.*/
+    /*count holds the number of the last attempt in which a bigram occurred, so it does not
+    have to be cleared for each attempt*/
     uint32_t* count = (uint32_t*)lodepng_malloc(65536 * sizeof(uint32_t));
     uint32_t gen = 0;
     if(!count) error = 83; /*alloc fail*/
@@ -4396,7 +4329,7 @@ static unsigned filter(unsigned char* out, const unsigned char* in, unsigned w, 
         } else {
           filterScanline(attempt[type], &in[y * linebytes], prevline, linebytes, bytewidth, type);
         }
-        if(++gen == 0) { /*generation id wrapped: reset the slots once*/
+        if(++gen == 0) { /*overflow, start again*/
           memset(count, 0, 65536 * sizeof(uint32_t));
           gen = 1;
         }
@@ -4512,25 +4445,21 @@ static unsigned filter(unsigned char* out, const unsigned char* in, unsigned w, 
     unsigned char* population = (unsigned char*)lodepng_malloc(h * population_size);
     size_t* size = (size_t*)lodepng_malloc(population_size * sizeof(size_t));
     unsigned* ranking = (unsigned*)lodepng_malloc(population_size * sizeof(int));
-    /*population slots making up one scoring batch, and their pre-batch sizes*/
+    /*the genomes to score next, and their sizes before that*/
     unsigned* batch = (unsigned*)lodepng_malloc(population_size * sizeof(unsigned));
     size_t* oldsize = (size_t*)lodepng_malloc(population_size * sizeof(size_t));
     if(!population || !size || !ranking || !batch || !oldsize) return 83;
-    unsigned e, i, g, type;
+    unsigned e, i, g;
     unsigned best_size = UINT_MAX;
     unsigned total_size = 0;
     unsigned e_since_best = 0;
 
     const size_t outsize = h * (linebytes + 1);
 
-    /* Scoring one candidate is essentially all of the GA's run time, and the
-       candidates inside a batch are independent of each other, so batches are
-       spread over a pool of workers. A worker owns everything scoring touches --
-       a filtered-image buffer, the two alpha-cleaning rows, and a z_stream --
-       which is what makes concurrent scoring safe. Worker 0 borrows the caller's
-       `out` and the row buffers allocated above, so a single-threaded run
-       allocates nothing extra. zlib's internal state holds a back-pointer to its
-       z_stream, so the vector is sized once and the streams inited in place. */
+    /* Scoring the candidates takes nearly all of the time, so several threads do it. Each
+       worker has its own buffers and stream. Worker 0 uses out and the buffers from above.
+       A z_stream must not be moved after deflateInit2, because zlib keeps a pointer to it,
+       so workers must not be resized. */
     struct GAWorker {
       unsigned char* buf;
       unsigned char* linebuf;
@@ -4539,8 +4468,8 @@ static unsigned filter(unsigned char* out, const unsigned char* in, unsigned w, 
     };
     unsigned nthreads = 1;
 #ifndef NOMULTI
-    /* Offspring are bred one generation at a time, so that count is the ceiling
-       on useful width; the initial population is larger but is evaluated once. */
+    /* More threads than children per generation would only help once, with the initial
+       population. */
     if(strategy == LFS_GENETIC && settings->threads > 1) {
       nthreads = settings->ga.number_of_offspring < 2 ? 2 : settings->ga.number_of_offspring;
       if(nthreads > settings->threads) nthreads = settings->threads;
@@ -4565,7 +4494,7 @@ static unsigned filter(unsigned char* out, const unsigned char* in, unsigned w, 
                 : deflateInit2(&wk.stream, 3, Z_DEFLATED, windowbits(outsize), 8, Z_FILTERED);
       if(err != Z_OK) {
         if(!t) return 83;
-        /*out of memory: carry on with however many workers did come up*/
+        /*out of memory: use the workers that are ready*/
         free(wk.buf); free(wk.linebuf); free(wk.prevlinebuf);
         wk.buf = wk.linebuf = wk.prevlinebuf = 0;
         nthreads = t;
@@ -4573,25 +4502,18 @@ static unsigned filter(unsigned char* out, const unsigned char* in, unsigned w, 
       }
     }
 
-    /* Score the genomes in population slots slot[0..n), leaving each result in
-       size[slot[k]]. The slots in one batch are always distinct, so no two
-       workers write the same destination. */
-    /* Genome -> score memo. The population converges, so crossover between
-       similar parents plus a low mutation rate keeps reproducing genomes that
-       have already been scored: measured 9.3% repeats on a tall photographic
-       image and 49.8% on a short indexed one, where the genome is only h bytes
-       and the reachable space is small. A score is a full deflate of the whole
-       image -- the dominant cost of --genetic and --allfilters-b -- so a hit
-       skips it entirely. Keyed on the genome bytes rather than a hash, so a
-       collision cannot silently change the result, and capped so that tall
-       images (many rows per genome, few repeats) cannot grow it without
-       bound. */
+    /* The scores of earlier genomes. Many genomes come up again, especially for images
+       with few rows, and scoring one means compressing the whole image. The key is the
+       genome itself, as a hash collision would change the result. The size is limited
+       because of tall images, whose genomes are long. */
     std::unordered_map<std::string, unsigned> ga_memo;
     std::mutex ga_memo_mx;
     size_t ga_memo_bytes = 0;
     const size_t ga_memo_budget = 64u << 20;
 
     std::atomic<unsigned> next_job(0);
+    /* Sets size[slot[k]] to the score of genome slot[k] in the population, for all k < n.
+       The slots must be distinct, because several threads write to size. */
     auto run_batch = [&](const unsigned* slot, unsigned n) {
       next_job.store(0);
       auto body = [&](unsigned t) {
@@ -4632,12 +4554,8 @@ static unsigned filter(unsigned char* out, const unsigned char* in, unsigned w, 
 
     size_t popcnt = 0;
     signal(SIGINT, sig_handler);
-    /*evaluate initial population*/
-    /* predefined_filters is the seed population, but only LFS_PREDEFINED and
-       LFS_GENETIC make the caller supply one: LFS_ALL_CHEAP derives all three
-       of its genomes below and overwrites whatever is here, so it is reached
-       with a null pointer (ect --allfilters-c crashed here). Seed randomly
-       when nothing was given so the genetic search still has a population. */
+    /* predefined_filters can be an initial population of h * population_size filter types.
+       LFS_ALL_CHEAP replaces it below. */
     if(settings->predefined_filters) {
       memcpy(population, settings->predefined_filters, h * population_size);
     } else if(strategy == LFS_GENETIC) {
@@ -4647,13 +4565,11 @@ static unsigned filter(unsigned char* out, const unsigned char* in, unsigned w, 
     }
     /* for very small images, try every combination instead of genetic algorithm */
     if(strategy == LFS_GENETIC && h * flog2(5) < flog2(population_size * settings->ga.number_of_stagnations)) {
-      /*The enumeration counter/candidate lives in population[h..2h), the best
-      genome found so far in population[0..h) (materialized by the final choice
-      below through ranking[0] = 0).*/
+      /*population[h..2h) is the current combination, population[0..h) the best one so far.
+      With ranking[0] = 0, that is the final choice below.*/
       for(i = 0; i < h; ++i) population[h + i] = 0;
       i = 0;
       while(i + 1 > 0 && signaled.load() <= 0) {
-        /*apply the candidate's per-row filters to out, like the GA evaluation*/
         applyGenome(out, in, &population[h], h, linebytes, bytewidth, clean, linebuf, prevlinebuf);
         size[0] = GADeflateSize(out, outsize, 3);
         if(size[0] < best_size) {
@@ -4670,10 +4586,8 @@ static unsigned filter(unsigned char* out, const unsigned char* in, unsigned w, 
       signaled.store(1);
     }
 
-    /* Evaluate the initial population. LFS_ALL_CHEAP derives each genome by
-       recursing into filter(), which is not reentrant, so it stays serial. The
-       GA's genomes all come from predefined_filters and are known up front, so
-       they go through the batch scorer. */
+    /* Evaluate the initial population. LFS_ALL_CHEAP gets its genomes from other
+       strategies. This changes settings, so it is not done in parallel. */
     if(strategy == LFS_ALL_CHEAP) {
       for(g = 0; g <= last && signaled.load() <= 0; ++g) {
         settings->filter_strategy = (LodePNGFilterStrategy)(g + 11);
@@ -4719,14 +4633,10 @@ static unsigned filter(unsigned char* out, const unsigned char* in, unsigned w, 
         }
       } else ++e_since_best;
       /*generate offspring*/
-      /* Breeding stays strictly sequential: it draws from the RNG in a fixed
-         order, and a child bred early in a generation can be selected as a
-         parent later in the same generation. Scoring does not have to be, and it
-         is where all the time goes -- every genome of the generation is settled
-         before any of them is compressed -- so the whole generation is scored in
-         one batch. The one behavioural change is that tournament selection now
-         weighs individuals by the sizes they had at the start of the generation
-         instead of seeing each child's size the moment it is produced. */
+      /* The children are made one after another, because a child can be a parent of the
+         next ones, and the sequence of random numbers must stay the same. All of them are
+         scored together afterwards, so the selection uses the sizes from the start of the
+         generation, even for a genome that a child has already replaced. */
       for(c = 0; c < nchild; ++c) {
         /*tournament selection*/
         /*parent 1*/
@@ -5001,19 +4911,16 @@ static unsigned lodepng_encode(unsigned char** out, size_t* outsize,
       if(state->error) goto cleanup;
 
       if(palset.dedup) {
-        unsigned crc = crc32(0, info.color.palette, info.color.palettesize);
-        /* error is set to 96 if this palette order was already tried */
-        /* color_tree_inc takes unsigned char per channel: the masked-but-not-
-           shifted forms all truncated to 0, so the key was only the low 8 bits
-           of the CRC and ~1 in 256 distinct palette orders collided and was
-           silently skipped as a duplicate. */
+        unsigned crc = crc32(0, info.color.palette, info.color.palettesize * 4);
+        /* Error 96 if this palette was already tried. The CRC has to be split, because
+           color_tree_inc takes one byte for each channel. */
         if(color_tree_inc((ColorTree*)palset.dedup, crc & 0xFF, (crc >> 8) & 0xFF, (crc >> 16) & 0xFF, (crc >> 24) & 0xFF)) {
           state->error = 96; goto cleanup;
         }
       }
     }
-    lodepng_color_mode_init(&state->out_mode);
-    lodepng_color_mode_copy(&state->out_mode, &info.color);
+    state->error = lodepng_color_mode_copy(&state->out_mode, &info.color);
+    if(state->error) goto cleanup;
   }
   if(!lodepng_color_mode_equal(&state->info_raw, &info.color)) {
     unsigned char* converted;
@@ -5343,8 +5250,7 @@ unsigned decode(unsigned char** out, size_t& buffersize, unsigned& w, unsigned& 
     buffersize = lodepng_get_raw_size(w, h, &state.info_raw);
   }
   else if(*out) {
-    /* Callers own *out on success; on error it must not survive, and leaving
-       the freed pointer in place had three callers freeing it a second time. */
+    /* Some callers free *out after an error as well. */
     free(*out);
     *out = 0;
   }
@@ -5371,7 +5277,7 @@ unsigned decode(unsigned char** out, size_t& buffersize, unsigned& w, unsigned& 
   }
   else if(*out) {
     free(*out);
-    *out = 0; /*as above: callers free on error too*/
+    *out = 0; /*some callers free it after an error as well*/
   }
   return error;
 }
