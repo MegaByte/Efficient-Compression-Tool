@@ -21,11 +21,6 @@
 #else
 #include <unistd.h>
 #endif
-#ifdef _MSC_VER
-#include <sys/utime.h>
-#else
-#include <utime.h>
-#endif
 #ifdef __APPLE__
 #include <copyfile.h>
 #endif
@@ -81,12 +76,22 @@ time_t get_file_time(const char* Infile) {
     return stats.st_mtime;
 }
 
-void set_file_time(const char* Infile, time_t otime) {
-    struct utimbuf oldtime;
-    oldtime.actime = time(0);
-    oldtime.modtime = otime;
-    if (utime(Infile, &oldtime)) {
-        fprintf(stderr, "%s: Could not set time\n", Infile);
+FileTime RememberFileTime(const char* path) {
+    std::error_code ec;
+    const FileTime time = std::filesystem::last_write_time(path, ec);
+    if (ec) {
+        fprintf(stderr, "%s: Could not get time\n", path);
+        return FileTime::min();
+    }
+    return time;
+}
+
+void RestoreFileTime(const char* path, FileTime time) {
+    if (time == FileTime::min()) {return;}
+    std::error_code ec;
+    std::filesystem::last_write_time(path, time, ec);
+    if (ec) {
+        fprintf(stderr, "%s: Could not set time\n", path);
     }
 }
 

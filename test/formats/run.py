@@ -363,11 +363,14 @@ def test_attributes_and_links(d):
     for name, data in files.items():
         path = write(d, name, data)
         os.chmod(path, 0o600)
+        modified = 1600000000123456000
+        os.utime(path, ns=(modified, modified))
         os.symlink(name, os.path.join(d, "link-" + name))
         ect(d, "-keep", *{"a.gz": ["-gzip"], "a.zip": ["-zip"]}.get(name, []), "link-" + name)
         assert os.path.islink(os.path.join(d, "link-" + name)), name
         assert len(read(path)) < len(data), "%s: target not updated" % name
         assert stat.S_IMODE(os.stat(path).st_mode) == 0o600, "%s: permissions changed" % name
+        assert os.stat(path).st_mtime_ns == modified, "%s: time changed" % name
 
 
 def test_full_disk(d):

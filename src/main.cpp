@@ -291,7 +291,7 @@ unsigned fileHandler(const char * Infile, const ECTOptions& Options, int interna
         fprintf(stderr, "%s: File too big\n", Infile);
         return 1;
     }
-    const time_t t = Options.keep ? get_file_time(Infile) : 0;
+    const FileTime time = Options.keep ? RememberFileTime(Infile) : FileTime::min();
 
     unsigned error = 0;
     std::string result = Infile;
@@ -310,9 +310,7 @@ unsigned fileHandler(const char * Infile, const ECTOptions& Options, int interna
         bytes.fetch_add(size);
         savings.fetch_add(size - filesize(result.c_str()));
     }
-    if (Options.keep) {
-        set_file_time(result.c_str(), t);
-    }
+    RestoreFileTime(result.c_str(), time);
     return error;
 }
 
@@ -414,12 +412,10 @@ static unsigned zipHandler(const std::vector<std::string>& args, const ECTOption
     for (const ZipInput& input : inputs) {
         if (input.name.back() != '/') {before += std::max(0ll, filesize(input.path.c_str()));}
     }
-    const time_t t = existing && Options.keep ? get_file_time(archive.c_str()) : -1;
+    const FileTime time = existing && Options.keep ? RememberFileTime(archive.c_str()) : FileTime::min();
     size_t entries = 0;
     error |= OptimizeZip(archive.c_str(), !existing, inputs, Options, &entries);
-    if (t >= 0) {
-        set_file_time(archive.c_str(), t);
-    }
+    RestoreFileTime(archive.c_str(), time);
     const long long after = filesize(archive.c_str());
     if (after >= 0) {
         processedfiles.fetch_add(entries);
