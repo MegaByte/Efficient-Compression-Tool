@@ -40,16 +40,14 @@
 
 #include "apng.h"
 
+#include <algorithm>
 #include <cstdio>
 #include <cstring>
 #include <cstdlib>
 #include <string>
-#ifndef NOMULTI
-#include <atomic>
-#include <thread>
-#endif
 
 #include "main.h"
+#include "parallel.h"
 #include "support.h"
 #include "lodepng/lodepng_util.h"
 #include "libdeflate/libdeflate.h"
@@ -1073,7 +1071,7 @@ unsigned SelectionDeflate(unsigned char** out, size_t* outsize, const unsigned c
 }
 
 bool ChooseColorMode(const std::vector<OutFrame>& frames, const std::vector<unsigned char>& still,
-                     unsigned still_w, unsigned still_h, unsigned pb, const APNGOptions& opt,
+                     unsigned still_w, unsigned still_h, unsigned pb, const ECTOptions& opt,
                      LodePNGColorMode* mode) {
   std::vector<unsigned char> atlas;
   unsigned aw = 0, ah = 0;
@@ -1184,43 +1182,27 @@ bool ChooseColorMode(const std::vector<OutFrame>& frames, const std::vector<unsi
 // Encoding
 // ---------------------------------------------------------------------------
 
-ECTFrameParams FrameParams(const APNGOptions& opt, unsigned threads, unsigned clean_alpha) {
-  ECTFrameParams p;
-  p.Mode = opt.Mode;
-  p.multithreading = opt.multithreading;
-  p.quiet = opt.quiet;
-  p.iterations = opt.iterations;
-  p.stagnations = opt.stagnations;
-  p.ultra = opt.ultra;
-  p.threads = threads;
-  p.extreme = opt.extreme;
-  p.clean_alpha = clean_alpha;
-  p.srgb_substitution = !opt.strict;
-  p.keep_srgb_hints = opt.strict || opt.srgb_compat;
-  return p;
-}
-
 /* The filter strategies tried per frame, mirroring the still-PNG ladder. Each
    frame is its own zlib stream, so each picks its own filters. LFS_PREDEFINED
    only appears under --reuse, which is also what keeps the frame layout: a
    re-derived frame has no filters on disk to reuse. */
-void FilterLadder(const APNGOptions& opt, std::vector<int>* out) {
+void FilterLadder(const ECTOptions& opt, std::vector<int>* out) {
   out->clear();
-  if (opt.reuse) { out->push_back(LFS_PREDEFINED); return; }
-  if (opt.allfilters) {
+  if (opt.Reuse) { out->push_back(LFS_PREDEFINED); return; }
+  if (opt.Allfilters) {
     static const int all[] = {LFS_ZERO, LFS_BRUTE_FORCE, LFS_SUB, LFS_UP, LFS_AVG, LFS_PAETH,
                               LFS_ENTROPY, LFS_DISTINCT_BIGRAMS, LFS_INCREMENTAL, LFS_INCREMENTAL2,
                               LFS_INCREMENTAL3};
     out->assign(all, all + sizeof(all) / sizeof(all[0]));
-    if (opt.allfiltersbrute) {
+    if (opt.Allfiltersbrute) {
       out->push_back(LFS_DISTINCT_BYTES);
       out->push_back(LFS_MINSUM);
     }
-    if (opt.allfiltersbrute || opt.genetic) out->push_back(LFS_GENETIC);
+    if (opt.Allfiltersbrute || opt.Genetic) out->push_back(LFS_GENETIC);
     return;
   }
-  if (opt.genetic) { out->push_back(LFS_GENETIC); return; }
-  if (opt.allfilterscheap) { out->push_back(LFS_ALL_CHEAP); return; }
+  if (opt.Genetic) { out->push_back(LFS_GENETIC); return; }
+  if (opt.Allfilterscheap) { out->push_back(LFS_ALL_CHEAP); return; }
   unsigned mode = opt.Mode % 10000;
   if (mode >= 7) {
     /* Brute force scores each row's filter by compressing that row, which on
@@ -1253,7 +1235,7 @@ void FilterLadder(const APNGOptions& opt, std::vector<int>* out) {
    else, so that buffer has to exist even though ALL_CHEAP overwrites it. */
 unsigned EncodeBest(const unsigned char* raw, size_t rawsize, unsigned w, unsigned h,
                     const LodePNGColorMode* raw_mode, const LodePNGColorMode* png_mode,
-                    const ECTFrameParams& p, const std::vector<int>& ladder,
+                    const ECTOptions& opt, unsigned threads, bool clean_alpha, const std::vector<int>& ladder,
                     std::vector<unsigned char>* best, const unsigned char* disk_filters = 0) {
   unsigned firsterror = 0;
   std::vector<unsigned char> cur, population;
@@ -1266,7 +1248,7 @@ unsigned EncodeBest(const unsigned char* raw, size_t rawsize, unsigned w, unsign
       if (ladder[k] == LFS_GENETIC) lodepng::randomFilter(&population[0], (unsigned)n);
       predefined = &population[0];
     }
-    unsigned error = ECTEncodeAPNGFrame(raw, rawsize, w, h, raw_mode, png_mode, p, ladder[k], predefined, &cur);
+    unsigned error = ECTEncodeAPNGFrame(raw, rawsize, w, h, raw_mode, png_mode, opt, threads, clean_alpha, ladder[k], predefined, &cur);
     if (error) {
       if (!firsterror) firsterror = error;
       continue;
@@ -1297,76 +1279,37 @@ void SplitFramePNG(const std::vector<unsigned char>& png, std::vector<unsigned c
   }
 }
 
-/* Encodes a batch of images concurrently. Item `i` is frames[i] unless it is
-   past the end, in which case it is the hidden default image. */
-bool EncodeAll(std::vector<OutFrame>& frames, const std::vector<unsigned char>& still,
+/* The options for encoding n images at once. If they fill the pool already, the
+   search for each of them stays single threaded. */
+ECTOptions FrameOptions(const ECTOptions& opt, size_t n, unsigned* threads, unsigned* pool) {
+  ECTOptions o = opt;
+  *pool = *threads < n ? *threads : (unsigned)n;
+  if (*pool > 1) {
+    o.DeflateMultithreading = 0;
+    *threads = 1;
+  }
+  return o;
+}
+
+/* Encodes the frames, and after them the hidden default image if there is one. */
+bool EncodeAll(const std::vector<OutFrame>& frames, const std::vector<unsigned char>& still,
                unsigned still_w, unsigned still_h, const LodePNGColorMode* raw_mode,
-               const LodePNGColorMode* png_mode, const APNGOptions& opt, unsigned threads,
-               unsigned clean_alpha, std::vector<std::vector<unsigned char> >* pngs) {
+               const LodePNGColorMode* png_mode, const ECTOptions& opt, unsigned threads,
+               bool clean_alpha, std::vector<std::vector<unsigned char> >* pngs) {
   std::vector<int> ladder;
   FilterLadder(opt, &ladder);
   const size_t n = frames.size() + (still.empty() ? 0 : 1);
   pngs->assign(n, std::vector<unsigned char>());
   std::vector<unsigned> errors(n, 0);
-  unsigned pool = threads < n ? threads : (unsigned)n;
-  if (!pool) pool = 1;
-
-  /* Frames already fill the pool, so the per-frame genetic search and
-     --mt-deflate stay single threaded, as in ZopflipngBatch. */
-  ECTFrameParams p = FrameParams(opt, pool > 1 ? 1 : threads, clean_alpha);
-  if (pool > 1) p.multithreading = 0;
-
-  struct Work {
-    void Run(size_t k) {
-      if (k < frames->size()) {
-        OutFrame& f = (*frames)[k];
-        (*errors)[k] = EncodeBest(&f.pixels[0], f.pixels.size(), f.w, f.h, raw_mode, png_mode,
-                                  *p, *ladder, &(*pngs)[k]);
-      } else {
-        (*errors)[k] = EncodeBest(&(*still)[0], still->size(), still_w, still_h, raw_mode, png_mode,
-                                  *p, *ladder, &(*pngs)[k]);
-      }
-    }
-    std::vector<OutFrame>* frames;
-    const std::vector<unsigned char>* still;
-    unsigned still_w, still_h;
-    const LodePNGColorMode *raw_mode, *png_mode;
-    const ECTFrameParams* p;
-    const std::vector<int>* ladder;
-    std::vector<std::vector<unsigned char> >* pngs;
-    std::vector<unsigned>* errors;
-  } work;
-  work.frames = &frames;
-  work.still = &still;
-  work.still_w = still_w;
-  work.still_h = still_h;
-  work.raw_mode = raw_mode;
-  work.png_mode = png_mode;
-  work.p = &p;
-  work.ladder = &ladder;
-  work.pngs = pngs;
-  work.errors = &errors;
-
-#ifndef NOMULTI
-  if (pool > 1) {
-    std::atomic<size_t> next(0);
-    auto worker = [&]() {
-      for (;;) {
-        size_t k = next.fetch_add(1);
-        if (k >= n) break;
-        work.Run(k);
-      }
-    };
-    std::vector<std::thread> tp;
-    for (unsigned t = 0; t < pool; t++) tp.emplace_back(worker);
-    for (size_t t = 0; t < tp.size(); t++) tp[t].join();
-  } else
-#endif
-  {
-    for (size_t k = 0; k < n; k++) work.Run(k);
-  }
-  for (size_t k = 0; k < n; k++) if (errors[k]) return false;
-  return true;
+  unsigned pool;
+  const ECTOptions o = FrameOptions(opt, n, &threads, &pool);
+  RunJobs(n, pool, [&](size_t k) {
+    const bool frame = k < frames.size();
+    const std::vector<unsigned char>& pixels = frame ? frames[k].pixels : still;
+    errors[k] = EncodeBest(&pixels[0], pixels.size(), frame ? frames[k].w : still_w, frame ? frames[k].h : still_h,
+                           raw_mode, png_mode, o, threads, clean_alpha, ladder, &(*pngs)[k]);
+  });
+  return std::all_of(errors.begin(), errors.end(), [](unsigned e) {return !e;});
 }
 
 // ---------------------------------------------------------------------------
@@ -1489,7 +1432,7 @@ bool FrameRoundTrips(const std::vector<unsigned char>& png, unsigned w, unsigned
    the diff path will not touch: 16-bit frames, partial-alpha OVER blends, and
    anything that failed verification. Each frame is decoded again and compared
    before it is used; *mismatch reports one that did not survive that. */
-bool BuildConservative(const Animation& a, const APNGOptions& opt, unsigned threads,
+bool BuildConservative(const Animation& a, const ECTOptions& opt, unsigned threads,
                        std::vector<unsigned char>* result, bool* mismatch) {
   std::vector<int> ladder;
   FilterLadder(opt, &ladder);
@@ -1500,12 +1443,9 @@ bool BuildConservative(const Animation& a, const APNGOptions& opt, unsigned thre
   std::vector<LodePNGColorMode> modes(n);
   for (size_t k = 0; k < n; k++) lodepng_color_mode_init(&modes[k]);
 
-  unsigned pool = threads < n ? threads : (unsigned)n;
-  if (!pool) pool = 1;
-  ECTFrameParams p = FrameParams(opt, pool > 1 ? 1 : threads, 0);
-  if (pool > 1) p.multithreading = 0;
-
-  auto run = [&](size_t k) {
+  unsigned pool;
+  const ECTOptions o = FrameOptions(opt, n, &threads, &pool);
+  RunJobs(n, pool, [&](size_t k) {
     unsigned w = k < a.frames.size() ? a.frames[k].w : a.w;
     unsigned h = k < a.frames.size() ? a.frames[k].h : a.h;
     const std::vector<unsigned char>& zdata = k < a.frames.size() ? a.frames[k].zdata : a.still;
@@ -1521,30 +1461,12 @@ bool BuildConservative(const Animation& a, const APNGOptions& opt, unsigned thre
       if (lodepng::getFilterTypes(disk_filters, png) || disk_filters.size() != h) error = 1;
     }
     if (!error) {
-      error = EncodeBest(&raw[0], raw.size(), w, h, &modes[k], &modes[k], p, ladder, &pngs[k],
+      error = EncodeBest(&raw[0], raw.size(), w, h, &modes[k], &modes[k], o, threads, false, ladder, &pngs[k],
                          disk_filters.empty() ? 0 : &disk_filters[0]);
       if (!error && !FrameRoundTrips(pngs[k], w, h, raw)) error = bad[k] = 1;
     }
     errors[k] = error;
-  };
-#ifndef NOMULTI
-  if (pool > 1) {
-    std::atomic<size_t> next(0);
-    auto worker = [&]() {
-      for (;;) {
-        size_t k = next.fetch_add(1);
-        if (k >= n) break;
-        run(k);
-      }
-    };
-    std::vector<std::thread> tp;
-    for (unsigned t = 0; t < pool; t++) tp.emplace_back(worker);
-    for (size_t t = 0; t < tp.size(); t++) tp[t].join();
-  } else
-#endif
-  {
-    for (size_t k = 0; k < n; k++) run(k);
-  }
+  });
 
   bool ok = true;
   for (size_t k = 0; k < n; k++) {
@@ -1602,7 +1524,7 @@ bool ECTIsAnimatedPNG(const char* Infile) {
   return anim;
 }
 
-int OptimizeAPNG(const char* Infile, const APNGOptions& opt) {
+int OptimizeAPNG(const char* Infile, const ECTOptions& opt, unsigned threads) {
   std::vector<unsigned char> origpng;
   if (lodepng::load_file(origpng, Infile)) return ECT_APNG_ERROR;
 
@@ -1610,13 +1532,12 @@ int OptimizeAPNG(const char* Infile, const APNGOptions& opt) {
   if (!ParseAPNG(origpng, &a)) return ECT_APNG_NOT_APNG;
 
   const size_t pixels = (size_t)a.w * a.h;
-  const bool zero_hidden = !opt.strict;
-  const unsigned threads = opt.threads ? opt.threads : 1;
+  const bool zero_hidden = !opt.Strict;
 
   /* The chunks that come across untouched are still worth recompressing, and
      they do not depend on anything the frame work decides, so this runs once
      for whichever build path ends up producing the file. */
-  if (!opt.strip) ECTRecompressChunks(a.anc, FrameParams(opt, threads, 0));
+  if (!opt.strip) ECTRecompressChunks(a.anc, opt);
 
   /* Re-derive the frames from what the animation displays. Everything below is
      checked against the original. A partial-alpha OVER blend cannot be
@@ -1624,7 +1545,7 @@ int OptimizeAPNG(const char* Infile, const APNGOptions& opt) {
      for the frames to be kept as they are, which rules the whole path out. */
   std::vector<unsigned char> after_last;
   std::vector<OutFrame> frames;
-  bool diffable = !opt.reuse && DeriveFrames(a, zero_hidden, &frames, &after_last);
+  bool diffable = !opt.Reuse && DeriveFrames(a, zero_hidden, &frames, &after_last);
 
   std::vector<unsigned char> still_rgba;
   if (diffable && !a.default_in_anim) {
@@ -1675,7 +1596,7 @@ int OptimizeAPNG(const char* Infile, const APNGOptions& opt) {
                 SameAnimation(a, none, b, none, zero_hidden, vpb, &b_after_last);
     if (good) good = SameAnimation(a, after_last, b, b_after_last, zero_hidden, vpb);
     if (!good) {
-      if (!opt.quiet) {
+      if (opt.SavingsCounter) {
         fprintf(stderr, "%s: APNG frame rewrite did not verify, keeping the original frame layout\n", Infile);
       }
       have_result = false;

@@ -1,4 +1,3 @@
-#include <cstdlib>
 // Copyright 2013 Google Inc. All Rights Reserved.
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
@@ -20,40 +19,54 @@
 
 /*Modified by Felix Hanau*/
 
+#include <algorithm>
+#include <cstdlib>
+#include <cstdint>
 #include <cstdio>
-#include <cassert>
 #include <cmath>
 #include <limits.h>
 #include <set>
 #include <unordered_set>
 #include <vector>
 #include <string>
-#ifndef NOMULTI
-#include <atomic>
-#include <thread>
-#endif
 
 #include "lodepng/lodepng_util.h"
 #include "zopfli/deflate.h"
 #include "main.h"
 #include "apng.h"
 #include "lodepng/lodepng.h"
+#include "parallel.h"
 #include "support.h"
 #include "zlib/zlib.h"
 #include "libdeflate/libdeflate.h"
 
+/* What one encode of an image needs to know. */
 struct ZopfliPNGOptions {
-  ZopfliPNGOptions();
+  explicit ZopfliPNGOptions(const ECTOptions& o)
+  : Mode(o.Mode)
+  , lossy_transparent(!o.Strict)
+  , strip(o.strip)
+  , keep_color(false)
+  , srgb_substitution(!o.Strict)
+  , keep_srgb_hints(o.Strict || o.SRGBCompat)
+  , multithreading(o.DeflateMultithreading)
+  , quiet(!o.SavingsCounter)
+  , iterations(o.Iterations)
+  , stagnations(o.Stagnations)
+  , ultra(o.Ultra)
+  , threads(1)
+  , extreme(o.Extreme)
+  , palette_trials(o.palette_sort)
+  , ga_scorer_variant(0)
+  {
+  }
 
   unsigned Mode;
 
   // Allow altering hidden colors of fully transparent pixels
   bool lossy_transparent;
 
-  // Convert 16-bit per channel images to 8-bit per channel
-  bool lossy_8bit;
-
-  // remove PNG chunks
+  // Remove PNG chunks
   bool strip;
 
   // Keep the exact color mode (type, depth, palette order) and interlacing of
@@ -61,19 +74,18 @@ struct ZopfliPNGOptions {
   bool keep_color;
 
   // Replace an embedded ICC profile with the sRGB chunk when the profile is
-  // sRGB. Colour is preserved exactly; the profile's own text is not, so this
-  // is off under --strict.
+  // sRGB. This keeps the colors but not the text in the profile.
   bool srgb_substitution;
 
-  // Keep the gAMA and cHRM chunks that an sRGB chunk makes redundant.
+  // Keep the gAMA and cHRM chunks that an sRGB chunk makes redundant
   bool keep_srgb_hints;
 
-  //Use per block multithreading
+  // Threads for the blocks of one deflate stream
   unsigned multithreading;
 
   unsigned quiet;
 
-  // Absolute maximum number of iterations
+  // Maximum number of iterations
   unsigned iterations;
 
   // Number of iterations without improvement
@@ -82,31 +94,19 @@ struct ZopfliPNGOptions {
   // Ultra level
   unsigned ultra;
 
-  // Thread budget for the genetic filter search. Set by the caller, which owns
-  // the machine-wide split across --mt-file and the --allfilters trial batch.
+  // Threads for the genetic filter search and for trying several parses
   unsigned threads;
 
-  // How many differently-seeded parses to race for each deflate. 0/1 is the
-  // ordinary single attempt.
+  // Number of differently seeded parses to try for each deflate stream. 0 and 1
+  // are the ordinary single attempt.
   unsigned extreme;
 
-  // Which tuning the genetic filter finder's scoring deflate uses.
+  // Number of palette orders to try, 0 for the default
+  unsigned palette_trials;
+
+  // Tuning of the deflate that scores the genetic filter search
   unsigned ga_scorer_variant;
 };
-
-ZopfliPNGOptions::ZopfliPNGOptions()
-: lossy_transparent(true)
-, lossy_8bit(false)
-, strip(false)
-, keep_color(false)
-, srgb_substitution(false)
-, keep_srgb_hints(false)
-, threads(1)
-, extreme(0)
-, ga_scorer_variant(0)
-{
-}
-
 
 // Deflate compressor passed as function pointer to LodePNG to have it use Zopfli
 // as its compression backend.
@@ -115,22 +115,17 @@ static unsigned CustomPNGDeflate(unsigned char** out, size_t* outsize, const uns
   ZopfliOptions options;
   ZopfliInitOptions(&options, png_options->Mode, png_options->multithreading, 1, png_options->iterations, png_options->stagnations, png_options->ultra);
 
-#ifndef NOMULTI
   /* Extreme mode: the optimal parser is a heuristic search with randomized
      restarts, and its result is chaotically sensitive to where those restarts
      land -- differently seeded runs of the SAME settings differ by up to 0.57%
      on large photographic images. There is no way to know in advance which seed
      wins, so race several and keep the smallest. Every candidate is a complete,
      valid encoding of the same data, so this cannot be lossy and cannot be
-     worse than one attempt; the seeds are fixed, so it stays deterministic.
-     The runs are independent, which is what makes the wall-clock cost far below
-     the CPU cost on an idle machine. */
+     worse than one attempt; the seeds are fixed, so it stays deterministic. */
   if (png_options->extreme > 1) {
     unsigned n = png_options->extreme;
     std::vector<unsigned char*> outs(n, 0);
     std::vector<size_t> sizes(n, 0);
-    std::vector<std::thread> pool;
-    pool.reserve(n - 1);
     /* Two independent things perturb where the search lands, and they are
        worth different amounts: the randomized-restart seed, and skipdynamic,
        the size under which a block is parsed against a fixed tree instead of
@@ -171,7 +166,7 @@ static unsigned CustomPNGDeflate(unsigned char** out, size_t* outsize, const uns
       {5,   0, 5,   0, 4, 0.0f},
     };
     const unsigned nvar = (unsigned)(sizeof(variants) / sizeof(variants[0]));
-    auto body = [&](unsigned k) {
+    auto body = [&](size_t k) {
       ZopfliOptions o = options;
       const Variant& v = variants[k % nvar];
       o.seed = v.seed + (k / nvar) * 977u;
@@ -184,9 +179,7 @@ static unsigned CustomPNGDeflate(unsigned char** out, size_t* outsize, const uns
       unsigned char bp2 = 0;
       ZopfliDeflate(&o, 1, in, insize, &bp2, &outs[k], &sizes[k]);
     };
-    for (unsigned k = 1; k < n; k++) pool.emplace_back(body, k);
-    body(0);
-    for (size_t k = 0; k < pool.size(); k++) pool[k].join();
+    RunJobs(n, png_options->threads, body);
     unsigned best = 0;
     for (unsigned k = 1; k < n; k++) {
       if (outs[k] && (!outs[best] || sizes[k] < sizes[best])) best = k;
@@ -198,7 +191,6 @@ static unsigned CustomPNGDeflate(unsigned char** out, size_t* outsize, const uns
     *outsize = sizes[best];
     return 0;
   }
-#endif
 
   unsigned char bp = 0;
   ZopfliDeflate(&options, 1, in, insize, &bp, out, outsize);
@@ -557,30 +549,23 @@ void ECTPaletteTrial(unsigned i, int k[4]) {
    once for the whole animation. Everything below it is the still-PNG path. */
 unsigned ECTEncodeAPNGFrame(const unsigned char* raw, size_t rawsize, unsigned w, unsigned h,
                             const LodePNGColorMode* raw_mode, const LodePNGColorMode* png_mode,
-                            const ECTFrameParams& p, int filter,
+                            const ECTOptions& Options, unsigned threads, bool clean_alpha, int filter,
                             const unsigned char* predefined_filters,
                             std::vector<unsigned char>* out) {
-  ZopfliPNGOptions png_options;
-  png_options.Mode = p.Mode;
-  png_options.multithreading = p.multithreading;
-  png_options.quiet = p.quiet;
-  png_options.iterations = p.iterations;
-  png_options.stagnations = p.stagnations;
-  png_options.ultra = p.ultra;
-  png_options.threads = p.threads;
-  png_options.extreme = p.extreme;
+  ZopfliPNGOptions png_options(Options);
+  png_options.threads = threads;
 
   lodepng::State state;
   state.encoder.zlibsettings.custom_deflate = CustomPNGDeflate;
   state.encoder.zlibsettings.custom_context = &png_options;
-  state.encoder.clean_alpha = p.clean_alpha;
-  state.encoder.quiet = p.quiet;
-  state.encoder.threads = p.threads;
+  state.encoder.clean_alpha = clean_alpha;
+  state.encoder.quiet = png_options.quiet;
+  state.encoder.threads = threads;
   state.encoder.ga.number_of_generations = UINT_MAX;
-  if (p.stagnations > 0) state.encoder.ga.number_of_stagnations = p.stagnations;
+  if (Options.Stagnations > 0) state.encoder.ga.number_of_stagnations = Options.Stagnations;
 
   ZopfliOptions dummyoptions;
-  ZopfliInitOptions(&dummyoptions, p.Mode, 0, 0, p.iterations, p.stagnations, p.ultra);
+  ZopfliInitOptions(&dummyoptions, Options.Mode, 0, 0, Options.Iterations, Options.Stagnations, Options.Ultra);
   /* Priced against 2 rows of committed output only where that pays. Scoring by
      deflate (brute force, strategy 5) is the expensive filter path; since the
      optipng level-3 change it is what the default path runs at every mode from
@@ -592,13 +577,13 @@ unsigned ECTEncodeAPNGFrame(const unsigned char* raw, size_t rawsize, unsigned w
      APNG's raced -7 trial keeps its context below.) */
   /* The APNG ladder races brute force from -7, where its context is as free
      as in the --allfilters batch. */
-  state.encoder.ctxrows = (p.Mode % 10000) >= 7 ? 2 : 0;
+  state.encoder.ctxrows = (Options.Mode % 10000) >= 7 ? 2 : 0;
   state.encoder.filter_style = dummyoptions.filter_style;
   state.encoder.text_compression = 0;
   state.encoder.filter_strategy = (LodePNGFilterStrategy)filter;
   state.encoder.predefined_filters = predefined_filters;
   state.encoder.auto_convert = 0;
-  state.div = p.Mode == 2 ? 6 : p.Mode < 8 ? 3 : 2;
+  state.div = Options.Mode == 2 ? 6 : Options.Mode < 8 ? 3 : 2;
   lodepng_color_mode_copy(&state.info_raw, raw_mode);
   lodepng_color_mode_copy(&state.info_png.color, png_mode);
 
@@ -616,7 +601,8 @@ unsigned ECTEncodeAPNGFrame(const unsigned char* raw, size_t rawsize, unsigned w
 // Returns 0 if ok, other value for error
 
 static unsigned TryOptimize(unsigned char* image, size_t imagesize, unsigned w, unsigned h, bool bit16, const lodepng::State& inputstate,
-                            const ZopfliPNGOptions* png_options, std::vector<unsigned char>* out, int best_filter, std::vector<unsigned char> filters, unsigned palette_filter) {
+                            const ZopfliPNGOptions* png_options, std::vector<unsigned char>* out, int best_filter, const std::vector<unsigned char>& filters) {
+  const unsigned palette_filter = png_options->palette_trials;
   lodepng::State state;
   state.encoder.zlibsettings.custom_deflate = CustomPNGDeflate;
   state.encoder.zlibsettings.custom_context = png_options;
@@ -873,14 +859,7 @@ static void ZopfliZlib(const ZopfliPNGOptions* png_options, const unsigned char*
    decide whether it is worth recompressing. */
 static const size_t kMaxChunkInflate = 64u << 20;
 
-/* Reused per thread: --allfilters runs trials concurrently and each may
-   recompress ancillary chunks. */
-static struct libdeflate_compressor* GetLd12Compressor() {
-  static thread_local struct libdeflate_compressor* c = nullptr;
-  if (!c) c = libdeflate_alloc_compressor(12);
-  return c;
-}
-
+/* Reused per thread, because files can be processed concurrently. */
 static struct libdeflate_decompressor* GetChunkDecompressor() {
   static thread_local struct libdeflate_decompressor* d = nullptr;
   if (!d) {
@@ -939,80 +918,6 @@ static void BuildChunk(std::vector<unsigned char>& chunk, const char* type, cons
   chunk.push_back((c >> 16) & 255);
   chunk.push_back((c >> 8) & 255);
   chunk.push_back(c & 255);
-}
-
-/* Final-stream race, OFF by default: ECT_LDMAX=4 races libdeflate-12 against
-   the winning candidate's IDAT at modes 2..ECT_LDMAX, keeping the smaller.
-   Worth 0.37-0.40% there -- but roughly doubling those modes' time, because
-   the cost IS the level-12 compression: at the default modes there is about
-   one encode per image, so the old per-trial placement was never the expense,
-   and the fast modes stay fast by defaulting this off. This single choke point
-   replaces the RaceLibdeflateLow that used to run inside the deflate callback;
-   it needs no plumbing and races the --allfilters winner too. At -5 and up
-   zopfli wins outright (measured: libdeflate never beats it below level 10).
-   Interlaced files are left alone, and any parse or inflate surprise leaves
-   the input untouched. */
-static void RaceFinalIDAT(std::vector<unsigned char>& png, unsigned Mode) {
-  unsigned m = Mode % 10000;
-  static int ldmax = -2;
-  if (ldmax == -2) { const char* e = getenv("ECT_LDMAX"); ldmax = e ? atoi(e) : 0; }
-  if ((int)m < 2 || (int)m > ldmax) return;
-  if (png.size() < 45 || memcmp(&png[0], "\x89PNG\r\n\x1a\n", 8)) return;
-
-  size_t pos = 8;
-  unsigned w = 0, h = 0, bd = 0, ct = 0, interlace = 1;
-  std::vector<unsigned char> idat;
-  size_t first_idat = 0, idat_payload = 0;
-  while (pos + 12 <= png.size()) {
-    unsigned len = ((unsigned)png[pos] << 24) | ((unsigned)png[pos+1] << 16) | ((unsigned)png[pos+2] << 8) | png[pos+3];
-    if (pos + 12 + (size_t)len > png.size()) return;
-    const unsigned char* type = &png[pos + 4];
-    if (!memcmp(type, "IHDR", 4) && len >= 13) {
-      const unsigned char* d = &png[pos + 8];
-      w = ((unsigned)d[0] << 24) | ((unsigned)d[1] << 16) | ((unsigned)d[2] << 8) | d[3];
-      h = ((unsigned)d[4] << 24) | ((unsigned)d[5] << 16) | ((unsigned)d[6] << 8) | d[7];
-      bd = d[8]; ct = d[9]; interlace = d[12];
-    } else if (!memcmp(type, "IDAT", 4)) {
-      if (!first_idat) first_idat = pos;
-      idat.insert(idat.end(), png.begin() + pos + 8, png.begin() + pos + 8 + len);
-      idat_payload += len;
-    }
-    pos += 12 + (size_t)len;
-  }
-  if (!first_idat || interlace || !w || !h) return;
-
-  unsigned channels = ct == 2 ? 3 : ct == 4 ? 2 : ct == 6 ? 4 : 1;
-  size_t rowbits = (size_t)w * channels * bd;
-  size_t rawsize = (size_t)h * (1 + (rowbits + 7) / 8);
-
-  std::vector<unsigned char> raw(rawsize);
-  size_t got = 0;
-  if (libdeflate_zlib_decompress(GetChunkDecompressor(), &idat[0], idat.size(), &raw[0], rawsize, &got)
-      != LIBDEFLATE_SUCCESS || got != rawsize) return;
-
-  struct libdeflate_compressor* c = GetLd12Compressor();
-  if (!c) return;
-  size_t bound = libdeflate_zlib_compress_bound(c, rawsize);
-  std::vector<unsigned char> packed(bound);
-  size_t n = libdeflate_zlib_compress(c, &raw[0], rawsize, &packed[0], packed.size());
-  if (!n || n >= idat_payload) return;
-
-  /* Rebuild with a single IDAT at the position of the first: everything else
-     is carried over untouched. */
-  std::vector<unsigned char> out;
-  out.reserve(png.size() - idat_payload + n + 12);
-  out.insert(out.end(), png.begin(), png.begin() + first_idat);
-  packed.resize(n);
-  std::vector<unsigned char> chunk;
-  BuildChunk(chunk, "IDAT", packed);
-  out.insert(out.end(), chunk.begin(), chunk.end());
-  pos = first_idat;
-  while (pos + 12 <= png.size()) {
-    unsigned len = ((unsigned)png[pos] << 24) | ((unsigned)png[pos+1] << 16) | ((unsigned)png[pos+2] << 8) | png[pos+3];
-    if (memcmp(&png[pos + 4], "IDAT", 4)) out.insert(out.end(), png.begin() + pos, png.begin() + pos + 12 + (size_t)len);
-    pos += 12 + (size_t)len;
-  }
-  png.swap(out);
 }
 
 // Recompress the zlib stream at data[zlib_off..datasize) of a chunk. The bytes
@@ -1785,75 +1690,60 @@ static void RecompressChunks(std::vector<std::vector<unsigned char> > chunks[3],
 
 /* Same pass, for the APNG system: an animation carries the identical ancillary
    chunks a still PNG does, and they compress the same way. */
-void ECTRecompressChunks(std::vector<std::vector<unsigned char> > chunks[3], const ECTFrameParams& p) {
-  ZopfliPNGOptions png_options;
-  png_options.Mode = p.Mode;
-  png_options.multithreading = p.multithreading;
-  png_options.quiet = p.quiet;
-  png_options.iterations = p.iterations;
-  png_options.stagnations = p.stagnations;
-  png_options.ultra = p.ultra;
-  png_options.srgb_substitution = p.srgb_substitution;
-  png_options.keep_srgb_hints = p.keep_srgb_hints;
+void ECTRecompressChunks(std::vector<std::vector<unsigned char> > chunks[3], const ECTOptions& Options) {
+  ZopfliPNGOptions png_options(Options);
   RecompressChunks(chunks, &png_options);
 }
 
-/* Decode + encode one strategy trial from in-memory PNG bytes. Pure with
-   respect to shared state: fills *new_filters with the encode's per-row filter
-   types and *out_h with the image height, but touches neither the filter bank
-   nor the ancillary chunks, so concurrent calls only share the (const) input
-   buffer. */
-static unsigned ZopfliPNGOptimizeCore(const char * Infile, const std::vector<unsigned char>& origpng, const ZopfliPNGOptions& png_options, std::vector<unsigned char>* resultpng, int best_filter,
-                                      const std::vector<unsigned char>& filters, unsigned palette_filter, std::vector<unsigned char>* new_filters, unsigned* out_h) {
+/* Decodes a PNG and encodes it with one filter strategy. filters holds the filter
+   types of the rows for strategy 6, and the initial population for strategy 14.
+   Stores the filter types of the result in *new_filters. */
+static unsigned EncodeTrial(const char* Infile, const std::vector<unsigned char>& origpng, const ZopfliPNGOptions& png_options, int filter,
+                            const std::vector<unsigned char>& filters, std::vector<unsigned char>* resultpng, std::vector<unsigned char>* new_filters) {
   unsigned char* image = 0;
   size_t imagesize = 0;
   unsigned w, h;
   lodepng::State inputstate;
 
   unsigned error = lodepng::decode(&image, imagesize, w, h, inputstate, &origpng[0], origpng.size());
-
-  bool bit16 = false;  // Using 16-bit per channel raw image
-  if (!error && inputstate.info_png.color.bitdepth == 16 && !png_options.lossy_8bit) {
-    // Decode as 16-bit
+  const bool bit16 = !error && inputstate.info_png.color.bitdepth == 16;
+  if (bit16) {
     free(image);
+    image = 0;
     error = lodepng::decode(&image, imagesize, w, h, &origpng[0], origpng.size(), LCT_RGBA, 16);
-    bit16 = true;
   }
-
   if (error) {
+    free(image);
     fprintf(stderr, "%s decoding error %i: %s\n", Infile, error, lodepng_error_text(error));
     return error;
   }
-  // If lossy_transparent, remove RGB information from pixels with alpha=0
   if (png_options.lossy_transparent && !bit16 && lodepng_can_have_alpha(&inputstate.info_png.color)) {
-    LossyOptimizeTransparent(&inputstate, image, w, h, best_filter < 5 ? best_filter : 1);
+    LossyOptimizeTransparent(&inputstate, image, w, h, filter < 5 ? filter : 1);
   }
 
-  std::vector<unsigned char> temp;
-  error = TryOptimize(image, imagesize, w, h, bit16, inputstate, &png_options, &temp, best_filter, filters, palette_filter);
+  error = TryOptimize(image, imagesize, w, h, bit16, inputstate, &png_options, resultpng, filter, filters);
   free(image);
   if (error) {
     fprintf(stderr, "%s encoding error %u: %s\n", Infile, error, lodepng_error_text(error));
     return error;
   }
-
-  lodepng::getFilterTypes(*new_filters, temp);
-  *out_h = h;
-  (*resultpng).swap(temp);  // Store best result so far in the output.
+  lodepng::getFilterTypes(*new_filters, *resultpng);
   return 0;
 }
 
-/* Copy the chunks the encoder does not write from the original to the result,
-   recompressing those that hold a zlib stream. With -strip only the animation
-   chunks of an APNG are kept: dropping them would turn it into a still image. */
-static void CarryChunks(const std::vector<unsigned char>& origpng, const ZopfliPNGOptions& png_options, std::vector<unsigned char>* resultpng) {
+/* The chunks the encoder does not write, by position (see lodepng::getChunks). */
+typedef std::vector<std::vector<unsigned char> > ChunkList;
+
+/* Gets those that belong in the result, with zlib streams recompressed. With
+   -strip only the animation chunks of an APNG are kept: dropping them would turn
+   it into a still image. */
+static void CarriedChunks(const std::vector<unsigned char>& origpng, const ZopfliPNGOptions& png_options, ChunkList chunks[3]) {
   if (png_options.strip && !png_options.keep_color) return;
   std::vector<std::string> names[3];
-  std::vector<std::vector<unsigned char> > chunks[3];
   lodepng::getChunks(names, chunks, origpng);
   if (png_options.strip) {
     for (int i = 0; i < 3; i++) {
-      std::vector<std::vector<unsigned char> > kept;
+      ChunkList kept;
       for (size_t j = 0; j < names[i].size(); j++) {
         if (names[i][j] == "acTL" || names[i][j] == "fcTL" || names[i][j] == "fdAT") kept.push_back(chunks[i][j]);
       }
@@ -1862,23 +1752,29 @@ static void CarryChunks(const std::vector<unsigned char>& origpng, const ZopfliP
   } else {
     RecompressChunks(chunks, &png_options);
   }
-  lodepng::insertChunks(*resultpng, chunks);
 }
 
-static unsigned ZopfliPNGOptimize(const char * Infile, const std::vector<unsigned char>& origpng, const ZopfliPNGOptions& png_options, std::vector<unsigned char>* resultpng, int best_filter,
-                                  const std::vector<unsigned char>& filters, unsigned palette_filter, std::vector<unsigned char>& filter_bank, int filter_index) {
-  std::vector<unsigned char> new_filters;
-  unsigned h;
-  unsigned error = ZopfliPNGOptimizeCore(Infile, origpng, png_options, resultpng, best_filter, filters, palette_filter, &new_filters, &h);
-  if (error) return error;
-
-  if (filter_bank.size() < (filter_index + 1) * h) filter_bank.resize((filter_index + 1) * h);
-  if (new_filters.size() == h) {
-    std::copy(new_filters.begin(), new_filters.end(), filter_bank.begin() + filter_index * h);
+/* The original without its metadata and with a single IDAT chunk. Beats a new
+   encode if a stronger encoder made the file. */
+static std::vector<unsigned char> KeepImageData(const std::vector<unsigned char>& origpng) {
+  std::vector<unsigned char> result(origpng.begin(), origpng.begin() + 8), idat, chunk;
+  const unsigned char* end = origpng.data() + origpng.size();
+  for (const unsigned char* p = origpng.data() + 8; end - p >= 12; p = lodepng_chunk_next_const(p, end)) {
+    const size_t length = lodepng_chunk_length(p);
+    if (length > (size_t)(end - p) - 12) break;
+    if (lodepng_chunk_type_equals(p, "IDAT")) {
+      idat.insert(idat.end(), p + 8, p + 8 + length);
+    } else if (lodepng_chunk_type_equals(p, "IHDR") || lodepng_chunk_type_equals(p, "PLTE") || lodepng_chunk_type_equals(p, "tRNS")) {
+      result.insert(result.end(), p, p + length + 12);
+    } else if (lodepng_chunk_type_equals(p, "IEND")) {
+      break;
+    }
   }
-
-  CarryChunks(origpng, png_options, resultpng);
-  return 0;
+  BuildChunk(chunk, "IDAT", idat);
+  result.insert(result.end(), chunk.begin(), chunk.end());
+  BuildChunk(chunk, "IEND", {});
+  result.insert(result.end(), chunk.begin(), chunk.end());
+  return result;
 }
 
 /* Last check before the input is overwritten. The encoders here can only be lossy
@@ -1924,30 +1820,31 @@ static int VerifyAndReplace(const char* Infile, const std::vector<unsigned char>
   return ReplaceFile(Infile, resultpng.data(), resultpng.size()) ? -1 : 0;
 }
 
-int Zopflipng(bool strip, const char * Infile, bool strict, unsigned Mode, int filter, unsigned multithreading, unsigned quiet, unsigned iterations, unsigned stagnations, unsigned ultra, std::vector<unsigned char>& filter_bank, int filter_index, unsigned threads, unsigned extreme, bool srgb_compat) {
-  ZopfliPNGOptions png_options;
-  png_options.Mode = Mode;
-  png_options.threads = threads;
-  png_options.extreme = extreme;
-  png_options.multithreading = multithreading;
-  png_options.quiet = quiet;
-  /* All bits above the low byte carry the palette-trial budget (main.cpp packs
-     palette_sort << 8). Masking with 0xFF00 silently truncated budgets > 255 --
-     --pal_sort=300 became 44 trials, fewer than --pal_sort=120. */
-  unsigned palette_filter = ((unsigned)filter) >> 8;
-  filter &= 0xFF;
-  png_options.lossy_transparent = !strict && filter != 6;
-  png_options.srgb_substitution = !strict;
-  png_options.keep_srgb_hints = strict || srgb_compat;
-  png_options.strip = strip;
-  png_options.iterations = iterations;
-  png_options.stagnations = stagnations;
-  png_options.ultra = ultra;
-  std::vector<unsigned char> origpng;
-
+struct PNGTrial {
+  ZopfliPNGOptions options;
+  int filter;
+  std::vector<unsigned char> result;
   std::vector<unsigned char> filters;
-  unsigned error = lodepng::load_file(origpng, Infile);
-  if (error) {
+  unsigned error;
+};
+
+int StripPNG(const char* Infile, const ECTOptions& Options) {
+  std::vector<unsigned char> origpng;
+  if (lodepng::load_file(origpng, Infile) || origpng.size() < 8) return -1;
+  ZopfliPNGOptions o(Options);
+  o.strip = true;
+  o.keep_color = IsAPNG(origpng);
+  ChunkList chunks[3];
+  CarriedChunks(origpng, o, chunks);
+  std::vector<unsigned char> result = KeepImageData(origpng);
+  lodepng::insertChunks(result, chunks);
+  if (result.size() >= origpng.size()) return 1;
+  return VerifyAndReplace(Infile, origpng, result, false);
+}
+
+int Zopflipng(const char* Infile, const ECTOptions& Options, const std::vector<int>& strategies, bool preselect, unsigned threads, std::vector<unsigned char>& filter_bank) {
+  std::vector<unsigned char> origpng;
+  if (lodepng::load_file(origpng, Infile)) {
     fprintf(stderr, "Could not load PNG %s\n", Infile);
     return -1;
   }
@@ -1956,187 +1853,99 @@ int Zopflipng(bool strip, const char * Infile, bool strict, unsigned Mode, int f
      interlacing must not be converted, and fully transparent pixels of the
      default image must not be altered. This holds with -strip too, which keeps
      the animation. */
-  if (IsAPNG(origpng)) {
-    png_options.keep_color = true;
-    png_options.lossy_transparent = false;
+  const bool apng = IsAPNG(origpng);
+  const bool genetic = strategies[0] == LFS_GENETIC;
+
+  std::vector<PNGTrial> trials;
+  for (int filter : strategies) {
+    ZopfliPNGOptions o(Options);
+    o.keep_color = apng;
+    o.lossy_transparent = !Options.Strict && filter != LFS_PREDEFINED && !apng;
+    /* The genetic search ranks candidates with a cut-down deflate, and which
+       tuning of it ranks them best depends on the file: over 18 mixed files
+       each of the three wins on some and none dominates. */
+    for (o.ga_scorer_variant = 0; o.ga_scorer_variant < (genetic ? 3u : 1u); o.ga_scorer_variant++) {
+      trials.push_back({o, filter, {}, {}, 1});
+    }
   }
-  if (filter == 6 || filter == 14) {
+
+  std::vector<unsigned char> filters;
+  if (genetic || std::count(strategies.begin(), strategies.end(), LFS_PREDEFINED)) {
     lodepng::getFilterTypes(filters, origpng);
-    if(!filters.size()){
+    if (filters.empty()) {
       fprintf(stderr, "%s: Could not load PNG filters\n", Infile);
       return -1;
     }
   }
-  if (filter == 14) {
-    size_t h = filters.size();
+  if (genetic) {
+    /* Start from the filters of the file, those of the earlier trials as far as
+       there is room, and random ones. */
+    const size_t h = filters.size();
     lodepng::State state;
     filters.resize(h * state.encoder.ga.population_size);
-    /* Clamp: the bank can hold more strategy vectors than the population has
-       slots (genome 0 is the on-disk filters). */
-    size_t bank_use = filter_bank.size() < filters.size() - h ? filter_bank.size() : filters.size() - h;
-    std::copy(filter_bank.begin(), filter_bank.begin() + bank_use, filters.begin() + h);
-    if (bank_use + h < filters.size()) {
-      lodepng::randomFilter(&filters[bank_use + h], filters.size() - bank_use - h);
-    }
+    const size_t used = h + std::min(filter_bank.size(), filters.size() - h);
+    std::copy(filter_bank.begin(), filter_bank.begin() + (used - h), filters.begin() + h);
+    if (used < filters.size()) lodepng::randomFilter(&filters[used], filters.size() - used);
   }
-  std::vector<unsigned char> resultpng;
-  if (filter == 14) {
-    /* Race the genome scorer. The GA ranks candidates with a cut-down deflate,
-       and which tuning ranks them best is file-dependent: over 18 mixed files
-       each of the three wins on some file and none dominates. Racing has
-       to happen here, from one in-memory input: running the passes as
-       successive Zopflipng calls chains them through the file on disk, so each
-       pass reseeds genome 0 from the previous winner's filters and the result
-       is path-dependent rather than a race (that recovered 34 bytes of 224).
-       Each variant's filters go to its own bank slot so a later trial can seed
-       from any of them. */
-    for (unsigned g = 0; g < 3; g++) {
-      ZopfliPNGOptions o = png_options;
-      o.ga_scorer_variant = g;
-      std::vector<unsigned char> trial;
-      if (ZopfliPNGOptimize(Infile, origpng, o, &trial, filter, filters, palette_filter, filter_bank, filter_index + (int)g)) {return -1;}
-      if (resultpng.empty() || trial.size() < resultpng.size()) {resultpng.swap(trial);}
+
+  if (preselect && trials.size() > 1) {
+    /* A quick encode ranks the strategies well enough to drop those that lose
+       clearly. Running both on 82 images saved 0.25% for 1.58 times the CPU
+       time of one; dropping the ones that are 1% behind saves 0.22% for 1.19
+       times. */
+    std::vector<PNGTrial> quick(trials);
+    RunJobs(quick.size(), threads, [&](size_t i) {
+      PNGTrial& t = quick[i];
+      t.options.Mode = 2;
+      t.options.multithreading = 0;
+      t.options.iterations = t.options.ultra = UINT_MAX;
+      t.options.stagnations = t.options.extreme = 0;
+      t.error = EncodeTrial(Infile, origpng, t.options, t.filter, filters, &t.result, &t.filters);
+    });
+    size_t best = SIZE_MAX;
+    for (const PNGTrial& t : quick) {
+      if (!t.error) best = std::min(best, t.result.size());
     }
+    size_t kept = 0;
+    for (size_t i = 0; i < quick.size(); i++) {
+      if (!quick[i].error && quick[i].result.size() <= best + best / 100) trials[kept++] = trials[i];
+    }
+    if (!kept) return -1;
+    trials.erase(trials.begin() + kept, trials.end());
   }
-  else if (ZopfliPNGOptimize(Infile, origpng, png_options, &resultpng, filter, filters, palette_filter, filter_bank, filter_index)) {return -1;}
-  RaceFinalIDAT(resultpng, png_options.Mode);
-  if (resultpng.size() >= origpng.size()) {return 1;}
-  return VerifyAndReplace(Infile, origpng, resultpng, png_options.lossy_transparent);
+
+  /* Brute force takes the longest by far, so it goes first. */
+  std::vector<PNGTrial*> order;
+  for (PNGTrial& t : trials) order.push_back(&t);
+  std::stable_partition(order.begin(), order.end(), [](PNGTrial* t) {return t->filter == LFS_BRUTE_FORCE;});
+  /* The passes of the genetic search use all threads themselves. */
+  const unsigned workers = genetic ? 1 : std::min(threads, (unsigned)trials.size());
+  RunJobs(order.size(), workers, [&](size_t i) {
+    PNGTrial& t = *order[i];
+    t.options.threads = threads / workers;
+    if (workers > 1) t.options.multithreading = 0;
+    t.error = EncodeTrial(Infile, origpng, t.options, t.filter, filters, &t.result, &t.filters);
+  });
+
+  PNGTrial* best = 0;
+  for (PNGTrial& t : trials) {
+    if (t.error) continue;
+    if (!genetic) filter_bank.insert(filter_bank.end(), t.filters.begin(), t.filters.end());
+    if (!best || t.result.size() < best->result.size()) best = &t;
+  }
+  if (!best) return -1;
+
+  bool ignore_hidden = best->options.lossy_transparent;
+  std::vector<unsigned char> kept = KeepImageData(origpng);
+  if (kept.size() < best->result.size()) {
+    best->result.swap(kept);
+    ignore_hidden = false;
+  }
+  ZopfliPNGOptions o(Options);
+  o.keep_color = apng;
+  ChunkList chunks[3];
+  CarriedChunks(origpng, o, chunks);
+  lodepng::insertChunks(best->result, chunks);
+  if (best->result.size() >= origpng.size()) return 1;
+  return VerifyAndReplace(Infile, origpng, best->result, ignore_hidden);
 }
-
-#ifndef NOMULTI
-/* Run a batch of --allfilters strategy trials concurrently. Unlike the
-   sequential ladder (one Zopflipng() call per strategy, each reloading and
-   possibly rewriting the file), every trial here decodes the same in-memory
-   copy of the input, the smallest result wins (ties: earliest strategy in
-   trial_filters order), and the file is written at most once at the end.
-   filter_bank slot first_filter_index + i always receives trial i's filter
-   vector, regardless of completion order. Returns -1 on error (input unusable
-   or the first trial failed, matching the sequential ladder which only checks
-   the first call), 0 if the file was replaced, 1 if no trial beat the input. */
-int ZopflipngBatch(bool strip, const char * Infile, bool strict, unsigned Mode, const int* trial_filters, unsigned n_trials, unsigned threads, unsigned multithreading, unsigned quiet,
-                   unsigned iterations, unsigned stagnations, unsigned ultra, std::vector<unsigned char>& filter_bank, int first_filter_index, unsigned extreme, bool srgb_compat) {
-  std::vector<unsigned char> origpng;
-  if (lodepng::load_file(origpng, Infile)) {
-    fprintf(stderr, "Could not load PNG %s\n", Infile);
-    return -1;
-  }
-  bool apng = IsAPNG(origpng);
-  const std::vector<unsigned char> no_filters;
-  std::vector<unsigned char> disk_filters;
-  bool need_disk_filters = false;
-  for (unsigned i = 0; i < n_trials; i++) {
-    if ((((unsigned)trial_filters[i]) & 0xFF) == 6) need_disk_filters = true;
-  }
-  if (need_disk_filters) {
-    lodepng::getFilterTypes(disk_filters, origpng);
-    if (!disk_filters.size()) {
-      fprintf(stderr, "%s: Could not load PNG filters\n", Infile);
-      return -1;
-    }
-  }
-
-  struct Trial {
-    std::vector<unsigned char> result;
-    std::vector<unsigned char> new_filters;
-    unsigned h = 0;
-    unsigned error = 1;
-  };
-  std::vector<Trial> trials(n_trials);
-
-  /* Schedule the brute-force strategies (9, 10) first: they dominate wall
-     time, so starting them last would serialize the tail. The result and the
-     bank layout are indexed by canonical position i, so the schedule order
-     never affects the output. */
-  std::vector<unsigned> order;
-  order.reserve(n_trials);
-  for (unsigned i = 0; i < n_trials; i++) {
-    unsigned f = ((unsigned)trial_filters[i]) & 0xFF;
-    if (f == 9 || f == 10) order.push_back(i);
-  }
-  for (unsigned i = 0; i < n_trials; i++) {
-    unsigned f = ((unsigned)trial_filters[i]) & 0xFF;
-    if (f != 9 && f != 10) order.push_back(i);
-  }
-
-  if (threads > n_trials) threads = n_trials;
-  /* Trials are already one-per-thread; composing --mt-deflate's per-block
-     threads on top would oversubscribe. Only honor it with a 1-thread pool. */
-  unsigned trial_mt = threads > 1 ? 0 : multithreading;
-  std::atomic<unsigned> next(0);
-  auto worker = [&]() {
-    for (;;) {
-      unsigned k = next.fetch_add(1);
-      if (k >= n_trials) break;
-      unsigned i = order[k];
-      unsigned palette_filter = ((unsigned)trial_filters[i]) >> 8;
-      int filter = trial_filters[i] & 0xFF;
-      ZopfliPNGOptions png_options;
-      png_options.Mode = Mode;
-      png_options.multithreading = trial_mt;
-      png_options.quiet = quiet;
-      png_options.lossy_transparent = !strict && filter != 6 && !apng;
-      png_options.srgb_substitution = !strict;
-      png_options.keep_srgb_hints = strict || srgb_compat;
-      png_options.strip = strip;
-      png_options.iterations = iterations;
-      png_options.stagnations = stagnations;
-      png_options.ultra = ultra;
-      png_options.extreme = extreme;
-      if (apng) png_options.keep_color = true;
-      trials[i].error = ZopfliPNGOptimizeCore(Infile, origpng, png_options, &trials[i].result, filter,
-                                              filter == 6 ? disk_filters : no_filters, palette_filter, &trials[i].new_filters, &trials[i].h);
-    }
-  };
-  if (threads > 1) {
-    std::vector<std::thread> pool;
-    for (unsigned t = 0; t < threads; t++) pool.emplace_back(worker);
-    for (auto& t : pool) t.join();
-  } else {
-    worker();
-  }
-
-  /* The sequential ladder only propagates an error from its first call. */
-  if (trials[0].error) return -1;
-
-  unsigned h = trials[0].h;
-  if (filter_bank.size() < (first_filter_index + n_trials) * h) filter_bank.resize((first_filter_index + n_trials) * h);
-  for (unsigned i = 0; i < n_trials; i++) {
-    if (!trials[i].error && trials[i].new_filters.size() == h) {
-      std::copy(trials[i].new_filters.begin(), trials[i].new_filters.end(), filter_bank.begin() + (first_filter_index + i) * h);
-    }
-  }
-
-  unsigned best = 0;
-  for (unsigned i = 1; i < n_trials; i++) {
-    if (!trials[i].error && trials[i].result.size() < trials[best].result.size()) best = i;
-  }
-  std::vector<unsigned char> resultpng;
-  resultpng.swap(trials[best].result);
-  RaceFinalIDAT(resultpng, Mode);
-
-  /* The recompressed ancillary chunks are identical for every trial (they only
-     depend on the input and the effort settings), so unlike the sequential
-     ladder they are computed once, after the IDAT winner is known. Since every
-     trial gets the same constant added, the best-of choice is unaffected. */
-  if (!strip || apng) {
-    ZopfliPNGOptions png_options;
-    png_options.Mode = Mode;
-    /* Runs on the main thread after the pool has been joined, so the original
-       --mt-deflate setting applies, as in the sequential ladder. */
-    png_options.multithreading = multithreading;
-    png_options.quiet = quiet;
-    png_options.iterations = iterations;
-    png_options.stagnations = stagnations;
-    png_options.ultra = ultra;
-    png_options.strip = strip;
-    png_options.keep_color = apng;
-    png_options.srgb_substitution = !strict;
-    png_options.keep_srgb_hints = strict || srgb_compat;
-    CarryChunks(origpng, png_options, &resultpng);
-  }
-
-  if (resultpng.size() >= origpng.size()) return 1;
-  return VerifyAndReplace(Infile, origpng, resultpng, !strict && (trial_filters[best] & 0xFF) != 6 && !apng);
-}
-#endif

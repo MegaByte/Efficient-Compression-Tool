@@ -154,45 +154,30 @@ static bool HasDigitalSignature(const char * Infile){
     return found;
 }
 
-static unsigned char OptimizePNGOnce(const char * Infile, const ECTOptions& Options){
-    unsigned _mode = Options.Mode;
-    unsigned mode = (Options.Mode % 10000) > 9 ? 9 : (Options.Mode % 10000);
-    if (mode == 1 && Options.Reuse){
-        mode++;
-        /* _mode is what reaches ZopfliInitOptions (as png_options.Mode). If
-           only the local copy is bumped, the zopfli side still sees mode 1,
-           takes its "zlib is used instead" early return, and then runs
-           ZopfliDeflate on a mostly-uninitialized ZopfliOptions -- a
-           reproducible crash on `ect -1 --reuse`. */
-        _mode = _mode - (_mode % 10000) + mode;
+static unsigned OptimizePNGOnce(const char * Infile, const ECTOptions& GivenOptions){
+    ECTOptions Options = GivenOptions;
+    unsigned mode = std::min(Options.Mode % 10000, 9u);
+    const auto raise_mode = [&]() {
+        Options.Mode += 2 - mode;
+        mode = 2;
+    };
+    //Level 1 is optipng, which has none of these.
+    if (mode == 1 && (Options.Reuse || Options.Allfilters || Options.Allfilterscheap || Options.Extreme > 1 || Options.palette_sort)) {
+        raise_mode();
     }
-    std::vector<unsigned char> filter_bank;
-    int attempt = -1;
-    unsigned quiet = !Options.SavingsCounter;
 
-    //Thread budget shared by the two pools nested inside a single file's
-    //optimization: the --allfilters trial batch and the genetic filter
-    //search. Both sit inside --mt-file's per-file threads, so the machine is
-    //split between the levels rather than each file claiming a full-width pool
-    //(4 files x 4 trials would be 16 threads on 12 cores).
-    unsigned pool = 1;
+    //Threads for this file. The files that are processed at the same time share
+    //the machine.
+    unsigned threads = 1;
 #ifndef NOMULTI
-    unsigned cores = std::thread::hardware_concurrency();
-    if (!cores) cores = 1;
-    pool = Options.FileMultithreading ? cores / Options.FileMultithreading : cores;
-    if (pool < 1) pool = 1;
+    threads = std::thread::hardware_concurrency() / std::max(Options.FileMultithreading, 1u);
+    threads = std::max(threads, 1u);
 #endif
 
-    int x = 1;
-    //A trial that fails leaves the file as it was, so the ladder carries on, but
-    //the caller still has to hear about it.
-    bool failed = false;
-    long long size = filesize(Infile);
-    if(size < 0){
-        printf("Can't read from %s\n", Infile);
+    if (filesize(Infile) < 0) {
+        fprintf(stderr, "%s: can't read file\n", Infile);
         return 1;
     }
-
     if (!Options.strip && HasDigitalSignature(Infile)) {
         if (Options.SavingsCounter) {
             fprintf(stderr, "%s: digitally signed, left alone (use -strip to drop the signature and optimize)\n", Infile);
@@ -200,190 +185,66 @@ static unsigned char OptimizePNGOnce(const char * Infile, const ECTOptions& Opti
         return 0;
     }
 
-    bool animated = ECTIsAnimatedPNG(Infile);
+    const bool animated = ECTIsAnimatedPNG(Infile);
 
-    //-autorotate turns the pixels to match the eXIf orientation, which is worth
-    //doing because support for acting on that tag in PNG is inconsistent -- the
-    //same file looks upright in one viewer and sideways in another. Animations
-    //are left alone: every frame and the canvas would have to turn together.
+    //Support for the eXIf orientation is inconsistent: the same file is upright
+    //in one viewer and sideways in another. Animations are left alone, as every
+    //frame and the canvas would have to turn together.
     if (Options.Autorotate && !animated) {
         PNGAutorotate(Infile);
     }
 
-    //An animation is optimized as an animation: its frames are the file, and
-    //the still path can only ever touch the default image. See apng.cpp.
     if (animated) {
-        //Rewriting frames means re-encoding them, and that only exists above
-        //mode 1: ZopfliInitOptions returns early below mode 2 and leaves most
-        //of ZopfliOptions uninitialized. So an animation is optimized at mode
-        //2, the same bump --reuse takes for the same reason. Handing it to the
-        //still path instead is not an option -- that path rewrites IHDR for
-        //the default image alone, which silently destroys every frame of an
-        //interlaced animation.
-        APNGOptions ao;
-        ao.Mode = mode == 1 ? _mode - (_mode % 10000) + 2 : _mode;
-        ao.palette_sort = Options.palette_sort;
-        ao.strip = Options.strip;
-        ao.strict = Options.Strict;
-        ao.srgb_compat = Options.SRGBCompat;
-        ao.allfilters = Options.Allfilters;
-        ao.allfiltersbrute = Options.Allfiltersbrute;
-        ao.allfilterscheap = Options.Allfilterscheap;
-        ao.genetic = Options.Genetic;
-        ao.reuse = Options.Reuse;
-        ao.multithreading = Options.DeflateMultithreading;
-        ao.quiet = quiet;
-        ao.iterations = Options.Iterations;
-        ao.stagnations = Options.Stagnations;
-        ao.ultra = Options.Ultra;
-        ao.threads = pool;
-        ao.extreme = Options.Extreme;
-        int res = OptimizeAPNG(Infile, ao);
-        //Anything the APNG system will not touch (a malformed animation) falls
-        //through to the still path, which is what handled it before.
+        //The frames have to be encoded again, which optipng can't do. It would
+        //also rewrite IHDR for the default image alone, which breaks the frames.
+        if (mode == 1) {raise_mode();}
+        const int res = OptimizeAPNG(Infile, Options, threads);
+        //A malformed animation is handled like a still image with extra chunks.
         if (res != ECT_APNG_NOT_APNG) {
             return res == ECT_APNG_ERROR;
         }
-        //Mode 1 would let optipng rewrite the default image, which can change
-        //the format the untouched frames are stored in.
-        if (mode == 1) {
-            mode = 2;
-            _mode = ao.Mode;
+    }
+
+    if (mode == 1) {
+        if (Optipng(1, Infile, false, Options.Strict) >= 0) {
+            return Options.strip && StripPNG(Infile, Options) < 0;
         }
-    }
-    /* A chained mode-3 pre-pass used to run here at -9, writing its result over
-       the input so the real encode started from it. It was not a competing
-       candidate: its only real effect was to sample the OTHER colour-mode
-       threshold (state.div is 3 below -8 and 2 at -8/-9), which TryOptimize now
-       evaluates directly as a candidate. Removing it is smaller and faster. */
-    //Disabled as using this causes libpng warnings
-    //int filter = Optipng(Options.Mode, Infile, true, Options.Strict || Options.Mode > 1);
-    int filter = 0;
-    if (!Options.Allfilters){
-        /* optipng is asked at level 3 whatever mode we are in, because above
-           that it answers worse. It runs two trial compressions -- unfiltered
-           against filtered -- and returns a filter only if the filtered one
-           wins; the level sets the compression used for those trials, applies a
-           1.015 bias towards filtering above level 4, and decides WHICH filter
-           constant comes back (5 at level 3, 11 above it, 8 at level 2).
-
-           The decision itself turns out to be identical at every level -- asking
-           at 3 and mapping the answer back to 11 reproduces the old output byte
-           for byte. What differs is only the constant, and 5 beats 11 at every
-           mode from 4 up, by 4000-4800 bytes over a 2.7MB corpus, while also
-           running FASTER at 4-7.
-
-           This also removes the reason for the old 50KB gate at -9 (c3765ef).
-           That gate existed because forcing filter 5 lost on small files -- but
-           that was measured against the LEVEL-9 decision. Under level 3's
-           decision filter 5 wins on small files too, so -9 takes it everywhere
-           and is 4673 bytes smaller over 150 files than the gated version, and
-           finally lands below -8 instead of above it. */
-        filter = Options.Reuse ? 6 : Options.Genetic ? 14
-               : Optipng(mode > 3 ? 3 : mode, Infile, false, Options.Strict || mode > 1);
-
+        //optipng gives up at any warning from libpng.
+        raise_mode();
     }
 
-    if (filter == -1){
-        //optipng could not read the file. That is not a reason to give up on
-        //it: optipng is consulted for a filter suggestion and for colour-type
-        //reductions that lodepng's auto_convert makes on its own anyway, and
-        //the encoder below decodes the file independently. Anything genuinely
-        //unreadable fails there too and is reported then.
-        //What made this matter: libpng 1.6.58 has the position rule for hIST
-        //inverted -- its table requires the chunk before PLTE when the format
-        //requires it after -- so every spec-valid hIST is rejected and the
-        //whole file was silently passed through untouched.
-        filter = 0;
-    }
-    if(filter && !Options.Allfilters && Options.Allfilterscheap && !Options.Reuse){
-        filter = 15;
-    }
-    if (mode != 1){
-        if (Options.Allfilters){
-            //Canonical strategy order of the --allfilters ladder; 9 and 10
-            //(brute force) only run for --allfilters-b. The GA (14) is not a
-            //batch trial: it must run last, seeded with the populated
-            //filter_bank and the intermediate best already on disk.
-            static const unsigned char all_strategies[] = {6, 0, 5, 1, 2, 3, 4, 7, 8, 11, 12, 13, 9, 10};
-            unsigned n_trials = Options.Allfiltersbrute ? 14 : 12;
-#ifndef NOMULTI
-            unsigned trial_pool = pool > n_trials ? n_trials : pool;
-            //Racing inside each trial is a second level of threads under this
-            //one, so split the machine between them rather than multiplying
-            //(12 trials x 16 variants would be 192 threads on 12 cores). When
-            //the racing alone can fill the machine the pool collapses to 1 and
-            //the sequential ladder below runs instead, which is byte-identical
-            //and is already extreme-aware.
-            if (Options.Extreme > 1) {
-                trial_pool = pool / Options.Extreme;
-                if (trial_pool < 1) trial_pool = 1;
-                if (trial_pool > n_trials) trial_pool = n_trials;
-            }
-            if (trial_pool > 1) {
-                //Parallel batch: every trial decodes the same in-memory input
-                //(instead of chaining through the on-disk file) and the file
-                //is written once with the smallest result. Trial deflate runs
-                //single-threaded; --mt-deflate only applies when the pool
-                //collapses to one thread (then the sequential ladder below
-                //preserves today's behavior exactly).
-                int packed[sizeof(all_strategies)];
-                for (unsigned k = 0; k < n_trials; k++){
-                    packed[k] = all_strategies[k] + Options.palette_sort;
-                }
-                x = ZopflipngBatch(Options.strip, Infile, Options.Strict, _mode, packed, n_trials, trial_pool, Options.DeflateMultithreading, quiet, Options.Iterations, Options.Stagnations, Options.Ultra, filter_bank, attempt + 1, Options.Extreme, Options.SRGBCompat);
-                if(x < 0){
-                    return 1;
-                }
-                attempt += n_trials;
-                if (Options.Allfiltersbrute || Options.Genetic){
-                    failed |= Zopflipng(Options.strip, Infile, Options.Strict, _mode, 14 + Options.palette_sort, Options.DeflateMultithreading, quiet, Options.Iterations, Options.Stagnations, Options.Ultra, filter_bank, ++attempt, pool, Options.Extreme, Options.SRGBCompat) < 0;
-                }
-                if(Options.strip && x){
-                    Optipng(0, Infile, false, 0);
-                }
-                return failed;
-            }
-#endif
-            (void)all_strategies; (void)n_trials;
-            x = Zopflipng(Options.strip, Infile, Options.Strict, _mode, 6 + Options.palette_sort, Options.DeflateMultithreading, quiet, Options.Iterations, Options.Stagnations, Options.Ultra, filter_bank, ++attempt, 1, Options.Extreme, Options.SRGBCompat);
-            if(x < 0){
-                return 1;
-            }
-            failed |= Zopflipng(Options.strip, Infile, Options.Strict, _mode, Options.palette_sort, Options.DeflateMultithreading, quiet, Options.Iterations, Options.Stagnations, Options.Ultra, filter_bank, ++attempt, 1, Options.Extreme, Options.SRGBCompat) < 0;
-            failed |= Zopflipng(Options.strip, Infile, Options.Strict, _mode, 5 + Options.palette_sort, Options.DeflateMultithreading, quiet, Options.Iterations, Options.Stagnations, Options.Ultra, filter_bank, ++attempt, 1, Options.Extreme, Options.SRGBCompat) < 0;
-            failed |= Zopflipng(Options.strip, Infile, Options.Strict, _mode, 1 + Options.palette_sort, Options.DeflateMultithreading, quiet, Options.Iterations, Options.Stagnations, Options.Ultra, filter_bank, ++attempt, 1, Options.Extreme, Options.SRGBCompat) < 0;
-            failed |= Zopflipng(Options.strip, Infile, Options.Strict, _mode, 2 + Options.palette_sort, Options.DeflateMultithreading, quiet, Options.Iterations, Options.Stagnations, Options.Ultra, filter_bank, ++attempt, 1, Options.Extreme, Options.SRGBCompat) < 0;
-            failed |= Zopflipng(Options.strip, Infile, Options.Strict, _mode, 3 + Options.palette_sort, Options.DeflateMultithreading, quiet, Options.Iterations, Options.Stagnations, Options.Ultra, filter_bank, ++attempt, 1, Options.Extreme, Options.SRGBCompat) < 0;
-            failed |= Zopflipng(Options.strip, Infile, Options.Strict, _mode, 4 + Options.palette_sort, Options.DeflateMultithreading, quiet, Options.Iterations, Options.Stagnations, Options.Ultra, filter_bank, ++attempt, 1, Options.Extreme, Options.SRGBCompat) < 0;
-            failed |= Zopflipng(Options.strip, Infile, Options.Strict, _mode, 7 + Options.palette_sort, Options.DeflateMultithreading, quiet, Options.Iterations, Options.Stagnations, Options.Ultra, filter_bank, ++attempt, 1, Options.Extreme, Options.SRGBCompat) < 0;
-            failed |= Zopflipng(Options.strip, Infile, Options.Strict, _mode, 8 + Options.palette_sort, Options.DeflateMultithreading, quiet, Options.Iterations, Options.Stagnations, Options.Ultra, filter_bank, ++attempt, 1, Options.Extreme, Options.SRGBCompat) < 0;
-            failed |= Zopflipng(Options.strip, Infile, Options.Strict, _mode, 11 + Options.palette_sort, Options.DeflateMultithreading, quiet, Options.Iterations, Options.Stagnations, Options.Ultra, filter_bank, ++attempt, 1, Options.Extreme, Options.SRGBCompat) < 0;
-            failed |= Zopflipng(Options.strip, Infile, Options.Strict, _mode, 12 + Options.palette_sort, Options.DeflateMultithreading, quiet, Options.Iterations, Options.Stagnations, Options.Ultra, filter_bank, ++attempt, 1, Options.Extreme, Options.SRGBCompat) < 0;
-            failed |= Zopflipng(Options.strip, Infile, Options.Strict, _mode, 13 + Options.palette_sort, Options.DeflateMultithreading, quiet, Options.Iterations, Options.Stagnations, Options.Ultra, filter_bank, ++attempt, 1, Options.Extreme, Options.SRGBCompat) < 0;
-            if (Options.Allfiltersbrute){
-                failed |= Zopflipng(Options.strip, Infile, Options.Strict, _mode, 9 + Options.palette_sort, Options.DeflateMultithreading, quiet, Options.Iterations, Options.Stagnations, Options.Ultra, filter_bank, ++attempt, 1, Options.Extreme, Options.SRGBCompat) < 0;
-                failed |= Zopflipng(Options.strip, Infile, Options.Strict, _mode, 10 + Options.palette_sort, Options.DeflateMultithreading, quiet, Options.Iterations, Options.Stagnations, Options.Ultra, filter_bank, ++attempt, 1, Options.Extreme, Options.SRGBCompat) < 0;
-                failed |= Zopflipng(Options.strip, Infile, Options.Strict, _mode, 14 + Options.palette_sort, Options.DeflateMultithreading, quiet, Options.Iterations, Options.Stagnations, Options.Ultra, filter_bank, ++attempt, pool, Options.Extreme, Options.SRGBCompat) < 0;
-            } else if (Options.Genetic) {
-                failed |= Zopflipng(Options.strip, Infile, Options.Strict, _mode, 14 + Options.palette_sort, Options.DeflateMultithreading, quiet, Options.Iterations, Options.Stagnations, Options.Ultra, filter_bank, ++attempt, pool, Options.Extreme, Options.SRGBCompat) < 0;
-            }
+    std::vector<int> strategies;
+    if (Options.Reuse) {
+        strategies = {LFS_PREDEFINED};
+    } else if (Options.Allfilters) {
+        strategies = {LFS_PREDEFINED, LFS_ZERO, LFS_BRUTE_FORCE, LFS_SUB, LFS_UP, LFS_AVG, LFS_PAETH, LFS_ENTROPY,
+                      LFS_DISTINCT_BIGRAMS, LFS_INCREMENTAL, LFS_INCREMENTAL2, LFS_INCREMENTAL3};
+        if (Options.Allfiltersbrute) {
+            strategies.insert(strategies.end(), {LFS_DISTINCT_BYTES, LFS_MINSUM});
         }
-        else if (mode == 9){
-            failed |= Zopflipng(Options.strip, Infile, Options.Strict, _mode, filter + Options.palette_sort, Options.DeflateMultithreading, quiet, Options.Iterations, Options.Stagnations, Options.Ultra, filter_bank, ++attempt, pool, Options.Extreme, Options.SRGBCompat) < 0;
+    } else {
+        //Compresses the image unfiltered and filtered with zlib, and returns 0
+        //or the filter to use. Which filter depends on the level: 11 above
+        //level 3, which is worse than 5 at every mode.
+        int filter = Optipng(std::min(mode, 3u), Infile, false, 1);
+        if (filter && Options.Allfilterscheap) {
+            filter = LFS_ALL_CHEAP;
         }
-        else {
-            x = Zopflipng(Options.strip, Infile, Options.Strict, _mode, filter + Options.palette_sort, Options.DeflateMultithreading, quiet, Options.Iterations, Options.Stagnations, Options.Ultra, filter_bank, ++attempt, pool, Options.Extreme, Options.SRGBCompat);
-            if(x < 0){
-                return 1;
-            }
+        if (filter < 0) {
+            //There is no answer if libpng has any warning about the file.
+            strategies = {LFS_ZERO, LFS_BRUTE_FORCE};
+        } else {
+            strategies = {filter};
         }
     }
 
-    if(Options.strip && x){
-        Optipng(0, Infile, false, 0);
+    std::vector<unsigned char> filter_bank;
+    unsigned error = Zopflipng(Infile, Options, strategies, !Options.Allfilters, threads, filter_bank) < 0;
+    //The genetic search starts from the filters found so far.
+    if (!error && (Options.Allfiltersbrute || Options.Genetic)) {
+        error = Zopflipng(Infile, Options, {LFS_GENETIC}, false, threads, filter_bank) < 0;
     }
-    return failed;
+    return error;
 }
 
 /* --try-orientations: a PNG's filters predict along the scanline and from the
@@ -400,7 +261,7 @@ static unsigned char OptimizePNGOnce(const char * Infile, const ECTOptions& Opti
    properly, because the proxy orders them well but does not pick the winner
    reliably -- over a sample it found the smallest outright 2 times in 8, while
    encoding its top four recovered everything trying all eight would find. */
-static unsigned char OptimizePNG(const char * Infile, const ECTOptions& Options){
+static unsigned OptimizePNG(const char * Infile, const ECTOptions& Options){
     /* A signed file must not be rewritten: OptimizePNGOnce refuses on its own,
        but the orientation candidates are re-encodes made before it gets a say. */
     if (!Options.TryOrientations || (!Options.strip && HasDigitalSignature(Infile))) {
@@ -444,7 +305,7 @@ static unsigned char OptimizePNG(const char * Infile, const ECTOptions& Options)
     PNGOrientClose(octx);
     //Only worth it if it beat leaving the picture the way up it already is,
     //which is the ordinary optimization of the file in place.
-    unsigned char rc = OptimizePNGOnce(Infile, Options);
+    unsigned rc = OptimizePNGOnce(Infile, Options);
     long long plain = filesize(Infile);
     if (bestsize > 0 && plain > 0 && bestsize < plain) {
         if (!RenameAndReplace(best.c_str(), Infile)) {return 0;}
@@ -711,10 +572,7 @@ int main(int argc, const char * argv[]) {
                 //with alpha and 4*5*1*2 + 5*1*1*1 = 45 without. The old cap of
                 //300 was more than twice the space that exists: everything
                 //above 135 asked for palettes the enumeration cannot produce.
-                Options.palette_sort = atoi(argv[i] + 11) << 8;
-                if(Options.palette_sort > 135 << 8){
-                    Options.palette_sort = 135 << 8;
-                }
+                Options.palette_sort = std::min(atoi(argv[i] + 11), 135);
             }
 
 
