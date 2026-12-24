@@ -451,10 +451,11 @@ This changes how a tree is DESCRIBED, never the tree itself, the tokens, or the
 decoded bytes, and the result is used only when it beats the greedy encoding.
 
 RFC 1951 allows a 16 right after a 17 or 18, where it repeats a zero length.
-Apple's libcompression and the macOS kernel's decmpfs decoder reject it; zlib,
-libdeflate and ImageIO accept it. ZOPFLI_NO_REPEAT_AFTER_ZERO_RUN keeps it out
-of the parse, for streams that those two have to read. The greedy encoder never
-emits it.
+Apple's libcompression and the macOS kernel's decmpfs decoder repeat the last
+length coded by a symbol 0..15 instead. If that is not zero, the code comes out
+oversubscribed and they reject the stream. zlib, libdeflate and ImageIO follow
+the RFC. ZOPFLI_NO_REPEAT_AFTER_ZERO_RUN keeps the sequence out of the parse,
+for streams that those two have to read. The greedy encoder never emits it.
 --------------------------------------------------------------------------- */
 
 #define TREEPLAN_MAX 320
