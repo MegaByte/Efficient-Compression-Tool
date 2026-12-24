@@ -56,8 +56,8 @@ struct ZopfliPNGOptions {
   // remove PNG chunks
   bool strip;
 
-  // Keep the exact color mode (type, depth, palette order) of the input.
-  // Required for APNG: fdAT frames are raw scanlines in the original mode.
+  // Keep the exact color mode (type, depth, palette order) and interlacing of
+  // the input. Required for APNG: fdAT frames are raw scanlines in that format.
   bool keep_color;
 
   // Replace an embedded ICC profile with the sRGB chunk when the profile is
@@ -660,6 +660,9 @@ static unsigned TryOptimize(unsigned char* image, size_t imagesize, unsigned w, 
     // IHDR color type/bit depth and palette order must not change.
     state.encoder.auto_convert = 0;
     lodepng_color_mode_copy(&state.info_png.color, &inputstate.info_png.color);
+  }
+  if (png_options->keep_color) {
+    state.info_png.interlace_method = inputstate.info_png.interlace_method;
   }
 
   LodePNGPaletteSettings p;
@@ -1849,6 +1852,28 @@ static unsigned ZopfliPNGOptimizeCore(const char * Infile, const std::vector<uns
   return 0;
 }
 
+/* Copy the chunks the encoder does not write from the original to the result,
+   recompressing those that hold a zlib stream. With -strip only the animation
+   chunks of an APNG are kept: dropping them would turn it into a still image. */
+static void CarryChunks(const std::vector<unsigned char>& origpng, const ZopfliPNGOptions& png_options, std::vector<unsigned char>* resultpng) {
+  if (png_options.strip && !png_options.keep_color) return;
+  std::vector<std::string> names[3];
+  std::vector<std::vector<unsigned char> > chunks[3];
+  lodepng::getChunks(names, chunks, origpng);
+  if (png_options.strip) {
+    for (int i = 0; i < 3; i++) {
+      std::vector<std::vector<unsigned char> > kept;
+      for (size_t j = 0; j < names[i].size(); j++) {
+        if (names[i][j] == "acTL" || names[i][j] == "fcTL" || names[i][j] == "fdAT") kept.push_back(chunks[i][j]);
+      }
+      chunks[i].swap(kept);
+    }
+  } else {
+    RecompressChunks(chunks, &png_options);
+  }
+  lodepng::insertChunks(*resultpng, chunks);
+}
+
 static unsigned ZopfliPNGOptimize(const char * Infile, const std::vector<unsigned char>& origpng, const ZopfliPNGOptions& png_options, std::vector<unsigned char>* resultpng, int best_filter,
                                   const std::vector<unsigned char>& filters, unsigned palette_filter, std::vector<unsigned char>& filter_bank, int filter_index) {
   std::vector<unsigned char> new_filters;
@@ -1861,13 +1886,7 @@ static unsigned ZopfliPNGOptimize(const char * Infile, const std::vector<unsigne
     std::copy(new_filters.begin(), new_filters.end(), filter_bank.begin() + filter_index * h);
   }
 
-  if (!png_options.strip) {
-    std::vector<std::string> names[3];
-    std::vector<std::vector<unsigned char> > chunks[3];
-    lodepng::getChunks(names, chunks, origpng);
-    RecompressChunks(chunks, &png_options);
-    lodepng::insertChunks(*resultpng, chunks);
-  }
+  CarryChunks(origpng, png_options, resultpng);
   return 0;
 }
 
@@ -1952,13 +1971,12 @@ int Zopflipng(bool strip, const char * Infile, bool strict, unsigned Mode, int f
     fprintf(stderr, "Could not load PNG %s\n", Infile);
     return -1;
   }
-  /* APNG: fdAT frames are raw filtered scanlines in the ORIGINAL color mode and
-     may composite over frame 0, so the color type/bit depth/palette must not be
-     converted and fully transparent pixels of the default image must not be
-     altered. When stripping, acTL/fcTL/fdAT are removed entirely (getChunks
-     output is only reinserted when not stripping), so the result is a plain
-     still PNG and needs no protection. */
-  if (!strip && IsAPNG(origpng)) {
+  /* APNG: fdAT frames are raw filtered scanlines in the original color mode and
+     may composite over frame 0, so the color type, bit depth, palette and
+     interlacing must not be converted, and fully transparent pixels of the
+     default image must not be altered. This holds with -strip too, which keeps
+     the animation. */
+  if (IsAPNG(origpng)) {
     png_options.keep_color = true;
     png_options.lossy_transparent = false;
   }
@@ -2023,7 +2041,7 @@ int ZopflipngBatch(bool strip, const char * Infile, bool strict, unsigned Mode, 
     fprintf(stderr, "Could not load PNG %s\n", Infile);
     return -1;
   }
-  bool apng = !strip && IsAPNG(origpng);
+  bool apng = IsAPNG(origpng);
   const std::vector<unsigned char> no_filters;
   std::vector<unsigned char> disk_filters;
   bool need_disk_filters = false;
@@ -2121,7 +2139,7 @@ int ZopflipngBatch(bool strip, const char * Infile, bool strict, unsigned Mode, 
      depend on the input and the effort settings), so unlike the sequential
      ladder they are computed once, after the IDAT winner is known. Since every
      trial gets the same constant added, the best-of choice is unaffected. */
-  if (!strip) {
+  if (!strip || apng) {
     ZopfliPNGOptions png_options;
     png_options.Mode = Mode;
     /* Runs on the main thread after the pool has been joined, so the original
@@ -2131,13 +2149,11 @@ int ZopflipngBatch(bool strip, const char * Infile, bool strict, unsigned Mode, 
     png_options.iterations = iterations;
     png_options.stagnations = stagnations;
     png_options.ultra = ultra;
+    png_options.strip = strip;
+    png_options.keep_color = apng;
     png_options.srgb_substitution = !strict;
     png_options.keep_srgb_hints = strict || srgb_compat;
-    std::vector<std::string> names[3];
-    std::vector<std::vector<unsigned char> > chunks[3];
-    lodepng::getChunks(names, chunks, origpng);
-    RecompressChunks(chunks, &png_options);
-    lodepng::insertChunks(resultpng, chunks);
+    CarryChunks(origpng, png_options, &resultpng);
   }
 
   if (resultpng.size() >= origpng.size()) return 1;

@@ -36,6 +36,7 @@ Author: jyrki.alakuijala@gmail.com (Jyrki Alakuijala)
 #include <vector>  /* the block repartitioning uses it, threaded or not */
 
 #ifndef NOMULTI
+#include <functional>
 #include <thread>
 #include <atomic>
 #include <mutex>

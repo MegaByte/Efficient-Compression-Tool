@@ -12,7 +12,7 @@ the RGB of a fully transparent one.
 import os, random, struct, subprocess, sys, tempfile, zlib
 
 OPTIONS = [
-    ["-2"], ["-3"], ["-9"], ["-3", "--strict"], ["-3", "-strip"],
+    ["-1"], ["-2"], ["-3"], ["-9"], ["-1", "-strip"], ["-3", "--strict"], ["-3", "-strip"],
     ["-3", "--reuse"], ["-3", "--allfilters"], ["-3", "--pal_sort=5"],
     ["-3", "--extreme=2"], ["-9", "--extreme=3"], ["-3", "--strict", "--extreme=2"],
     ["-3", "--allfilters", "--extreme=2"], ["-3", "--allfilters", "--extreme"],
@@ -129,6 +129,27 @@ def compare(before, after, strict):
     return None
 
 
+def broken_animation(interlaced):
+    """An APNG whose fdAT sequence number is wrong. ECT cannot parse it as an
+    animation, so the frames must be copied and stay in the format of IHDR."""
+    still = make(6, 8, interlaced, 0)
+    ihdr, idat = still[8:33], still[33:-12]
+    fctl = lambda seq: chunk(b"fcTL", struct.pack(">IIIIIHHBB", seq, 41, 37, 0, 0, 1, 10, 0, 0))
+    return (still[:8] + ihdr + chunk(b"acTL", struct.pack(">II", 2, 0)) + fctl(0) + idat +
+            fctl(1) + chunk(b"fdAT", struct.pack(">I", 9) + idat[8:-4]) + still[-12:])
+
+
+def animation_chunks(data):
+    """IHDR and the animation chunks, which must survive unchanged."""
+    at, out = 8, []
+    while at < len(data):
+        size, kind = struct.unpack(">I4s", data[at:at + 8])
+        if kind in (b"IHDR", b"acTL", b"fcTL", b"fdAT"):
+            out.append(data[at:at + 12 + size])
+        at += 12 + size
+    return out
+
+
 def main():
     if len(sys.argv) != 2 or not os.access(sys.argv[1], os.X_OK):
         sys.exit(__doc__)
@@ -139,6 +160,9 @@ def main():
                 name = "c%d-b%02d%s%s.png" % (ct, bd, "-adam7" * interlaced, "-trns" * trns)
                 data = make(ct, bd, interlaced, trns)
                 fixtures[name] = data, decode(data)
+    for interlaced in (0, 1):
+        data = broken_animation(interlaced)
+        fixtures["broken-apng%s.png" % ("-adam7" * interlaced)] = data, decode(data)
     fail = 0
     for opts in OPTIONS:
         with tempfile.TemporaryDirectory() as work:
@@ -148,11 +172,13 @@ def main():
             run = subprocess.run([sys.argv[1]] + opts + ["-quiet", work], capture_output=True, text=True)
             problems = [] if run.returncode == 0 else ["exit code %d %s" % (run.returncode, run.stderr.strip()[:300])]
             after = 0
-            for name, (_, pixels) in fixtures.items():
+            for name, (original, pixels) in fixtures.items():
                 with open(os.path.join(work, name), "rb") as f:
                     data = f.read()
                 after += len(data)
                 problem = compare(pixels, data, "--strict" in opts)
+                if not problem and "apng" in name and animation_chunks(data) != animation_chunks(original):
+                    problem = "animation chunks changed"
                 if problem:
                     problems.append("%s %s" % (name, problem))
         print("%s %-32s %d files, %d -> %d bytes" % ("FAIL" if problems else "ok  ", " ".join(opts), len(fixtures),

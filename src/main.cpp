@@ -309,6 +309,12 @@ static unsigned char OptimizePNGOnce(const char * Infile, const ECTOptions& Opti
         if (res != ECT_APNG_NOT_APNG) {
             return res == ECT_APNG_ERROR;
         }
+        //Mode 1 would let optipng rewrite the default image, which can change
+        //the format the untouched frames are stored in.
+        if (mode == 1) {
+            mode = 2;
+            _mode = ao.Mode;
+        }
     }
     /* A chained mode-3 pre-pass used to run here at -9, writing its result over
        the input so the real encode started from it. It was not a competing
