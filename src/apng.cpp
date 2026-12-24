@@ -4,38 +4,20 @@
 //
 //  Full APNG optimization.
 //
-//  Before this, an animation was the one PNG shape ECT could not touch: the
-//  still-PNG path recompresses IDAT (the default image) and copies acTL/fcTL/
-//  fdAT through verbatim, so on a typical animation -- where the default image
-//  is a few percent of the file and the frames are the rest -- ECT saved
-//  almost nothing.
+//  Decodes the animation into the canvases that a viewer displays and builds a new
+//  file from them:
 //
-//  This decodes the animation into the sequence of canvases a viewer actually
-//  displays, then rebuilds the file from that sequence rather than from the
-//  original chunks. Everything a frame is made of gets re-derived:
+//    * the area of a frame is the bounding box of the pixels that change;
+//    * with APNG_BLEND_OP_OVER, unchanged pixels in that box can be transparent;
+//    * the dispose op is chosen to suit the frames that follow (see kDisposeBeam);
+//    * a frame that displays the same canvas as the one before it is dropped, and
+//      its delay is added to that of the other;
+//    * one color mode is chosen for all frames, because they share IHDR and PLTE;
+//    * the data of each frame is encoded like that of a still PNG.
 //
-//    * the region (fcTL x/y/width/height): the bounding box of the pixels that
-//      actually change, rather than whatever the producing tool emitted;
-//    * the blend op: under APNG_BLEND_OP_OVER every pixel that already matches
-//      the canvas can be encoded as fully transparent, so unchanged area inside
-//      a frame's box turns into a run of zeroes instead of a copy of the image
-//      underneath. This is where most of the win comes from -- files in the
-//      wild are overwhelmingly BLEND_OP_SOURCE;
-//    * the dispose op, chosen one frame ahead, because what a frame disposes to
-//      is the canvas the next frame has to diff against;
-//    * frames whose canvas is identical to the previous one, dropped with their
-//      delay folded into the frame before them;
-//    * the colour mode, which IHDR and PLTE force every frame to share, so it
-//      is chosen from the statistics of all of them at once;
-//    * and finally each frame's data stream, re-encoded through the same filter
-//      search and zopfli backend as a still PNG.
-//
-//  Correctness is not argued, it is checked: the rebuilt file is parsed,
-//  composited and compared against the original canvas sequence before it may
-//  replace anything. Anything the diff path cannot prove -- 16-bit frames, or
-//  an OVER blend with partial alpha, whose result depends on how a particular
-//  decoder rounds -- falls back to conservative mode, which keeps every frame's
-//  geometry and pixels exactly and only re-encodes the data streams.
+//  The result is decoded again and only used if it displays the same as the original.
+//  BuildConservative() handles the animations for which this does not work. It keeps
+//  the frames as they are and only encodes their data again.
 //
 
 #include "apng.h"
@@ -61,31 +43,23 @@ const unsigned char kPNGSignature[8] = {137, 80, 78, 71, 13, 10, 26, 10};
 enum { DISPOSE_NONE = 0, DISPOSE_BACKGROUND = 1, DISPOSE_PREVIOUS = 2 };
 enum { BLEND_SOURCE = 0, BLEND_OVER = 1 };
 
-/* An fcTL plus one fdAT costs 38 + 16 bytes of container. Charged to every
-   candidate region so the comparison between a small box and a large one is
-   not biased by ignoring what the box itself costs. */
+/* The size of an fcTL chunk (38 bytes) and of an fdAT chunk without its data (16). */
 const size_t kFrameOverhead = 54;
 
-/* Unchanged runs no longer than this are written out instead of being blanked;
-   see the third candidate in DeriveFrame. Swept over the corpus: 0 (never keep
-   a run, i.e. the plain OVER candidate) costs 6671 bytes against it, and the
-   curve is flat from 6 to 8 and rises again by 16, so the exact value is not
-   load-bearing. */
+/* Runs of unchanged pixels up to this length are not made transparent, see
+   DeriveFrame(). 6 to 8 work equally well; 0 and 16 are worse. */
 const unsigned kKeepRun = 8;
 
-/* One canvas, for the parse to reject something absurd early. The displayed
-   sequence is never materialised -- see StepWalker -- so the number of frames
-   does not enter into it. */
+/* Limit for the size of a canvas, in bytes at 4 bytes per pixel. */
 const size_t kMaxCanvasPixels = (size_t)128 << 20;
 
-/* The derived frames do have to be held all at once, because the colour mode
-   is chosen from all of them before any is encoded. Past this an animation is
-   handled conservatively, which needs one frame in memory at a time. */
+/* Limit for the pixels of all new frames. They are held at once, because the color
+   mode is chosen for all of them before any is encoded. BuildConservative() handles
+   larger animations, as it only holds the frames that it is encoding. */
 const size_t kMaxFramePixels = (size_t)128 << 20;
 
-/* The colour-mode search stacks every frame into one image so lodepng's own
-   colour analysis and palette ordering see the whole animation. Past this the
-   atlas is skipped and the mode comes from accumulated statistics instead. */
+/* Limit for the image of all frames that ChooseColorMode() encodes. Without it, the
+   color mode is chosen from statistics. */
 const size_t kMaxAtlasPixels = (size_t)48 << 20;
 
 inline unsigned Read32(const unsigned char* p) {
@@ -134,22 +108,21 @@ struct Animation {
   std::vector<unsigned char> plte, trns;
   bool has_plte, has_trns;
   unsigned num_plays;
-  /* True when the first fcTL precedes IDAT, i.e. the default image is also the
-     animation's first frame. When false the default image is a still shown
-     only by decoders that ignore the animation, and has to be kept too. */
+  /* True if the first fcTL precedes IDAT, so that the default image is also the
+     first frame. If not, only decoders without APNG support show the default image,
+     and it has to be kept as well. */
   bool default_in_anim;
   std::vector<unsigned char> still;  // IDAT stream, when it is not frame 0
   std::vector<Frame> frames;
-  /* Ancillary chunks bucketed as lodepng::getChunks does: 0 = IHDR..PLTE,
-     1 = PLTE..IDAT, 2 = IDAT..IEND. `modedep` holds the ones that describe the
-     colour mode (sBIT, bKGD, hIST), which are only kept if the mode does not move. */
+  /* Ancillary chunks by position, as in lodepng::getChunks: 0 = IHDR..PLTE,
+     1 = PLTE..IDAT, 2 = IDAT..IEND. modedep holds those that depend on the color
+     mode (sBIT, bKGD, hIST), which are only kept if it does not change. */
   std::vector<std::vector<unsigned char> > anc[3];
   std::vector<std::vector<unsigned char> > modedep[3];
 };
 
-/* Parses an APNG. Returns false for anything that is not a well-formed
-   animation this system is prepared to rewrite; the caller then leaves the
-   file to the still-PNG path, which is what every APNG got before. */
+/* Parses an APNG. Returns false for anything but a well-formed animation, which the
+   caller then handles like a still PNG. */
 bool ParseAPNG(const std::vector<unsigned char>& png, Animation* a) {
   if (png.size() < 8 || memcmp(&png[0], kPNGSignature, 8)) return false;
   a->has_plte = a->has_trns = false;
@@ -167,8 +140,7 @@ bool ParseAPNG(const std::vector<unsigned char>& png, Animation* a) {
     if (len > 0x7fffffffu || i + 12 + (size_t)len > png.size()) return false;
     const char* type = (const char*)&png[i + 4];
     const unsigned char* data = &png[i + 8];
-    /* Everything downstream trusts this parse, so a corrupt animation has to
-       reach the untouched-file path rather than a rewrite. */
+    /* The rest of the code relies on this function, so it rejects damaged chunks. */
     if (Read32(&png[i + 8 + len]) != libdeflate_crc32(0, &png[i + 4], len + 4)) return false;
 
     if (!memcmp(type, "IHDR", 4)) {
@@ -258,10 +230,9 @@ bool ParseAPNG(const std::vector<unsigned char>& png, Animation* a) {
 // Frame decoding
 // ---------------------------------------------------------------------------
 
-/* Wraps one frame's data stream in a standalone PNG of the frame's own size.
-   That is exactly what an APNG frame is -- a complete PNG image sharing the
-   container's IHDR fields and palette -- so lodepng decodes it unmodified,
-   including Adam7 and every colour type. */
+/* Makes a standalone PNG of the frame's size from its data. A frame is encoded like a
+   PNG with the IHDR fields and the palette of the file, so lodepng can decode it,
+   including Adam7 and all color types. */
 void WrapFrame(const Animation& a, unsigned w, unsigned h, const std::vector<unsigned char>& zdata,
                std::vector<unsigned char>* out) {
   out->clear();
@@ -282,10 +253,8 @@ void WrapFrame(const Animation& a, unsigned w, unsigned h, const std::vector<uns
   PushChunk(*out, "IEND", 0, 0);
 }
 
-/* Canvases are RGBA at the animation's own sample width: four bytes a pixel
-   for everything up to 8 bits, eight for a 16-bit animation, whose samples
-   cannot be narrowed without losing them. Sixteen-bit samples are big-endian,
-   as PNG stores them, so a pixel's alpha is its last one or two bytes. */
+/* Canvases are RGBA with 8 bits per sample, or with 16 for a 16-bit animation. As in
+   PNG, 16-bit samples are big-endian. */
 unsigned PixelBytes(const Animation& a) { return a.bitdepth == 16 ? 8 : 4; }
 
 inline bool PxOpaque(const unsigned char* p, unsigned pb) {
@@ -296,10 +265,9 @@ inline bool PxClear(const unsigned char* p, unsigned pb) {
   return pb == 4 ? !p[3] : !(p[6] | p[7]);
 }
 
-/* `bd` is the width to decode to, which is not always the animation's own: a
-   16-bit animation whose samples all fit in 8 bits is legitimately re-encoded
-   as an 8-bit one, and comparing the two then has to happen at the wider of
-   the two or the canvases are not even the same size. */
+/* bd is the number of bits per sample to decode to. It can differ from that of the
+   animation: a 16-bit animation whose samples fit in 8 bits is encoded with 8, and
+   both have to be decoded with 16 to compare them. */
 unsigned DecodeFrameRGBA(const Animation& a, unsigned w, unsigned h, const std::vector<unsigned char>& zdata,
                          std::vector<unsigned char>* rgba, unsigned bd) {
   const unsigned pb = bd == 16 ? 8 : 4;
@@ -315,15 +283,13 @@ unsigned DecodeFrameRGBA(const Animation& a, unsigned w, unsigned h, const std::
   return error;
 }
 
-/* Decodes a frame into the file's own colour mode, sample for sample, and
-   reports that mode. Conservative mode hands these bytes straight back to the
-   encoder, so re-encoding provably cannot change a pixel. */
+/* Decodes a frame without converting its samples, and also returns their color mode. */
 unsigned DecodeFrameNative(const Animation& a, unsigned w, unsigned h, const std::vector<unsigned char>& zdata,
                            std::vector<unsigned char>* raw, LodePNGColorMode* mode) {
   std::vector<unsigned char> png;
   WrapFrame(a, w, h, zdata, &png);
   lodepng::State state;
-  state.decoder.color_convert = 0;  // hand back the PNG's own samples
+  state.decoder.color_convert = 0;  // keep the PNG's own samples
   unsigned char* buf = 0;
   size_t bufsize = 0;
   unsigned gw = 0, gh = 0;
@@ -348,22 +314,16 @@ void BlitSource(unsigned char* canvas, unsigned cw, const unsigned char* sub,
   }
 }
 
-/* APNG_BLEND_OP_OVER, restricted to the cases whose result is not open to
-   interpretation:
+/* APNG_BLEND_OP_OVER, for the cases in which all decoders agree:
 
-     source alpha 0    the destination stands. The composite the specification
-                       gives divides by the output alpha, which is zero here,
-                       so the colour is formally undefined -- decoders leave
-                       the destination alone, and so does this, which is also
-                       what --strict needs in order to keep hidden RGB.
-     source alpha 255  the source replaces the destination.
-     destination
-     alpha 0           the source replaces the destination.
+     source alpha 0       the destination stays as it is, including hidden RGB
+                          (which matters for --strict)
+     source alpha 255     the source replaces the destination
+     destination alpha 0  the source replaces the destination
 
-   What is left, partial alpha over partial alpha, is a floating point
-   composite that decoders round differently, so it cannot be re-derived and
-   re-encoded safely. Returns false when a frame needs it; the caller drops to
-   conservative mode, which never has to composite anything. */
+   Anything else is partial alpha on top of a visible pixel, which decoders round
+   differently, so the canvas is not known exactly. Returns false in that case, and the
+   caller has to keep the frames as they are. */
 bool BlitOver(unsigned char* canvas, unsigned cw, const unsigned char* sub,
               unsigned x, unsigned y, unsigned w, unsigned h, unsigned pb) {
   for (unsigned r = 0; r < h; r++) {
@@ -385,35 +345,24 @@ void ClearRect(unsigned char* canvas, unsigned cw, unsigned x, unsigned y, unsig
   }
 }
 
-/* The RGB of a fully transparent pixel is not observable: it is invisible
-   where it sits, OVER on top of it yields the source unchanged, and disposing
-   to background writes zeroes anyway. Normalising it makes the canvas
-   comparisons below exact rather than conservative, which is what lets frames
-   be dropped and pixels be turned transparent. Skipped under --strict, the
-   flag that means "do not touch hidden data". */
+/* Zeroes the RGB of fully transparent pixels. It is never visible: OVER replaces such
+   pixels with the source, and disposing to background writes zeros. Without this,
+   canvases that look the same could compare as different. Not used with --strict. */
 void ZeroHiddenRGB(unsigned char* canvas, size_t pixels, unsigned pb) {
-  const unsigned colour = pb - pb / 4;  // everything but the alpha sample
+  const unsigned color = pb - pb / 4;  // everything but the alpha sample
   for (size_t p = 0; p < pixels; p++) {
     unsigned char* q = canvas + p * pb;
-    if (PxClear(q, pb)) memset(q, 0, colour);
+    if (PxClear(q, pb)) memset(q, 0, color);
   }
 }
 
-/* The sequence of canvases an animation displays, and how long each is shown
-   for. Consecutive frames displaying an unchanged canvas are one step, since
-   that is what makes a redundant frame droppable and its delay foldable into
-   the frame before it.
+/* Returns the canvases that an animation displays, one at a time, and how long each is
+   shown. Consecutive frames that display the same canvas are one step. Only a few
+   canvases are in memory at once, however long the animation is.
 
-   Steps come out one at a time rather than as a list. Materialising the whole
-   sequence is four bytes per pixel per frame, and everything that consumes it
-   -- comparing two animations, and deriving the new frames -- only ever looks
-   at one step at a time, so a fixed handful of canvases is enough however long
-   the animation is. That is what lets a long or large animation be optimized
-   properly instead of falling back to recompressing its streams.
-
-   `limit16` refuses a merge whose summed delay will not fit the 16-bit fcTL
-   fields, which the derivation needs because it has to write the result back
-   out; the comparison does not, and merges freely on both sides. */
+   With limit16, frames are not merged if the sum of their delays does not fit in the
+   16-bit fields of an fcTL chunk. That is needed for writing the steps to a file, but
+   not for comparing two animations. */
 class StepWalker {
  public:
   StepWalker(const Animation& a, const std::vector<unsigned char>& start, bool zero_hidden,
@@ -425,16 +374,15 @@ class StepWalker {
     else canvas_ = start;
   }
 
-  /* Fills the next step. Returns false at the end of the animation or on a
-     frame that cannot be decoded or composited; failed() tells them apart. */
+  /* Gets the next step. Returns false at the end of the animation, or if a frame
+     cannot be decoded or composited (see failed()). */
   bool Next(std::vector<unsigned char>** canvas, unsigned long long* num, unsigned long long* den) {
     size_t pixels = (size_t)a_.w * a_.h;
     for (; i_ < a_.frames.size(); i_++) {
       const Frame& f = a_.frames[i_];
       if (DecodeFrameRGBA(a_, f.w, f.h, f.zdata, &sub_, pb_ == 8 ? 16 : 8)) { failed_ = true; return false; }
       unsigned char dispose = f.dispose_op;
-      // "If the first frame uses DISPOSE_OP_PREVIOUS it should be treated as
-      // DISPOSE_OP_BACKGROUND."
+      // The specification treats PREVIOUS in the first frame as BACKGROUND.
       if (!i_ && dispose == DISPOSE_PREVIOUS) dispose = DISPOSE_BACKGROUND;
       if (dispose == DISPOSE_PREVIOUS) saved_ = canvas_;
       if (f.blend_op == BLEND_OVER) {
@@ -444,9 +392,7 @@ class StepWalker {
       }
       if (zero_hidden_) ZeroHiddenRGB(&canvas_[0], pixels, pb_);
 
-      /* This frame extends the step being built when it shows the same canvas
-         -- and, for the derivation, only when the summed delay can still be
-         written into an fcTL. */
+      /* A frame that shows the same canvas is added to the pending step. */
       bool same = pending_ && canvas_ == pending_canvas_;
       unsigned long long mn = 0, md = 0;
       if (same) {
@@ -506,11 +452,10 @@ class StepWalker {
   std::vector<unsigned char> canvas_, saved_, sub_, pending_canvas_, emit_canvas_;
 };
 
-/* True when two animations display the same thing for the same length of time.
-   `start_a`/`start_b` are the canvases the first frame of each draws onto.
-   `end_b`, if given, receives b's canvas after its last frame has been
-   disposed of -- the walk has to reach it anyway, and it is what a second play
-   would start from. */
+/* True if two animations display the same canvases for the same time. start_a and
+   start_b are the canvases that their first frames are drawn onto. If they match and
+   end_b is given, it receives the canvas of b after its last frame was disposed of,
+   which is where a second play can start. */
 bool SameAnimation(const Animation& a, const std::vector<unsigned char>& start_a,
                    const Animation& b, const std::vector<unsigned char>& start_b, bool zero_hidden,
                    unsigned pb, std::vector<unsigned char>* end_b = 0) {
@@ -564,31 +509,21 @@ bool DiffBox(const unsigned char* dst, const unsigned char* target, unsigned cw,
   return true;
 }
 
-/* Builds the cheapest legal encoding of `target` given that the canvas holds
-   `dst`: the minimal box, and inside it either SOURCE (write the target
-   pixels) or OVER (write only what changes and leave the rest fully
-   transparent). OVER is legal only where every pixel in the box either already
-   matches the destination, is opaque, or lands on a transparent destination --
-   see BlitOver. Both are scored and the smaller wins: OVER is not always
-   better, because punching transparent holes through an otherwise smooth area
-   can compress worse than simply repeating it.
-   `allow_over` is false for the first frame, whose canvas is transparent, so
-   the two are equivalent and SOURCE is the unambiguous choice.
+/* Finds the cheapest frame that turns the canvas dst into target. It covers the smallest
+   box with all changes, and either uses SOURCE or OVER, where unchanged pixels can be
+   transparent. OVER only works if every changed pixel is opaque, or drawn onto a fully
+   transparent one and not fully transparent itself (see BlitOver()). It is not always
+   better: transparent holes in a smooth area can compress worse than the pixels.
+   allow_over is false for the first frame, as both ops are equivalent on an empty
+   canvas.
 
-   The scorer is a proxy, and it has been checked against the thing it stands
-   in for. Carrying both candidates through to the real encoder and keeping the
-   smaller stream moved 3 files out of 23, by 1355 bytes total (0.009%), for
-   2.4x the wall time. Doing it the thorough way -- putting both variants'
-   pixels into the colour-mode atlas so the shared mode could encode either --
-   came out 1546 bytes WORSE than the proxy, because the extra colours cost
-   more in a poorer shared mode than the better blend choice bought back. The
-   proxy decides. */
+   The candidates are compared with a fast estimate. Encoding them properly takes more
+   than twice as long and gains almost nothing. */
 void DeriveFrame(const unsigned char* dst, const unsigned char* target, unsigned cw, unsigned ch,
                  unsigned pb, bool force_full, bool allow_over, ImageScorer* scorer, Candidate* out) {
   unsigned x0, y0, x1, y1;
-  /* Nothing changed: the frame still has to exist, because it carries the
-     delay, but a zero-sized one is illegal. One transparent pixel is the
-     smallest frame that displays nothing. */
+  /* Without changes the frame is still needed for its delay. It must not be empty, so
+     use one pixel. */
   if (!DiffBox(dst, target, cw, ch, pb, &x0, &y0, &x1, &y1)) x0 = y0 = x1 = y1 = 0;
   if (force_full) { x0 = y0 = 0; x1 = cw - 1; y1 = ch - 1; }
   unsigned w = x1 - x0 + 1, h = y1 - y0 + 1;
@@ -602,11 +537,8 @@ void DeriveFrame(const unsigned char* dst, const unsigned char* target, unsigned
       const unsigned char* d = dst + (((size_t)(y0 + r) * cw + x0) * pb);
       const unsigned char* t = target + (((size_t)(y0 + r) * cw + x0) * pb);
       unsigned char* s = &over[(size_t)r * w * pb];
-      /* Mirrors BlitOver exactly: a transparent source keeps the destination,
-         so unchanged pixels cost nothing; an opaque one, or any one landing on
-         a transparent destination, is written through. A target that is itself
-         transparent but differs from the destination cannot be expressed at
-         all -- OVER has no way to erase, or to replace hidden RGB. */
+      /* The reverse of BlitOver(). OVER cannot make a pixel transparent or change
+         hidden RGB. */
       for (unsigned c = 0; c < w; c++, d += pb, t += pb, s += pb) {
         if (!memcmp(d, t, pb)) {
           memset(s, 0, pb);
@@ -625,15 +557,10 @@ void DeriveFrame(const unsigned char* dst, const unsigned char* target, unsigned
     memcpy(&plain[(size_t)r * w * pb], target + (((size_t)(y0 + r) * cw + x0) * pb), (size_t)w * pb);
   }
 
-  /* Whether an unchanged pixel is left out is a per-pixel choice, not a
-     per-frame one: OVER blanking all of them and SOURCE blanking none are the
-     two ends of a range. Blanking pays on a long run, which deflates to
-     nothing, and costs on a short one, which just punches a hole through
-     otherwise smooth data and breaks the filter's predictions on both sides.
-     So a third candidate keeps short runs and blanks the rest. A run can only
-     be kept where writing the target through OVER is the identity: opaque
-     replaces, fully transparent leaves the destination alone, and partial
-     alpha over itself is neither. */
+  /* A third candidate only makes long runs of unchanged pixels transparent. These
+     compress to almost nothing, but short ones interrupt the data around them, which
+     makes the filters predict worse. A run can only be written out if drawing it onto
+     itself with OVER changes nothing, which is not the case for partial alpha. */
   std::vector<unsigned char> mixed;
   bool mixed_ok = false;
   if (over_ok) {
@@ -690,34 +617,19 @@ struct OutFrame {
   unsigned x, y, w, h;
   unsigned delay_num, delay_den;
   unsigned char dispose_op, blend_op;
-  std::vector<unsigned char> pixels;  // 8-bit RGBA before encoding
-  std::vector<unsigned char> zdata;   // the encoded stream afterwards
+  std::vector<unsigned char> pixels;  // RGBA, see PixelBytes()
+  std::vector<unsigned char> zdata;   // the encoded stream
 };
 
-/* Which dispose op a frame carries says nothing about that frame -- it decides
-   what the NEXT frame has to diff against, and it can flip that frame from
-   SOURCE to OVER by clearing the area underneath it, which is worth far more
-   than the box it saves. That makes the ops a chain rather than a per-frame
-   choice, and their payoff arrives a frame late, so committing to whichever is
-   cheapest for the next frame is blind to one that costs a little there and
-   sets up the one after.
+/* The dispose op of a frame determines the canvas that the next frame is drawn onto, so
+   its effect only shows in the cost of later frames. DeriveFrames() therefore searches
+   for the best sequence of ops: it tries all ops after each frame and keeps the
+   kDisposeBeam cheapest canvases once the next frame has been derived for each. A width
+   of 1 would just choose the best op for the next frame. More than 6 gains almost
+   nothing.
 
-   So the ops are searched as a chain: several candidate canvases are carried
-   forward at once and pruned by cumulative cost only once the next frame has
-   been derived against each. Width 1 is exactly the greedy one-frame
-   lookahead. Ops that leave an identical canvas are collapsed -- for a
-   full-canvas frame, disposing to background and to previous both give a blank
-   canvas -- so the real branching is well under three.
-   Swept over the corpus at -3: width 1 (the greedy) 14444094 bytes, 2
-   14442884, 3 14421422, 4 14420540, 6 14315890, 8 14315128 -- so it saturates
-   at 6, for 2.2% more CPU (483s -> 494s over the corpus), because the search
-   runs on the cheap proxy and the real encoding of the frames dwarfs it. Most
-   of that is one 12-frame photographic animation where the greedy chain goes
-   badly wrong and the beam saves 8.4%; the rest is 0.03% to 0.33% each.
-
-   A live path costs a canvas, and up to three per surviving path exist at once
-   while the next level is built, so the width is cut back on animations whose
-   canvas is large enough for that to matter. */
+   Each of them can lead to three canvases for the next frame, which are all in memory
+   at once, so kMaxBeamBytes reduces the width for large canvases. */
 const unsigned kDisposeBeam = 6;
 const size_t kMaxBeamBytes = (size_t)192 << 20;
 
@@ -727,8 +639,8 @@ unsigned DisposeBeam(size_t canvas_bytes) {
   return fits < kDisposeBeam ? (unsigned)fits : kDisposeBeam;
 }
 
-/* The canvas frame k leaves behind under dispose op `d`, given the canvas it
-   drew onto (`before`), what it displayed, and the box it covered. */
+/* The canvas after dispose op d, given the canvas before the frame was drawn, the
+   canvas with the frame, and the box of the frame. */
 void PostDispose(unsigned char d, const std::vector<unsigned char>& before,
                  const std::vector<unsigned char>& shown, unsigned cw,
                  unsigned x, unsigned y, unsigned w, unsigned h, unsigned pb,
@@ -741,11 +653,11 @@ void PostDispose(unsigned char d, const std::vector<unsigned char>& before,
   if (d == DISPOSE_BACKGROUND) ClearRect(&(*post)[0], cw, x, y, w, h, pb);
 }
 
-/* Re-derives every frame's region, blend op and dispose op from the canvases
-   the animation displays, which are walked twice rather than held: once to
-   search the dispose chain, once to build the frames along the chain that won.
-   Returns false if a frame cannot be decoded or composited, or if the frames
-   it derives would not fit in memory. */
+/* Derives the area, blend op and dispose op of every frame from the canvases that the
+   animation displays. Goes through the animation twice, so that these do not have to be
+   kept: first to search for the dispose ops, then to build the frames with them.
+   *after_last receives the canvas after the last frame was disposed of. Returns false if
+   a frame cannot be decoded or composited, or if the new frames are too large. */
 bool DeriveFrames(const Animation& a, bool zero_hidden, std::vector<OutFrame>* out,
                   std::vector<unsigned char>* after_last) {
   const unsigned cw = a.w, ch = a.h;
@@ -754,8 +666,8 @@ bool DeriveFrames(const Animation& a, bool zero_hidden, std::vector<OutFrame>* o
   ImageScorer scorer(6);
   const unsigned beam = DisposeBeam(pixels * pb);
 
-  /* A live path: the canvas its next frame draws onto, the cost of everything
-     before that, and where it came from. */
+  /* A canvas that the next frame can be drawn onto, the cost of all frames before that,
+     and how it came about. */
   struct State {
     std::vector<unsigned char> dst;
     size_t cost;
@@ -782,8 +694,8 @@ bool DeriveFrames(const Animation& a, bool zero_hidden, std::vector<OutFrame>* o
                     &scorer, &level[i].cand);
         level[i].cost += level[i].cand.cost;
       }
-      /* Prune to the beam. Only now can the ops that produced these states be
-         told apart: they all cost the same until the frame after them exists. */
+      /* Keep the cheapest. Those that only differ in the op before this frame had the
+         same cost until now. */
       for (size_t i = 1; i < level.size(); i++) {
         for (size_t j = i; j && level[j].cost < level[j - 1].cost; j--) std::swap(level[j], level[j - 1]);
       }
@@ -794,14 +706,13 @@ bool DeriveFrames(const Animation& a, bool zero_hidden, std::vector<OutFrame>* o
         hist.back()[i].op = level[i].op;
       }
 
-      /* Expand. Whether a step follows is not known until the walker is asked
-         again, so the last expansion is thrown away -- one level of canvases,
-         once per animation. */
+      /* Try all ops after this frame. This is also done after the last frame, because
+         only the next call of w.Next() shows that there are no more. */
       std::vector<State> next;
       for (size_t i = 0; i < level.size(); i++) {
         State& s = level[i];
         for (unsigned char d = 0; d < 3; d++) {
-          if (!k && d == DISPOSE_PREVIOUS) continue;  // remapped to background by the spec
+          if (!k && d == DISPOSE_PREVIOUS) continue;  // same as BACKGROUND, see StepWalker
           std::vector<unsigned char> post;
           PostDispose(d, s.dst, *target, cw, s.cand.x, s.cand.y, s.cand.w, s.cand.h, pb, &post);
           size_t j = 0;
@@ -830,7 +741,8 @@ bool DeriveFrames(const Animation& a, bool zero_hidden, std::vector<OutFrame>* o
   }
   if (hist.empty()) return false;
 
-  /* Cheapest surviving path, walked back to the op each frame carries. */
+  /* Follow the cheapest path back. For each path, hist[k] has the op
+     of frame k - 1. */
   const size_t n = hist.size();
   std::vector<unsigned char> ops(n, DISPOSE_NONE);
   int cur_hist = 0;
@@ -841,8 +753,8 @@ bool DeriveFrames(const Animation& a, bool zero_hidden, std::vector<OutFrame>* o
   std::vector<std::vector<Hist> >().swap(hist);
   std::vector<State>().swap(level);
 
-  /* Replay it to build the frames. The derivation depends only on the canvas
-     drawn onto, so following the chosen ops reproduces the searched path. */
+  /* Build the frames. DeriveFrame() only depends on the canvas that a frame is drawn
+     onto, so it returns the same results as in the search. */
   std::vector<unsigned char> dst(pixels * pb, 0), before;
   Candidate cur;
   out->clear();
@@ -863,8 +775,6 @@ bool DeriveFrames(const Animation& a, bool zero_hidden, std::vector<OutFrame>* o
     f.dispose_op = k < n ? ops[k] : DISPOSE_NONE;
     f.pixels.swap(cur.rgba);
 
-    /* The frames themselves are the one thing that has to be held all at once,
-       since the colour mode is chosen from all of them before any is encoded. */
     derived_pixels += (size_t)f.w * f.h;
     if (derived_pixels > kMaxFramePixels) return false;
 
@@ -872,10 +782,9 @@ bool DeriveFrames(const Animation& a, bool zero_hidden, std::vector<OutFrame>* o
       PostDispose(f.dispose_op, before, *target, cw, f.x, f.y, f.w, f.h, pb, &dst);
     } else {
       dst = *target;
-      /* The last frame's disposal is what a second play would start from, and
-         the specification does not say whether a viewer clears the canvas
-         between loops. Reproducing the original's post-disposal canvas exactly
-         makes the question moot. */
+      /* The specification does not say whether a viewer clears the canvas between
+         loops. If it does not, the next loop starts with the canvas that the last frame
+         leaves, so use an op that leaves the same one as in the original. */
       for (unsigned char d = 0; d < 3; d++) {
         if (!k && d == DISPOSE_PREVIOUS) continue;
         std::vector<unsigned char> p = (d == DISPOSE_PREVIOUS) ? before : dst;
@@ -895,16 +804,12 @@ bool DeriveFrames(const Animation& a, bool zero_hidden, std::vector<OutFrame>* o
 }
 
 // ---------------------------------------------------------------------------
-// The colour mode every frame shares
+// The color mode that all frames share
 // ---------------------------------------------------------------------------
 
-/* Every frame is a sub-image of one PNG, so IHDR and PLTE describe all of them
-   at once and the mode has to be chosen from all of them at once. The frames
-   are stacked into a single image and handed to the ordinary encoder with
-   auto_convert on, so ECT's colour-type, bit-depth and palette-ordering search
-   runs over the whole animation's pixels; the mode it settles on is read back
-   out of state.out_mode. Rows short of the atlas width repeat their last
-   pixel, which introduces neither a colour nor an edge that was not there. */
+/* Stacks all frames into one image, so that a color mode can be chosen for all of them.
+   Shorter rows are filled with their last pixel, which adds neither a color nor an edge.
+   Returns false if the image would be too large. */
 bool BuildAtlas(const std::vector<OutFrame>& frames, const std::vector<unsigned char>& still,
                 unsigned still_w, unsigned still_h, unsigned pb,
                 std::vector<unsigned char>* atlas, unsigned* aw, unsigned* ah) {
@@ -942,8 +847,8 @@ bool BuildAtlas(const std::vector<OutFrame>& frames, const std::vector<unsigned 
   return true;
 }
 
-/* Replaces mode->palette. lodepng's own palette builders are internal, and
-   cleanup frees this buffer the same way it frees theirs. */
+/* Replaces mode->palette. lodepng has no public function for this. It expects a buffer
+   from malloc with room for 256 colors, which it frees itself. */
 bool SetPalette(LodePNGColorMode* mode, const unsigned char* rgba, size_t count) {
   unsigned char* p = (unsigned char*)malloc(1024);
   if (!p) return false;
@@ -954,8 +859,8 @@ bool SetPalette(LodePNGColorMode* mode, const unsigned char* rgba, size_t count)
   return true;
 }
 
-/* The fallback when the atlas is too large to build: derive the mode from
-   statistics accumulated frame by frame, which needs no extra memory. */
+/* Chooses a color mode from statistics, for animations that are too large for an
+   atlas. */
 bool ModeFromStats(const LodePNGColorStats& stats, LodePNGColorFamily family, LodePNGColorMode* mode) {
   const bool gray = !stats.colored && family != LCF_NOT_GRAY;
   // A PLTE entry is 8-bit, so there is no palette for 16-bit samples.
@@ -970,13 +875,8 @@ bool ModeFromStats(const LodePNGColorStats& stats, LodePNGColorFamily family, Lo
   return true;
 }
 
-/* lodepng's own deflate is not compiled into ECT: every encode goes through
-   custom_deflate, and the default is a null pointer. The colour-mode search
-   therefore brings its own, and it is libdeflate rather than zopfli because it
-   only has to rank candidate modes against each other -- paying zopfli here
-   would cost more than encoding every frame for real afterwards.
-   Level 6 is enough to rank them: level 12, and separately a costlier filter
-   strategy for the atlas, each moved the corpus by 284 bytes (0.002%). */
+/* The deflate function for comparing color modes. lodepng needs one, because its own is
+   not part of ECT. Higher levels than 6 make no difference for the choice. */
 unsigned SelectionDeflate(unsigned char** out, size_t* outsize, const unsigned char* in, size_t insize,
                           const LodePNGCompressSettings* settings) {
   static thread_local struct libdeflate_compressor* c = 0;
@@ -1123,10 +1023,9 @@ bool ChooseColorMode(const std::vector<OutFrame>& frames, const std::vector<unsi
 // Encoding
 // ---------------------------------------------------------------------------
 
-/* The filter strategies tried per frame, mirroring the still-PNG ladder. Each
-   frame is its own zlib stream, so each picks its own filters. LFS_PREDEFINED
-   only appears under --reuse, which is also what keeps the frame layout: a
-   re-derived frame has no filters on disk to reuse. */
+/* The filter strategies to try for each frame, like those for a still PNG. --reuse keeps
+   the frames as they are, so LFS_PREDEFINED never applies to new frames, which have no
+   filters to reuse. */
 void FilterLadder(const ECTOptions& opt, std::vector<int>* out) {
   out->clear();
   if (opt.Reuse) { out->push_back(LFS_PREDEFINED); return; }
@@ -1146,19 +1045,10 @@ void FilterLadder(const ECTOptions& opt, std::vector<int>* out) {
   if (opt.Allfilterscheap) { out->push_back(LFS_ALL_CHEAP); return; }
   unsigned mode = opt.Mode % 10000;
   if (mode >= 7) {
-    /* Brute force scores each row's filter by compressing that row, which on
-       frames full of transparent runs is a weaker predictor than the cheap
-       incremental strategies -- on one palette animation it came out 4.7%
-       bigger. It is not dropped, it is raced: a higher level must not be able
-       to produce a worse file than a lower one.
-
-       Racing starts here rather than at the top level because, measured
-       against the levels either side of it, the extra filter search buys more
-       than the extra zopfli effort it costs: -7 racing is 14154580 bytes over
-       the corpus for 726s of CPU, against -8 not racing at 14242550 for 722s.
-       It stops short of the faster levels for the opposite reason -- racing at
-       -4 also beats -8 on both counts, but making -4 cost what -8 costs is not
-       what asking for -4 means. */
+    /* Brute force only looks at a few rows at a time, which is a poor estimate for frames
+       with many transparent pixels. The strategy of the lower levels is tried as well, so
+       that a higher level does not give a larger file. From level 7 on this gains more
+       than the higher zopfli effort of the next level, which takes as long. */
     out->push_back(LFS_BRUTE_FORCE);
     out->push_back(LFS_ALL_CHEAP);
   } else if (mode >= 3) {
@@ -1168,12 +1058,10 @@ void FilterLadder(const ECTOptions& opt, std::vector<int>* out) {
   }
 }
 
-/* Encodes one frame with every strategy in the ladder and keeps the smallest
-   result, returning the whole standalone PNG of the winner so the caller can
-   also lift PLTE and tRNS out of it.
-   Both LFS_ALL_CHEAP and LFS_GENETIC seed their population by copying
-   h * population_size bytes out of predefined_filters before doing anything
-   else, so that buffer has to exist even though ALL_CHEAP overwrites it. */
+/* Encodes one frame with every strategy and keeps the smallest result. This is a whole
+   PNG, so that the caller can get PLTE and tRNS from it as well.
+   For LFS_ALL_CHEAP and LFS_GENETIC, predefined_filters is an initial population, from
+   which the encoder reads h bytes for each genome. */
 unsigned EncodeBest(const unsigned char* raw, size_t rawsize, unsigned w, unsigned h,
                     const LodePNGColorMode* raw_mode, const LodePNGColorMode* png_mode,
                     const ECTOptions& opt, unsigned threads, bool clean_alpha, const std::vector<int>& ladder,
@@ -1199,9 +1087,8 @@ unsigned EncodeBest(const unsigned char* raw, size_t rawsize, unsigned w, unsign
   return best->empty() ? (firsterror ? firsterror : 1u) : 0u;
 }
 
-/* Pulls PLTE, tRNS and the IDAT payload out of a standalone PNG the frame
-   encoder produced. PLTE and tRNS are identical for every frame -- the mode is
-   pinned -- so they become the container's. */
+/* Gets PLTE, tRNS and the image data from a PNG of EncodeBest(). PLTE and tRNS are the
+   same for all frames, because these are encoded with the same color mode. */
 void SplitFramePNG(const std::vector<unsigned char>& png, std::vector<unsigned char>* plte,
                    std::vector<unsigned char>* trns, std::vector<unsigned char>* idat) {
   plte->clear();
@@ -1295,9 +1182,8 @@ void BuildAPNG(const Animation& a, const LodePNGColorMode& mode, bool keep_moded
     }
   }
 
-  /* A default image that is not part of the animation is a separate still and
-     has to come before the first fcTL; one that is part of it is frame 0, and
-     its fcTL comes first instead. */
+  /* A default image that is not part of the animation comes before the first fcTL.
+     Otherwise it is frame 0 and comes after it. */
   if (!still.empty()) PushChunk(*out, "IDAT", still);
 
   unsigned seq = 0;
@@ -1340,8 +1226,7 @@ void BuildAPNG(const Animation& a, const LodePNGColorMode& mode, bool keep_moded
   PushChunk(*out, "IEND", 0, 0);
 }
 
-/* sBIT and bKGD describe the colour mode, so they only survive a rewrite that
-   left the mode alone. */
+/* sBIT, bKGD and hIST depend on the color mode and are only kept if it is the same. */
 bool ModeUnchanged(const Animation& a, const LodePNGColorMode& mode, const std::vector<unsigned char>& plte) {
   if (mode.colortype != a.colortype || mode.bitdepth != a.bitdepth) return false;
   if (mode.colortype == LCT_PALETTE && plte != a.plte) return false;
@@ -1349,30 +1234,38 @@ bool ModeUnchanged(const Animation& a, const LodePNGColorMode& mode, const std::
 }
 
 // ---------------------------------------------------------------------------
-// Conservative rewrite: same frames, better streams
+// Conservative rewrite: same frames, new streams
 // ---------------------------------------------------------------------------
 
-/* True if a frame's standalone PNG decodes to exactly the samples it was encoded
-   from. The mode is pinned on this path, so nothing is allowed to differ. */
-bool FrameRoundTrips(const std::vector<unsigned char>& png, unsigned w, unsigned h,
-                     const std::vector<unsigned char>& raw) {
-  lodepng::State state;
-  state.decoder.color_convert = 0;
-  unsigned char* buf = 0;
-  size_t bufsize = 0;
-  unsigned gw = 0, gh = 0;
-  bool same = !lodepng::decode(&buf, bufsize, gw, gh, state, &png[0], png.size()) &&
-              gw == w && gh == h && bufsize == raw.size() && !memcmp(buf, &raw[0], bufsize);
-  free(buf);
-  return same;
+/* True if both animations have the same frames, sample for sample. */
+bool SameFrames(const Animation& a, const Animation& b, unsigned threads) {
+  if (a.w != b.w || a.h != b.h || a.num_plays != b.num_plays || a.default_in_anim != b.default_in_anim ||
+      a.frames.size() != b.frames.size()) {
+    return false;
+  }
+  const size_t n = a.frames.size() + (a.default_in_anim ? 0 : 1);
+  std::vector<unsigned char> same(n);
+  RunJobs(n, threads, [&](size_t k) {
+    Frame still = {a.w, a.h, 0, 0, 0, 0, 0, 0, {}};
+    const Frame& f = k < a.frames.size() ? a.frames[k] : still;
+    const Frame& g = k < a.frames.size() ? b.frames[k] : still;
+    if (f.w != g.w || f.h != g.h || f.x != g.x || f.y != g.y || f.delay_num != g.delay_num ||
+        f.delay_den != g.delay_den || f.dispose_op != g.dispose_op || f.blend_op != g.blend_op) {
+      return;
+    }
+    std::vector<unsigned char> before, after;
+    ColorMode before_mode, after_mode;
+    same[k] = !DecodeFrameNative(a, f.w, f.h, k < a.frames.size() ? f.zdata : a.still, &before, &before_mode) &&
+              !DecodeFrameNative(b, f.w, f.h, k < a.frames.size() ? g.zdata : b.still, &after, &after_mode) &&
+              lodepng_color_mode_equal(&before_mode, &after_mode) && before == after;
+  });
+  return std::find(same.begin(), same.end(), 0) == same.end();
 }
 
-/* Keeps every frame's region, delay, blend and dispose op, and hands the
-   encoder back the exact samples it read, in the file's own colour mode. Only
-   the filtering and the deflate stream change, so this is safe for the files
-   the diff path will not touch: 16-bit frames, partial-alpha OVER blends, and
-   anything that failed verification. Each frame is decoded again and compared
-   before it is used; *mismatch reports one that did not survive that. */
+/* Keeps the area, delay, blend op, dispose op and samples of every frame and only encodes
+   their data again. Used for --reuse, and if DeriveFrames() fails, for example because of
+   partial alpha, or its result does not match the original. The frames of the result are
+   decoded and compared; *mismatch is set to true if they differ. */
 bool BuildConservative(const Animation& a, const ECTOptions& opt, unsigned threads,
                        std::vector<unsigned char>* result, bool* mismatch) {
   std::vector<int> ladder;
@@ -1380,7 +1273,6 @@ bool BuildConservative(const Animation& a, const ECTOptions& opt, unsigned threa
   const size_t n = a.frames.size() + (a.default_in_anim ? 0 : 1);
   std::vector<std::vector<unsigned char> > pngs(n);
   std::vector<unsigned> errors(n, 0);
-  std::vector<unsigned char> bad(n, 0);
   std::vector<LodePNGColorMode> modes(n);
   for (size_t k = 0; k < n; k++) lodepng_color_mode_init(&modes[k]);
 
@@ -1392,9 +1284,8 @@ bool BuildConservative(const Animation& a, const ECTOptions& opt, unsigned threa
     const std::vector<unsigned char>& zdata = k < a.frames.size() ? a.frames[k].zdata : a.still;
     std::vector<unsigned char> raw;
     unsigned error = DecodeFrameNative(a, w, h, zdata, &raw, &modes[k]);
-    /* --reuse keeps the filters the frame already carries, so only the deflate
-       stream is redone. They have to be read back out of the frame, which is a
-       standalone PNG of its own. */
+    /* --reuse keeps the filter types of the frame. getFilterTypes() reads them from a
+       standalone PNG. */
     std::vector<unsigned char> disk_filters;
     if (!error && ladder.size() == 1 && ladder[0] == LFS_PREDEFINED) {
       std::vector<unsigned char> png;
@@ -1404,7 +1295,6 @@ bool BuildConservative(const Animation& a, const ECTOptions& opt, unsigned threa
     if (!error) {
       error = EncodeBest(&raw[0], raw.size(), w, h, &modes[k], &modes[k], o, threads, false, ladder, &pngs[k],
                          disk_filters.empty() ? 0 : &disk_filters[0]);
-      if (!error && !FrameRoundTrips(pngs[k], w, h, raw)) error = bad[k] = 1;
     }
     errors[k] = error;
   });
@@ -1412,7 +1302,6 @@ bool BuildConservative(const Animation& a, const ECTOptions& opt, unsigned threa
   bool ok = true;
   for (size_t k = 0; k < n; k++) {
     if (errors[k]) ok = false;
-    if (bad[k]) *mismatch = true;
   }
   if (ok) {
     std::vector<OutFrame> frames(a.frames.size());
@@ -1421,8 +1310,9 @@ bool BuildConservative(const Animation& a, const ECTOptions& opt, unsigned threa
       SplitFramePNG(pngs[k], &plte, &trns, &idat);
       const std::vector<unsigned char>& orig = k < a.frames.size() ? a.frames[k].zdata : a.still;
       std::vector<unsigned char>& dest = k < a.frames.size() ? frames[k].zdata : still;
-      /* Never grow: an already well packed stream keeps its own bytes. */
-      if (idat.size() < orig.size()) dest.swap(idat);
+      /* Keep the original stream if the new one is not smaller. That is not possible for
+         interlaced ones, as the result is not interlaced. */
+      if (idat.size() < orig.size() || a.interlace) dest.swap(idat);
       else dest = orig;
     }
     for (size_t k = 0; k < a.frames.size(); k++) {
@@ -1433,9 +1323,12 @@ bool BuildConservative(const Animation& a, const ECTOptions& opt, unsigned threa
       frames[k].dispose_op = a.frames[k].dispose_op;
       frames[k].blend_op = a.frames[k].blend_op;
     }
-    /* The mode is the file's own, so sBIT and bKGD stay valid; the interlace
-       method is the one thing that changes, and neither depends on it. */
+    /* The color mode is the same, so sBIT, bKGD and hIST stay valid. They do not depend
+       on interlacing, which is removed. */
     BuildAPNG(a, modes[0], true, plte, trns, frames, still, opt.strip, result);
+    Animation b;
+    *mismatch = !ParseAPNG(*result, &b) || !SameFrames(a, b, pool * threads);
+    ok = !*mismatch;
   }
   for (size_t k = 0; k < n; k++) lodepng_color_mode_cleanup(&modes[k]);
   return ok;
@@ -1475,19 +1368,15 @@ int OptimizeAPNG(const char* Infile, const ECTOptions& opt, unsigned threads) {
   const size_t pixels = (size_t)a.w * a.h;
   const bool zero_hidden = !opt.Strict;
 
-  /* The chunks that come across untouched are still worth recompressing, and
-     they do not depend on anything the frame work decides, so this runs once
-     for whichever build path ends up producing the file. */
+  /* These chunks do not depend on how the frames are encoded, so this is done once for
+     both ways to build the file. */
   LodePNGColorFamily family = LCF_ANY;
   if (!opt.strip) {
     ECTRecompressChunks(a.anc, opt);
     family = ECTColorFamily(a.anc, a.colortype);
   }
 
-  /* Re-derive the frames from what the animation displays. Everything below is
-     checked against the original. A partial-alpha OVER blend cannot be
-     reproduced -- the walker inside reports that by failing -- and --reuse asks
-     for the frames to be kept as they are, which rules the whole path out. */
+  /* Partial alpha makes DeriveFrames() fail, and --reuse asks for keeping the frames. */
   std::vector<unsigned char> after_last;
   std::vector<OutFrame> frames;
   bool diffable = !opt.Reuse && DeriveFrames(a, zero_hidden, &frames, &after_last);
@@ -1526,16 +1415,14 @@ int OptimizeAPNG(const char* Infile, const ECTOptions& opt, unsigned threads) {
     lodepng_color_mode_cleanup(&mode);
   }
 
-  /* Nothing is written until the rebuilt animation has been decoded and
-     composited again and matched against the original, both as a single play
-     and as a second play by a viewer that does not clear the canvas in
-     between -- the specification does not settle that, so neither reading may
-     change. */
+  /* Decode the new animation and compare it with the original. The second comparison is
+     for a viewer that does not clear the canvas between loops, which the specification
+     leaves open. */
   if (have_result) {
     Animation b;
     std::vector<unsigned char> none, b_after_last;
-    /* Compared at the original's sample width: the rewrite may legitimately
-       have narrowed 16-bit samples that all fit in 8, and never widens. */
+    /* Use the sample size of the original. A 16-bit animation can become an 8-bit one,
+       but not the other way around. */
     const unsigned vpb = PixelBytes(a);
     bool good = ParseAPNG(result, &b) && b.w == a.w && b.h == a.h && b.num_plays == a.num_plays &&
                 SameAnimation(a, none, b, none, zero_hidden, vpb, &b_after_last);

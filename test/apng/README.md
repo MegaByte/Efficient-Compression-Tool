@@ -13,7 +13,7 @@ test/apng/run.sh build/ect -3 --strict
 ```
 
 Fails if one of the animations does not match or if ECT crashes. Needs Python and
-[Pillow](https://python-pillow.org/), and does nothing without them.
+[Pillow](https://python-pillow.org/), and exits with 77 without them.
 
 `compare_apng.py` decodes both animations, composites them like a viewer, and
 compares the images and how long each of them is shown. It shares no code with ECT,

@@ -1,11 +1,11 @@
 #!/bin/sh
-# APNG optimizer test: every fixture is optimized and then checked against the
-# original by an independent compositor, so a rewrite that changes what the
-# animation displays fails here rather than in someone's browser.
+# Optimizes all test animations and checks with compare_apng.py that the results
+# display the same as the originals.
 #
 #   usage: run.sh <path-to-ect> [ect options...]      (default options: -3)
 #
-# Exits non-zero if any fixture fails to verify, or if ECT exits on a signal.
+# Exits with 1 if any fixture fails to verify or if ECT exits on a signal, and with 77
+# if Python or Pillow is missing.
 set -eu
 
 here=$(cd "$(dirname "$0")" && pwd)
@@ -20,11 +20,11 @@ shift
 python=$(command -v python3 || command -v python || true)
 if [ -z "$python" ]; then
   echo "SKIP: no python interpreter found" >&2
-  exit 0
+  exit 77
 fi
 if ! "$python" -c 'import PIL' 2>/dev/null; then
   echo "SKIP: the checker needs Pillow (pip install pillow)" >&2
-  exit 0
+  exit 77
 fi
 
 work=$(mktemp -d)
@@ -56,8 +56,7 @@ for f in "$out"/*.png; do
   total=$((total + 1))
   before=$((before + a))
   after=$((after + b))
-  # --strict promises the hidden RGB of fully transparent pixels survives, so
-  # check that too rather than only what is visible.
+  # --strict keeps the RGB of fully transparent pixels, so compare it as well.
   strictflag=
   for opt in "$@"; do
     [ "$opt" = "--strict" ] && strictflag=--strict-rgb

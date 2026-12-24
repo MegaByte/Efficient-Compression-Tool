@@ -1,9 +1,8 @@
 #!/usr/bin/env python3
-"""Builds the APNG fixtures, one per shape the optimizer has to survive.
+"""Writes the APNG test files, one for each case that the optimizer has to handle.
 
-Every file is written by hand -- chunks assembled directly, filter 0, one
-IDAT/fdAT per frame -- so the inputs share no code with ECT or with the
-compositor that checks the results.
+This shares no code with ECT or compare_apng.py. All rows have filter type 0, and
+each frame is a single IDAT or fdAT chunk.
 
     usage: make_fixtures.py <output-directory>
 """
@@ -23,7 +22,7 @@ def raw_to_idat(rows):
 
 
 def rgba_rows(pix, w, h, ct, bd):
-    """pix: flat RGBA8 bytes -> scanlines in colour type ct / bit depth bd."""
+    """pix: flat RGBA8 bytes -> scanlines in color type ct / bit depth bd."""
     rows = []
     for y in range(h):
         line = bytearray()
@@ -144,7 +143,7 @@ def main(outdir):
     os.makedirs(outdir, exist_ok=True)
     W = H = 64
 
-    # 1. Four full-canvas frames, SOURCE / DISPOSE_NONE. The naive shape.
+    # 1. Four full-canvas frames, SOURCE / DISPOSE_NONE.
     b = Builder(W, H)
     for i in range(4):
         b.add(0, 0, W, H, enc(gradient(W, H, i), W, H))
@@ -157,7 +156,7 @@ def main(outdir):
     for i in range(1, 6):
         sp = solid(8, 8, (255, 0, 0, 255))
         cur = paste(bg, W, H, sp, 8, 8, i * 6, i * 4)
-        b.add(0, 0, W, H, enc(cur, W, H))       # deliberately full-canvas SOURCE
+        b.add(0, 0, W, H, enc(cur, W, H))       # full-canvas SOURCE
     b.build(f'{outdir}/sprite.png')
 
     # 3. DISPOSE_BACKGROUND: a sprite that clears itself each frame.
@@ -177,21 +176,21 @@ def main(outdir):
         b.add(i * 4, 20, 12, 12, enc(sp, 12, 12), dispose=2)
     b.build(f'{outdir}/dispose_prev.png')
 
-    # 5. Default image is a still that is NOT part of the animation.
+    # 5. Default image is not part of the animation.
     b = Builder(W, H)
     b.still = enc(gradient(W, H, 99), W, H)
     for i in range(3):
         b.add(0, 0, W, H, enc(gradient(W, H, i), W, H))
     b.build(f'{outdir}/hidden_still.png')
 
-    # 6. Duplicate consecutive frames: should collapse, delays summing.
+    # 6. Duplicate consecutive frames: should be merged and their delays added.
     b = Builder(W, H)
     f0, f1 = gradient(W, H, 1), gradient(W, H, 2)
     for pix, dn in ((f0, 5), (f0, 7), (f0, 3), (f1, 4), (f1, 6)):
         b.add(0, 0, W, H, enc(pix, W, H), dn=dn, dd=100)
     b.build(f'{outdir}/dupframes.png')
 
-    # 7. OVER with partial alpha: decoder-dependent, must fall back.
+    # 7. OVER with partial alpha: decoders round differently, so frames must be kept.
     b = Builder(W, H)
     b.add(0, 0, W, H, enc(gradient(W, H, 3), W, H))
     b.add(0, 0, W, H, enc(gradient(W, H, 4, alpha=128), W, H), blend=1)
@@ -211,7 +210,7 @@ def main(outdir):
         b.add(0, 0, W, H, raw_to_idat(pal_rows(idx, W, H)))
     b.build(f'{outdir}/palette.png')
 
-    # 10. Greyscale with a tRNS colour key.
+    # 10. Grayscale with a tRNS color key.
     b = Builder(W, H, ct=0, bd=8, trns=struct.pack('>H', 0))
     for i in range(3):
         b.add(0, 0, W, H, enc(gradient(W, H, i), W, H, 0, 8))
@@ -246,8 +245,8 @@ def main(outdir):
         b.add(0, 0, W, H, enc(gradient(W, H, i), W, H))
     b.build(f'{outdir}/ancillary.png')
 
-    # 14b. Ancillary chunks that are actually worth recompressing: a long
-    # tEXt that should become zTXt, and a badly-compressed zTXt.
+    # 14b. Ancillary chunks that get smaller: a long tEXt that should become zTXt,
+    # and a badly compressed zTXt.
     long_text = (b'Description\0' + (b'the quick brown fox jumps over the lazy dog. ' * 40))
     poor = zlib.compressobj(1)
     body = (b'ICC-ish profile payload ' * 200)
@@ -264,6 +263,21 @@ def main(outdir):
         b.add(0, 0, W, H, adam7_idat(gradient(W, H, i), W, H))
     b.build(f'{outdir}/interlaced.png')
 
+    # 15a. Interlaced, with one color for each pass, so that the data gets larger without
+    # interlacing. Partial alpha makes ECT keep the frames.
+    b = Builder(W, H, interlace=1)
+    rnd = random.Random(15)
+    for i in range(3):
+        pix = bytearray(W * H * 4)
+        for xs, ys, xstep, ystep in ADAM7:
+            color = bytes(rnd.randrange(256) for _ in range(4))
+            for y in range(ys, H, ystep):
+                for x in range(xs, W, xstep):
+                    pix[(y * W + x) * 4:(y * W + x) * 4 + 4] = color
+        b.add(0, 0, W, H, adam7_idat(pix, W, H), blend=1 if i else 0)
+    b.extra = [(0, chunk('tEXt', b'Comment\0' + b'compress me ' * 200))]
+    b.build(f'{outdir}/interlaced_flat.png')
+
     # 15b. Delays that cannot be merged without overflowing 16 bits.
     b = Builder(W, H)
     same = gradient(W, H, 8)
@@ -272,9 +286,8 @@ def main(outdir):
     b.add(0, 0, W, H, enc(same, W, H), dn=65535, dd=1)
     b.build(f'{outdir}/bigdelay.png')
 
-    # 15c. An animation carrying an ICC profile that is sRGB: the profile
-    # should come out replaced by the one-byte sRGB chunk, and the animation
-    # should be untouched by that.
+    # 15c. An sRGB ICC profile: should be replaced by an sRGB chunk without any
+    # effect on the animation.
     srgb = None
     for cand in ('/System/Library/ColorSync/Profiles/sRGB Profile.icc',
                  '/usr/share/color/icc/sRGB.icc'):
@@ -294,7 +307,7 @@ def main(outdir):
         b.add(0, 0, 1, 1, enc(bytes((i * 80, 0, 0, 255)), 1, 1))
     b.build(f'{outdir}/tiny.png')
 
-    # 17. Frames that erase to transparent (OVER cannot express it).
+    # 17. Frames that make pixels transparent, which OVER cannot do.
     b = Builder(W, H)
     b.add(0, 0, W, H, enc(solid(W, H, (10, 200, 30, 255)), W, H))
     half = bytearray(solid(W, H, (10, 200, 30, 255)))
@@ -304,7 +317,7 @@ def main(outdir):
     b.add(0, 0, W, H, enc(solid(W, H, (10, 200, 30, 255)), W, H))
     b.build(f'{outdir}/erase.png')
 
-    # 18. Truecolour without alpha (no transparency available at all).
+    # 18. Truecolor without alpha.
     b = Builder(W, H, ct=2)
     for i in range(4):
         b.add(0, 0, W, H, enc(gradient(W, H, i), W, H, 2, 8))

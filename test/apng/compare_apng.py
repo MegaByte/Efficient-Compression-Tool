@@ -1,18 +1,15 @@
 #!/usr/bin/env python3
-"""Independent APNG compositor, used to check the optimizer's output.
+"""Checks that two animations display the same images for the same time.
 
-Decodes an APNG the way a viewer must and compares the (canvas, delay) display
-sequence of two files. It shares no code with the C++ implementation under
-test, which is the point: the optimizer verifies its own work internally with
-its own parser, and that cannot catch a bug living in the parser.
+Decodes and composites both files like a viewer. This shares no code with ECT,
+whose own check cannot find bugs in its parser, because it uses the same one.
 
-Runs of frames displaying an unchanged canvas are merged, with their delays
-summed, before comparing -- so dropping a redundant frame reads as equal rather
-than as a difference, which is exactly what the optimizer is allowed to do.
+Consecutive frames that display the same image are merged and their delays added
+before comparing, because ECT is allowed to do that.
 
-By default the RGB of fully transparent pixels is ignored, since it is not
-observable and the optimizer is free to rewrite it. --strict-rgb compares it
-too, which is what ECT's own --strict promises to preserve.
+The RGB of fully transparent pixels is ignored, as it is not visible and ECT may
+change it. With --strict-rgb it is compared as well, for files that were optimized
+with --strict.
 
     usage: compare_apng.py <original.png> <optimized.png> [--strict-rgb]
 
