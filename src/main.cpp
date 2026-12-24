@@ -191,6 +191,10 @@ static unsigned OptimizePNGOnce(const char * Infile, const ECTOptions& GivenOpti
         if (filter < 0) {
             //There is no answer if libpng has any warning about the file.
             strategies = {LFS_ZERO, LFS_BRUTE_FORCE};
+        } else if (!filter && mode == 9) {
+            //It is often wrong about images that are better unfiltered at its
+            //own, low effort.
+            strategies = {LFS_ZERO, LFS_BRUTE_FORCE};
         } else {
             strategies = {filter};
         }
