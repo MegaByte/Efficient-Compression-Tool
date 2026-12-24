@@ -1468,18 +1468,35 @@ bool ModeUnchanged(const Animation& a, const LodePNGColorMode& mode, const std::
 // Conservative rewrite: same frames, better streams
 // ---------------------------------------------------------------------------
 
+/* True if a frame's standalone PNG decodes to exactly the samples it was encoded
+   from. The mode is pinned on this path, so nothing is allowed to differ. */
+bool FrameRoundTrips(const std::vector<unsigned char>& png, unsigned w, unsigned h,
+                     const std::vector<unsigned char>& raw) {
+  lodepng::State state;
+  state.decoder.color_convert = 0;
+  unsigned char* buf = 0;
+  size_t bufsize = 0;
+  unsigned gw = 0, gh = 0;
+  bool same = !lodepng::decode(&buf, bufsize, gw, gh, state, &png[0], png.size()) &&
+              gw == w && gh == h && bufsize == raw.size() && !memcmp(buf, &raw[0], bufsize);
+  free(buf);
+  return same;
+}
+
 /* Keeps every frame's region, delay, blend and dispose op, and hands the
    encoder back the exact samples it read, in the file's own colour mode. Only
    the filtering and the deflate stream change, so this is safe for the files
    the diff path will not touch: 16-bit frames, partial-alpha OVER blends, and
-   anything that failed verification. */
+   anything that failed verification. Each frame is decoded again and compared
+   before it is used; *mismatch reports one that did not survive that. */
 bool BuildConservative(const Animation& a, const APNGOptions& opt, unsigned threads,
-                       std::vector<unsigned char>* result) {
+                       std::vector<unsigned char>* result, bool* mismatch) {
   std::vector<int> ladder;
   FilterLadder(opt, &ladder);
   const size_t n = a.frames.size() + (a.default_in_anim ? 0 : 1);
   std::vector<std::vector<unsigned char> > pngs(n);
   std::vector<unsigned> errors(n, 0);
+  std::vector<unsigned char> bad(n, 0);
   std::vector<LodePNGColorMode> modes(n);
   for (size_t k = 0; k < n; k++) lodepng_color_mode_init(&modes[k]);
 
@@ -1506,6 +1523,7 @@ bool BuildConservative(const Animation& a, const APNGOptions& opt, unsigned thre
     if (!error) {
       error = EncodeBest(&raw[0], raw.size(), w, h, &modes[k], &modes[k], p, ladder, &pngs[k],
                          disk_filters.empty() ? 0 : &disk_filters[0]);
+      if (!error && !FrameRoundTrips(pngs[k], w, h, raw)) error = bad[k] = 1;
     }
     errors[k] = error;
   };
@@ -1529,7 +1547,10 @@ bool BuildConservative(const Animation& a, const APNGOptions& opt, unsigned thre
   }
 
   bool ok = true;
-  for (size_t k = 0; k < n; k++) if (errors[k]) ok = false;
+  for (size_t k = 0; k < n; k++) {
+    if (errors[k]) ok = false;
+    if (bad[k]) *mismatch = true;
+  }
   if (ok) {
     std::vector<OutFrame> frames(a.frames.size());
     std::vector<unsigned char> plte, trns, idat, still;
@@ -1662,7 +1683,14 @@ int OptimizeAPNG(const char* Infile, const APNGOptions& opt) {
     }
   }
 
-  if (!have_result) have_result = BuildConservative(a, opt, threads, &result);
+  if (!have_result) {
+    bool mismatch = false;
+    have_result = BuildConservative(a, opt, threads, &result, &mismatch);
+    if (mismatch) {
+      fprintf(stderr, "%s: optimized APNG frame does not decode to the original, result discarded\n", Infile);
+      return ECT_APNG_ERROR;
+    }
+  }
 
   if (!have_result || result.size() >= origpng.size()) return ECT_APNG_NOGAIN;
 

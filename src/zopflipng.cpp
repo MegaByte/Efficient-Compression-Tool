@@ -194,15 +194,13 @@ static unsigned CustomPNGDeflate(unsigned char** out, size_t* outsize, const uns
     for (unsigned k = 0; k < n; k++) {
       if (k != best) free(outs[k]);
     }
-    /* The raced parses are candidates like any other, so the low-rung
-       libdeflate candidate is raced against the winner rather than skipped. */
     *out = outs[best];
+    *outsize = sizes[best];
     return 0;
   }
 #endif
 
   unsigned char bp = 0;
-  size_t base = *outsize;
   ZopfliDeflate(&options, 1, in, insize, &bp, out, outsize);
   return 0;
 }
@@ -1873,6 +1871,60 @@ static unsigned ZopfliPNGOptimize(const char * Infile, const std::vector<unsigne
   return 0;
 }
 
+/* Last check before the input is overwritten. The encoders here can only be lossy
+   through a bug, but the file being replaced may be the only copy, so decode the
+   result and compare it with the original. RGB under fully transparent pixels is
+   not compared when the caller is allowed to rewrite it. */
+static bool SamePixels(const std::vector<unsigned char>& origpng, const std::vector<unsigned char>& resultpng, bool ignore_hidden) {
+  unsigned w, h, rw, rh;
+  lodepng::State inspect;
+  if (lodepng_inspect(&w, &h, &inspect, origpng.data(), origpng.size())) return false;
+  /* Compared at the original's sample width: 16-bit samples that fit in 8 may
+     have been narrowed, and nothing is ever widened. */
+  unsigned bitdepth = inspect.info_png.color.bitdepth == 16 ? 16 : 8;
+  size_t channel = bitdepth / 8, pixel = 4 * channel;
+
+  unsigned char* orig = 0;
+  unsigned char* result = 0;
+  size_t origsize = 0, resultsize = 0;
+  bool same = !lodepng::decode(&orig, origsize, w, h, origpng.data(), origpng.size(), LCT_RGBA, bitdepth)
+      && !lodepng::decode(&result, resultsize, rw, rh, resultpng.data(), resultpng.size(), LCT_RGBA, bitdepth)
+      && w == rw && h == rh && origsize == resultsize;
+  if (same && memcmp(orig, result, origsize)) {
+    static const unsigned char transparent[2] = {0, 0};
+    same = ignore_hidden;
+    for (size_t i = 0; same && i < origsize; i += pixel) {
+      if (!memcmp(orig + i, result + i, pixel)) continue;
+      same = !memcmp(orig + i + 3 * channel, transparent, channel)
+          && !memcmp(result + i + 3 * channel, transparent, channel);
+    }
+  }
+  free(orig);
+  free(result);
+  return same;
+}
+
+/* Verifies the result, writes it to a temp file and renames that over the input
+   (as the gzip path does) so an interrupted write cannot destroy the original.
+   Returns 0 if the file was replaced, -1 if it was left as it was. */
+static int VerifyAndReplace(const char* Infile, const std::vector<unsigned char>& origpng, const std::vector<unsigned char>& resultpng, bool ignore_hidden) {
+  if (!SamePixels(origpng, resultpng, ignore_hidden)) {
+    fprintf(stderr, "%s: optimized PNG does not decode to the original image, result discarded\n", Infile);
+    return -1;
+  }
+  std::string tmpname = std::string(Infile) + ".tmp";
+  if (lodepng::save_file(resultpng, tmpname.c_str()) != 0) {
+    fprintf(stderr, "Failed to write to file %s\n", tmpname.c_str());
+    remove(tmpname.c_str());
+    return -1;
+  }
+  if (RenameAndReplace(tmpname.c_str(), Infile)) {
+    remove(tmpname.c_str());
+    return -1;
+  }
+  return 0;
+}
+
 int Zopflipng(bool strip, const char * Infile, bool strict, unsigned Mode, int filter, unsigned multithreading, unsigned quiet, unsigned iterations, unsigned stagnations, unsigned ultra, std::vector<unsigned char>& filter_bank, int filter_index, unsigned threads, unsigned extreme, bool srgb_compat) {
   ZopfliPNGOptions png_options;
   png_options.Mode = Mode;
@@ -1951,19 +2003,7 @@ int Zopflipng(bool strip, const char * Infile, bool strict, unsigned Mode, int f
   else if (ZopfliPNGOptimize(Infile, origpng, png_options, &resultpng, filter, filters, palette_filter, filter_bank, filter_index)) {return -1;}
   RaceFinalIDAT(resultpng, png_options.Mode);
   if (resultpng.size() >= origpng.size()) {return 1;}
-  /* Write to a temp file and rename over the input (as the gzip path does) so
-     an interrupted write cannot destroy the original. */
-  std::string tmpname = std::string(Infile) + ".tmp";
-  if (lodepng::save_file(resultpng, tmpname.c_str()) != 0) {
-    fprintf(stderr, "Failed to write to file %s\n", tmpname.c_str());
-    remove(tmpname.c_str());
-    return -1;
-  }
-  if (RenameAndReplace(tmpname.c_str(), Infile)) {
-    remove(tmpname.c_str());
-    return -1;
-  }
-  return 0;
+  return VerifyAndReplace(Infile, origpng, resultpng, png_options.lossy_transparent);
 }
 
 #ifndef NOMULTI
@@ -2101,16 +2141,6 @@ int ZopflipngBatch(bool strip, const char * Infile, bool strict, unsigned Mode, 
   }
 
   if (resultpng.size() >= origpng.size()) return 1;
-  std::string tmpname = std::string(Infile) + ".tmp";
-  if (lodepng::save_file(resultpng, tmpname.c_str()) != 0) {
-    fprintf(stderr, "Failed to write to file %s\n", tmpname.c_str());
-    remove(tmpname.c_str());
-    return -1;
-  }
-  if (RenameAndReplace(tmpname.c_str(), Infile)) {
-    remove(tmpname.c_str());
-    return -1;
-  }
-  return 0;
+  return VerifyAndReplace(Infile, origpng, resultpng, !strict && (trial_filters[best] & 0xFF) != 6 && !apng);
 }
 #endif

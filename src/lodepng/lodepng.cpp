@@ -5352,7 +5352,10 @@ unsigned decode(unsigned char** out, size_t& buffersize, unsigned& w, unsigned& 
   if(*out && !error) {
     buffersize = lodepng_get_raw_size(w, h, &state.info_raw);
   }
-  else if(*out) free(*out);
+  else if(*out) {
+    free(*out);
+    *out = 0; /*as above: callers free on error too*/
+  }
   return error;
 }
 
