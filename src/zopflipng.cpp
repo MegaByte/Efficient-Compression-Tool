@@ -1415,7 +1415,7 @@ int PNGSetOrientation(const char* Infile, unsigned tag) {
       WriteExifValue(d, off, tag);
       BuildChunk(c, "eXIf", d);
       lodepng::insertChunks(png, chunks);
-      return lodepng::save_file(png, Infile) ? -1 : 0;
+      return ReplaceFile(Infile, png.data(), png.size()) ? -1 : 0;
     }
   }
   std::vector<unsigned char> ex;
@@ -1424,7 +1424,7 @@ int PNGSetOrientation(const char* Infile, unsigned tag) {
   size_t at = 8;
   if (at + 8 <= png.size()) at += 12 + lodepng_chunk_length(&png[at]);
   png.insert(png.begin() + at, ex.begin(), ex.end());
-  return lodepng::save_file(png, Infile) ? -1 : 0;
+  return ReplaceFile(Infile, png.data(), png.size()) ? -1 : 0;
 }
 
 
@@ -1514,16 +1514,7 @@ int PNGAutorotate(const char* Infile) {
   }
 
   lodepng::insertChunks(result, chunks);
-  std::string tmpname = std::string(Infile) + ".tmp";
-  if (lodepng::save_file(result, tmpname.c_str()) != 0) {
-    remove(tmpname.c_str());
-    return -1;
-  }
-  if (RenameAndReplace(tmpname.c_str(), Infile)) {
-    remove(tmpname.c_str());
-    return -1;
-  }
-  return 0;
+  return ReplaceFile(Infile, result.data(), result.size()) ? -1 : 0;
 }
 
 // ---- iCCP -> sRGB ------------------------------------------------------
@@ -1923,25 +1914,14 @@ static bool SamePixels(const std::vector<unsigned char>& origpng, const std::vec
   return same;
 }
 
-/* Verifies the result, writes it to a temp file and renames that over the input
-   (as the gzip path does) so an interrupted write cannot destroy the original.
-   Returns 0 if the file was replaced, -1 if it was left as it was. */
+/* Verifies the result and replaces the input with it. Returns 0 if the file was
+   replaced, -1 if it was left as it was. */
 static int VerifyAndReplace(const char* Infile, const std::vector<unsigned char>& origpng, const std::vector<unsigned char>& resultpng, bool ignore_hidden) {
   if (!SamePixels(origpng, resultpng, ignore_hidden)) {
     fprintf(stderr, "%s: optimized PNG does not decode to the original image, result discarded\n", Infile);
     return -1;
   }
-  std::string tmpname = std::string(Infile) + ".tmp";
-  if (lodepng::save_file(resultpng, tmpname.c_str()) != 0) {
-    fprintf(stderr, "Failed to write to file %s\n", tmpname.c_str());
-    remove(tmpname.c_str());
-    return -1;
-  }
-  if (RenameAndReplace(tmpname.c_str(), Infile)) {
-    remove(tmpname.c_str());
-    return -1;
-  }
-  return 0;
+  return ReplaceFile(Infile, resultpng.data(), resultpng.size()) ? -1 : 0;
 }
 
 int Zopflipng(bool strip, const char * Infile, bool strict, unsigned Mode, int filter, unsigned multithreading, unsigned quiet, unsigned iterations, unsigned stagnations, unsigned ultra, std::vector<unsigned char>& filter_bank, int filter_index, unsigned threads, unsigned extreme, bool srgb_compat) {

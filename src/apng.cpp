@@ -1694,15 +1694,5 @@ int OptimizeAPNG(const char* Infile, const APNGOptions& opt) {
 
   if (!have_result || result.size() >= origpng.size()) return ECT_APNG_NOGAIN;
 
-  std::string tmpname = std::string(Infile) + ".tmp";
-  if (lodepng::save_file(result, tmpname.c_str()) != 0) {
-    fprintf(stderr, "Failed to write to file %s\n", tmpname.c_str());
-    remove(tmpname.c_str());
-    return ECT_APNG_ERROR;
-  }
-  if (RenameAndReplace(tmpname.c_str(), Infile)) {
-    remove(tmpname.c_str());
-    return ECT_APNG_ERROR;
-  }
-  return ECT_APNG_REPLACED;
+  return ReplaceFile(Infile, result.data(), result.size()) ? ECT_APNG_ERROR : ECT_APNG_REPLACED;
 }

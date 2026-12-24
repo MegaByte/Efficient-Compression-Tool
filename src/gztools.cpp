@@ -7,103 +7,170 @@
 //
 
 #include "gztools.h"
-#include "zlib/zlib.h"
-#include "leanify/zip.h"
-#include <cstdio>
-#include <cstring>
-#include <cstdlib>
-#include <sys/stat.h>
-#ifdef _WIN32
-#include <io.h>
-#else
-#include <unistd.h>
-#endif
+#include "libdeflate/libdeflate.h"
+#include "support.h"
+#include "unaligned.h"
+#include <algorithm>
 
-int IsGzip(const char * Infile, char** gzip_name){
-    struct stat stats;
-    if (stat(Infile, &stats) != 0){
-      return 2;
-    }
-    size_t file_size = stats.st_size;
-    FILE * stream = fopen (Infile, "rb");
-    if (!stream){
-      return 2;
-    }
+typedef std::vector<unsigned char> Bytes;
 
-    //header is at least 10 bytes long
-    unsigned char buf [10];
-    if (fread(&buf, 1, 10, stream) != 10){
-      //A file too short to hold a gzip header simply is not one; only a real
-      //read error is an error. (Returning 2 here made every input under 10
-      //bytes fail to compress at all.)
-      int failed = ferror(stream);
-      fclose(stream);
-      return failed ? 2 : 0;
-    }
-    if (buf[0] == 31 && buf[1] == 139 && buf[2] == 8){
-      // FHCRC is stripped
-      if(buf[3] & 0x20){ //Encrypted
-        fprintf(stderr, "%s: File is encrypted, can't be optimized\n", Infile);
-        fclose(stream);
-        return 2;
-      }
-      unsigned char fextra = buf[3] & 0x4;
-      unsigned char fname = buf[3] & 0x8;
-      unsigned char fcomment = buf[3] & 0x10;
-      if (fname) {
-        //copy file name
-        unsigned short extra_size = 0;
-        if (fextra) {
-          if (fread(&extra_size, 1, sizeof(extra_size), stream) != sizeof(extra_size)) {
-            fclose(stream);
-            return 2;
-          }
-          if (12 + extra_size > file_size || fseek(stream, extra_size, SEEK_CUR) != 0) {
-            fclose(stream);
-            return 2;
-          }
-        }
-        //Current position: 10-byte header, plus the 2-byte XLEN and the extra
-        //field itself when FEXTRA is set.
-        long file_pos = fextra ? 12 + extra_size : 10;
-        unsigned max_fname_length = 2048;
-        if (file_size - file_pos < max_fname_length) {
-          max_fname_length = file_size - file_pos;
-        }
-        (*gzip_name) = (char*)malloc(max_fname_length);
-        if (fread((*gzip_name), 1, max_fname_length, stream) != max_fname_length) {
-          fclose(stream);
-          return 2;
-        }
-        size_t name_len = strnlen((*gzip_name), max_fname_length);
-        //if name_len < max_fname_length, string is null-terminated already, no action needed.
-        if (name_len >= max_fname_length) {
-          fprintf(stderr, "%s: file name too long\n", Infile);
-          fclose(stream);
-          return 2;
-        }
-      }
-      fclose(stream);
-      if(fextra || fcomment){ //extra field or comment
-        return 3;
-      }
-      return 1;
-    }
-    fclose(stream);
-    return 0;
+struct GzipHeader {
+  uint32_t mtime = 0;
+  unsigned char os = 3;     // Unix
+  std::string name;
+  bool has_name = false;
+  bool has_extra = false, has_comment = false;
+  bool random_access = false;
+};
+
+// GzipHeader flags
+enum {kFHCRC = 2, kFExtra = 4, kFName = 8, kFComment = 16, kFReserved = 0xE0};
+
+static bool IsGzip(const unsigned char* p, size_t size) {
+  return size >= 3 && p[0] == 31 && p[1] == 139 && p[2] == 8;
 }
 
-int IsZIP(const char * Infile){
-  FILE * stream = fopen (Infile, "rb");
-  if (!stream){
-    return -1;
+// Returns false if the header is truncated or uses undefined flags.
+static bool ParseGzipHeader(const Bytes& in, GzipHeader* header) {
+  if (in.size() < 10 || (in[3] & kFReserved)) return false;
+  unsigned flags = in[3];
+  header->mtime = in[4] | in[5] << 8 | in[6] << 16 | (uint32_t)in[7] << 24;
+  header->os = in[9];
+  size_t pos = 10;
+  if (flags & kFExtra) {
+    if (in.size() - pos < 2) return false;
+    size_t end = pos + 2 + (in[pos] | in[pos + 1] << 8);
+    if (end > in.size()) return false;
+    header->has_extra = true;
+    for (pos += 2; pos + 4 <= end; pos += 4 + (in[pos + 2] | in[pos + 3] << 8)) {
+      if ((in[pos] == 'B' && in[pos + 1] == 'C') || (in[pos] == 'R' && in[pos + 1] == 'A')) header->random_access = true;
+    }
+    pos = end;
   }
-  unsigned char buf [4];
-  if (fread(&buf, 1, 4, stream) != 4){
-    fclose(stream);
-    return -1;
+  if (flags & kFName) {
+    const void* end = memchr(in.data() + pos, 0, in.size() - pos);
+    if (!end) return false;
+    size_t length = (const unsigned char*)end - in.data() - pos;
+    header->name.assign((const char*)in.data() + pos, length);
+    header->has_name = true;
   }
-  fclose(stream);
+  header->has_comment = flags & kFComment;
+  return true;
+}
 
-  return memcmp(buf, Zip::header_magic, 4) == 0;
+/* Decompresses all members of a gzip file. Accounts for every input byte, so
+   that data after the last member is noticed instead of being lost. |out| gets
+   16 bytes of padding, which the match finder may read. */
+static bool Gunzip(const char* Infile, const Bytes& in, Bytes* out, size_t* outsize) {
+  struct libdeflate_decompressor* d = libdeflate_alloc_decompressor();
+  if (!d) exit(1);
+  size_t pos = 0, size = 0;
+  const char* problem = 0;
+  /* The last field is the size of the last member modulo 2^32, which is the
+     exact answer for nearly every file. Do not trust it beyond the format's
+     maximum ratio. */
+  uint64_t hint = in.size() < 18 ? 0 : in[in.size() - 4] | in[in.size() - 3] << 8 | in[in.size() - 2] << 16 | (uint64_t)in[in.size() - 1] << 24;
+  out->resize((size_t)std::min<uint64_t>(hint, (uint64_t)in.size() * 1032) + 16);
+  while (!problem && pos < in.size()) {
+    if (!IsGzip(in.data() + pos, in.size() - pos)) {
+      // gzip ignores zero padding at the end, which some tools produce.
+      if (std::all_of(in.begin() + pos, in.end(), [](unsigned char c) {return c == 0;})) break;
+      problem = "data after the end of the gzip stream";
+      break;
+    }
+    size_t used = 0, written = 0;
+    switch (libdeflate_gzip_decompress_ex(d, in.data() + pos, in.size() - pos, out->data() + size, out->size() - 16 - size, &used, &written)) {
+      case LIBDEFLATE_SUCCESS:
+        pos += used;
+        size += written;
+        break;
+      case LIBDEFLATE_INSUFFICIENT_SPACE:
+        if (out->size() > SIZE_MAX / 2) {problem = "too big";}
+        else {out->resize(out->size() * 2 + 65536);}
+        break;
+      default:
+        problem = "corrupt gzip data";
+    }
+  }
+  libdeflate_free_decompressor(d);
+  if (problem) {
+    fprintf(stderr, "%s: %s, file will not be optimized\n", Infile, problem);
+    return false;
+  }
+  out->resize(size + 16);
+  *outsize = size;
+  return true;
+}
+
+GzipResult OptimizeGzip(const char* Infile, const ECTOptions& Options) {
+  Bytes file, inflated;
+  if (ReadFile(Infile, &file)) return GZIP_FAILED;
+  if (file.empty()) {
+    fprintf(stderr, "%s: Compression of empty files is currently not supported\n", Infile);
+    return GZIP_FAILED;
+  }
+
+  GzipHeader header;
+  size_t size = file.size();
+  const bool gzip = IsGzip(file.data(), file.size());
+  if (gzip) {
+    if (!ParseGzipHeader(file, &header)) {
+      fprintf(stderr, "%s: unsupported gzip header\n", Infile);
+      return GZIP_FAILED;
+    }
+    if (Options.Strict && (header.has_extra || header.has_comment)) {
+      fprintf(stderr, "%s: File includes extra field or comment, can't be optimized in strict mode\n", Infile);
+      return GZIP_FAILED;
+    }
+    /* BGZF (used by BAM and VCF) and dictzip split the data into small blocks
+       that can be read on their own. One long stream would be much smaller but
+       useless to the programs that need this. */
+    if (header.random_access && !Options.strip) {
+      fprintf(stderr, "%s: gzip file with random access, left alone (use -strip to optimize it anyway)\n", Infile);
+      return GZIP_OPTIMIZED;
+    }
+    if (!Gunzip(Infile, file, &inflated, &size)) return GZIP_FAILED;
+  } else {
+    header.mtime = (uint32_t)get_file_time(Infile);
+    std::string name = Infile;
+    header.name = name.substr(name.find_last_of("/\\") + 1);
+    header.has_name = true;
+    file.resize(size + 16);
+    inflated.swap(file);
+  }
+
+  // The deflate code allocates its output with malloc.
+  size_t outsize = 0;
+  unsigned char* out = (unsigned char*)malloc(10 + header.name.size() + 1);
+  if (!out) exit(1);
+  const unsigned char start[4] = {31, 139, 8, (unsigned char)(header.has_name ? kFName : 0)};
+  memcpy(out, start, 4);
+  ECTStoreLE32(out + 4, header.mtime);
+  out[8] = 2;  // slowest compression
+  out[9] = header.os;
+  outsize = 10;
+  if (header.has_name) {
+    memcpy(out + outsize, header.name.c_str(), header.name.size() + 1);
+    outsize += header.name.size() + 1;
+  }
+  ZopfliBuffer(Options.Mode, Options.DeflateMultithreading, inflated.data(), size, &out, &outsize, Options.Iterations, Options.Stagnations, Options.Ultra);
+  out = (unsigned char*)realloc(out, outsize + 8);
+  if (!out) exit(1);
+  ECTStoreLE32(out + outsize, libdeflate_crc32(0, inflated.data(), size));
+  ECTStoreLE32(out + outsize + 4, (uint32_t)size);
+  outsize += 8;
+
+  GzipResult result = GZIP_FAILED;
+  Bytes packed(out, out + outsize), check;
+  free(out);
+  size_t checksize = 0;
+  if (!Gunzip(Infile, packed, &check, &checksize) || checksize != size || memcmp(check.data(), inflated.data(), size)) {
+    fprintf(stderr, "%s: verification of compressed data failed, keeping original file\n", Infile);
+  } else if (!gzip) {
+    std::string outname = std::string(Infile) + ".gz";
+    if (!CreateFileLike(outname.c_str(), Infile, packed.data(), packed.size())) result = GZIP_CREATED;
+  } else if (packed.size() >= file.size() || !ReplaceFile(Infile, packed.data(), packed.size())) {
+    result = GZIP_OPTIMIZED;
+  }
+  return result;
 }

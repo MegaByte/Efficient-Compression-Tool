@@ -7,16 +7,13 @@
 #include "apng.h"
 #include "support.h"
 #include "gztools.h"
-#include "miniz/miniz.h"
-#include <limits.h>
+#include "leanify/zip.h"
+#include <algorithm>
 #include <atomic>
+#include <limits.h>
 
 #ifndef NOMULTI
 #include <thread>
-#endif
-
-#ifdef MP3_SUPPORTED
-#include <id3/tag.h>
 #endif
 
 #ifdef _WIN32
@@ -38,17 +35,11 @@ static void Usage() {
             " compiled on %s\n"
 #endif
             "Folder support "
-#ifdef FS_SUPPORTED
             "enabled\n"
-#else
-            "disabled\n"
-#endif
 
             "Losslessly optimizes GZIP, ZIP, JPEG and PNG files\n"
             "Usage: ect [Options] files"
-#ifdef FS_SUPPORTED
             "/folders"
-#endif
             "...\n"
             "Options:\n"
             " -1 to -9          Set compression level (Default: 3)\n"
@@ -57,9 +48,7 @@ static void Usage() {
             " -autorotate       Automatically rotate JPEGs, when perfectly transformable,\n"
             "                   and PNGs carrying an eXIf orientation (needs -strip)\n"
             " -autorotate=force Automatically rotate JPEGs, dropping non-transformable edge blocks\n"
-#ifdef FS_SUPPORTED
             " -recurse          Recursively search directories\n"
-#endif
             " -zip              Compress file(s) with ZIP algorithm\n"
             " -gzip             Compress file(s) with GZIP algorithm\n"
             " -quiet            Print only error messages\n"
@@ -136,60 +125,6 @@ static void ECT_ReportSavings(){
         else{printf("%0.2f", bmul);}
         printf("%sB (%0.4f%%)\n", counter2, (100.0 * localSavings)/localBytes);}
     else {printf("No compatible files found\n");}
-}
-
-static int ECTGzip(const char * Infile, const unsigned Mode, unsigned char multithreading, long long fs, unsigned ZIP, int strict, unsigned iterations, unsigned stagnations, unsigned ultra){
-    if (!fs){
-      printf("%s: Compression of empty files is currently not supported\n", Infile);
-      return 2;
-    }
-    char* gzip_name = 0;
-    int isGZ = IsGzip(Infile, &gzip_name);
-    if(isGZ == 2){
-      if (gzip_name) {
-        free(gzip_name);
-      }
-      return 2;
-    }
-    if(isGZ == 3 && strict){
-      if (gzip_name) {
-        free(gzip_name);
-      }
-      fprintf(stderr, "%s: File includes extra field or comment, can't be optimized in strict mode\n", Infile);
-      return 2;
-    }
-
-    std::string out_str = ((std::string)Infile).append(ZIP ? ".zip" : isGZ ? ".tmp" : ".gz");
-    const char* out_name = out_str.c_str();
-    if (ZIP || !isGZ){
-      if (exists(out_name)) {
-        fprintf(stderr, "%s: Compressed file already exists\n", Infile);
-        return 2;
-      }
-      if (ZopfliGzip(Infile, out_name, Mode, multithreading, ZIP, 0, Infile, iterations, stagnations, ultra)) {return 2;}
-      return 1;
-    }
-    else {
-      if (exists(out_name) || ZopfliGzip(Infile, out_name, Mode, multithreading, ZIP, 1, gzip_name, iterations, stagnations, ultra)) {
-        if (gzip_name) {
-          free(gzip_name);
-        }
-        return 2;
-      }
-      if (gzip_name) {
-        free(gzip_name);
-      }
-      if (filesize(out_name) < filesize(Infile)){
-        if (RenameAndReplace(out_name, Infile)) {
-          unlink(out_name);
-          return 2;
-        }
-      }
-      else {
-        unlink(out_name);
-      }
-      return 0;
-    }
 }
 
 //A dSIG chunk signs the bytes of the file, so any optimization invalidates it.
@@ -518,278 +453,166 @@ static unsigned char OptimizePNG(const char * Infile, const ECTOptions& Options)
     return rc;
 }
 
-static unsigned char OptimizeJPEG(const char * Infile, const ECTOptions& Options){
-    size_t stsize = 0;
+enum FileType {TYPE_OTHER, TYPE_PNG, TYPE_JPEG};
 
-    int res = mozjpegtran(Options.Arithmetic, Options.Progressive && (Options.Mode > 1 || filesize(Infile) > 5000), Options.strip, Options.Autorotate, Infile, Infile, &stsize);
-    if (Options.Progressive && Options.Mode > 1 && res != 2){
-        if(res == 1 || (Options.Mode == 2 && stsize < 6500) || (Options.Mode == 3 && stsize < 10000) || (Options.Mode == 4 && stsize < 15000) || (Options.Mode > 4 && stsize < 20000)){
-            res = mozjpegtran(Options.Arithmetic, false, Options.strip, Options.Autorotate, Infile, Infile, &stsize);
-        }
-    }
-    return res == 2;
+static FileType GetFileType(const std::string& path){
+    std::string x = path.substr(path.find_last_of(".") + 1);
+    if (x == "PNG" || x == "png") {return TYPE_PNG;}
+    if (x == "jpg" || x == "JPG" || x == "JPEG" || x == "jpeg") {return TYPE_JPEG;}
+    return TYPE_OTHER;
 }
-
-#ifdef MP3_SUPPORTED
-#error MP3 code may corrupt metadata and has been disabled.
-static void OptimizeMP3(const char * Infile, const ECTOptions& Options){
-    ID3_Tag orig (Infile);
-    size_t start = orig.Size();
-    ID3_Frame* picFrame = orig.Find(ID3FID_PICTURE);
-    if (picFrame)
-    {
-        ID3_Field* mime = picFrame->GetField(ID3FN_MIMETYPE);
-        if (mime){
-            char mimetxt[20];
-            mime->Get(mimetxt, 19);
-            ID3_Field* pic = picFrame->GetField(ID3FN_DATA);
-            bool ispng = memcmp(mimetxt, "image/png", 9) == 0 || memcmp(mimetxt, "PNG", 3) == 0;
-            if (pic && (memcmp(mimetxt, "image/jpeg", 10) == 0 || ispng)){
-                pic->ToFile("out.jpg");
-                if (ispng){
-                    OptimizePNG("out.jpg", Options);
-                }
-                else{
-                    OptimizeJPEG("out.jpg", Options);
-                }
-                pic->FromFile("out.jpg");
-                unlink("out.jpg");
-                orig.SetPadding(false);
-                //orig.SetCompression(true);
-                if (orig.Size() < start){
-                    orig.Update();
-                }
-            }
-        }
-    }
-}
-#endif
 
 unsigned fileHandler(const char * Infile, const ECTOptions& Options, int internal){
-    std::string Ext = Infile;
-    std::string x = Ext.substr(Ext.find_last_of(".") + 1);
-    time_t t = 0;
-    unsigned error = 0;
+    const FileType type = GetFileType(Infile);
+    const bool gzip = Options.Gzip && !internal;
+    if (!gzip && !(type == TYPE_PNG && Options.PNG_ACTIVE) && !(type == TYPE_JPEG && Options.JPEG_ACTIVE)) {
+        return 0;
+    }
 
-    if ((Options.PNG_ACTIVE && (x == "PNG" || x == "png")) || (Options.JPEG_ACTIVE && (x == "jpg" || x == "JPG" || x == "JPEG" || x == "jpeg")) || (Options.Gzip && !internal)){
-        if(Options.keep){
-            t = get_file_time(Infile);
-        }
-        long long size = filesize(Infile);
-        if (size < 0){
-            printf("%s: bad file\n", Infile);
-            return 1;
-        }
-        int statcompressedfile = 0;
-        if (size < 1200000000) {//completely random value
-            if (Options.Gzip && !internal) {
-                statcompressedfile = ECTGzip(Infile, Options.Mode, Options.DeflateMultithreading, size, Options.Zip, Options.Strict, Options.Iterations, Options.Stagnations, Options.Ultra);
-                if (statcompressedfile == 2){
-                    return 1;
-                }
-            } else if (x == "PNG" || x == "png") {
-                error = OptimizePNG(Infile, Options);
-            } else if (x == "jpg" || x == "JPG" || x == "JPEG" || x == "jpeg") {
-                error = OptimizeJPEG(Infile, Options);
-            }
-            if(Options.SavingsCounter && !internal){
-                processedfiles.fetch_add(1);
-                bytes.fetch_add(size);
-                if (!statcompressedfile){
-                savings.fetch_add(size - filesize(Infile));
-                }
-                else if (statcompressedfile){
-                    savings.fetch_add((size - filesize(((std::string)Infile).append(Options.Zip ? ".zip" : ".gz").c_str())));
-                }
-            }
-        }
-        else{printf("%s: File too big\n", Infile);}
-        if(Options.keep && !statcompressedfile){
-            set_file_time(Infile, t);
-        }
+    const long long size = filesize(Infile);
+    if (size < 0) {
+        fprintf(stderr, "%s: bad file\n", Infile);
+        return 1;
     }
-#ifdef MP3_SUPPORTED
-    else if(x == "mp3"){
-        OptimizeMP3(Infile, Options);
+    //Every format is processed in memory, in several copies.
+    if (size >= 1200000000) {
+        fprintf(stderr, "%s: File too big\n", Infile);
+        return 1;
     }
-#endif
+    const time_t t = Options.keep ? get_file_time(Infile) : 0;
+
+    unsigned error = 0;
+    std::string result = Infile;
+    if (gzip) {
+        GzipResult res = OptimizeGzip(Infile, Options);
+        if (res == GZIP_FAILED) {return 1;}
+        if (res == GZIP_CREATED) {result += ".gz";}
+    } else if (type == TYPE_PNG) {
+        error = OptimizePNG(Infile, Options);
+    } else {
+        error = OptimizeJPEG(Infile, Options);
+    }
+
+    if (Options.SavingsCounter && !internal) {
+        processedfiles.fetch_add(1);
+        bytes.fetch_add(size);
+        savings.fetch_add(size - filesize(result.c_str()));
+    }
+    if (Options.keep) {
+        set_file_time(result.c_str(), t);
+    }
     return error;
 }
 
-unsigned zipHandler(std::vector<int> args, const char * argv[], int files, const ECTOptions& Options, unsigned depth){
-    std::string extension = ((std::string)argv[args[0]]).substr(((std::string)argv[args[0]]).find_last_of(".") + 1);
-    std::string zipfilename = argv[args[0]];
-    size_t local_bytes = 0;
-    unsigned i = 0;
-    time_t t = -1;
-    if((extension=="zip" || extension=="ZIP" || IsZIP(argv[args[0]]) == 1) && !isDirectory(argv[args[0]])){
-        i++;
-        if(exists(argv[args[0]])){
-            local_bytes += filesize(zipfilename.c_str());
-            if(Options.keep){
-                t = get_file_time(argv[args[0]]);
-            }
+//Lists the files in a folder, and in those below it if recurse is set. Folders
+//that cannot be read are reported and skipped. Sorted, because the order in
+//which a file system returns its entries is arbitrary.
+static bool ListFolder(const std::string& folder, bool recurse, std::vector<std::filesystem::path>* paths){
+    namespace fs = std::filesystem;
+    std::error_code ec;
+    if (recurse) {
+        fs::recursive_directory_iterator it(folder, fs::directory_options::skip_permission_denied, ec), end;
+        while (!ec && it != end) {
+            paths->push_back(it->path());
+            it.increment(ec);
         }
     } else {
-        //Construct name
-        if (!isDirectory(argv[args[0]])
-#ifdef FS_SUPPORTED
-           && std::filesystem::is_regular_file(argv[args[0]])
-#endif
-           ) {
-            // Cut off file extension, but handle file names beginning with a dot correctly
-            if(zipfilename.find_last_of(".") > zipfilename.find_last_of("/\\") + 1) {
-                zipfilename = zipfilename.substr(0, zipfilename.find_last_of("."));
+        fs::directory_iterator it(folder, ec), end;
+        while (!ec && it != end) {
+            paths->push_back(it->path());
+            it.increment(ec);
+        }
+    }
+    std::sort(paths->begin(), paths->end());
+    if (ec) {
+        fprintf(stderr, "%s: %s\n", folder.c_str(), ec.message().c_str());
+        return false;
+    }
+    return true;
+}
+
+//Adds files and folders to the first argument if that is a ZIP archive,
+//otherwise to a new archive named after it, and optimizes the archive.
+static unsigned zipHandler(const std::vector<std::string>& args, const ECTOptions& Options){
+    namespace fs = std::filesystem;
+    std::error_code ec;
+    std::string archive = args[0];
+    std::string extension = archive.substr(archive.find_last_of(".") + 1);
+    const bool existing = !isDirectory(archive.c_str()) && (extension == "zip" || extension == "ZIP" || IsZIP(archive.c_str()));
+    if (existing) {
+        if (!exists(archive.c_str())) {
+            fprintf(stderr, "%s: can't read file\n", archive.c_str());
+            return 1;
+        }
+    } else {
+        if (fs::is_regular_file(archive, ec)) {
+            //Cut off the extension, but handle names beginning with a dot
+            size_t slash = archive.find_last_of("/\\"), dot = archive.find_last_of(".");
+            if (dot != std::string::npos && dot > (slash == std::string::npos ? 0 : slash + 1)) {
+                archive.erase(dot);
             }
         } else {
-            // Canonicalize relative directory names ending in '.' or '..'.
-#ifndef _WIN32
-            char abs_path[PATH_MAX];
-            if (!realpath(argv[args[0]], abs_path)) {
-#else
-            char abs_path[MAX_PATH];
-            if (!GetFullPathNameA(argv[args[0]], MAX_PATH, abs_path, 0)) {
-#endif
-                printf("Error: Could not find directory\n");
+            //Resolve names like "." and ".."
+            archive = fs::canonical(archive, ec).string();
+            if (ec) {
+                fprintf(stderr, "%s: %s\n", args[0].c_str(), ec.message().c_str());
                 return 1;
             }
-            zipfilename = abs_path;
-            if(zipfilename.back() == '/' || zipfilename.back() == '\\') {
-                zipfilename.pop_back();
-            }
         }
-        zipfilename += ".zip";
-        if(exists(zipfilename.c_str())){
-            printf("Error: ZIP file for chosen file/folder already exists, but is not listed.\n");
+        archive += ".zip";
+        if (exists(archive.c_str())) {
+            fprintf(stderr, "Error: ZIP file for chosen file/folder already exists, but is not listed.\n");
             return 1;
         }
     }
 
-    int error = 0;
-    for(; error == 0 && i < files; i++){
-        if(isDirectory(argv[args[i]])){
-#ifdef FS_SUPPORTED
-            std::string fold = std::filesystem::canonical(argv[args[i]]).generic_string();
-            int substr = std::filesystem::path(fold).has_parent_path() ? std::filesystem::path(fold).parent_path().generic_string().length() + 1 : 0;
-
-            std::filesystem::recursive_directory_iterator a(fold), b;
-            std::vector<std::filesystem::path> paths(a, b);
-            for(unsigned j = 0; j < paths.size(); j++){
-                std::string newfile = paths[j].generic_string();
-                const char* name = newfile.erase(0, substr).c_str();
-                std::string file_string = paths[j].generic_string();
-                const char* file_path = file_string.c_str();
-
-                if(isDirectory(file_path)){
-                    //Only add dir if it is empty to minimize filesize
-                    if (j + 1 < paths.size()) {
-                        //recursive_directory_iterator descends immediately, so a
-                        //non-empty dir is followed by its first child ("dir/...")
-                        std::string next = paths[j + 1].generic_string();
-                        std::string prefix = file_string + "/";
-                        if (next.compare(0, prefix.size(), prefix) == 0) {
-                            continue;
-                        }
-                    }
-                    if (!mz_zip_add_mem_to_archive_file_in_place(zipfilename.c_str(), (((std::string)name) + "/").c_str(), 0, 0, 0, 0, file_path)) {
-                        printf("can't add directory '%s'\n", file_path);
-                    }
-                }
-                else{
-                    long long f = filesize(file_path);
-                    if(f > UINT_MAX){
-                        printf("%s: file too big\n", file_path);
-                        continue;
-                    }
-                    if(f < 0){
-                        printf("%s: can't read file\n", file_path);
-                        continue;
-                    }
-                    char* file = (char*)malloc(f);
-                    if(!file){
-                        exit(1);
-                    }
-                    FILE* stream = fopen(file_path, "rb");
-                    if (!stream){
-                        free(file); error = 1; continue;
-                    }
-                    if (fread(file, 1, f, stream) != f){
-                        fclose(stream); free(file); error = 1; continue;
-                    }
-                    fclose(stream);
-                    if(!mz_zip_add_mem_to_archive_file_in_place(zipfilename.c_str(), name, file, f, 0, 0, file_path)){
-                        printf("can't add file '%s'\n", file_path);
-                        free(file); error = 1; continue;
-                    }
-                    else{
-                        local_bytes += filesize(file_path);
-                    }
-                    free(file);
-                }
-            }
-            if(!paths.size()){
-                if (!mz_zip_add_mem_to_archive_file_in_place(zipfilename.c_str(), (fold.erase(0, substr) + "/").c_str(), 0, 0, 0, 0, argv[args[i]])) {
-                    printf("can't add directory '%s'\n", argv[args[i]]);
-                }
-            }
-#else
-            printf("%s: Zipping folders is not supported\n", argv[args[i]]);
-#endif
+    unsigned error = 0;
+    std::vector<ZipInput> inputs;
+    for (size_t i = existing; i < args.size(); i++) {
+        if (!isDirectory(args[i].c_str())) {
+            inputs.push_back({args[i], args[i].substr(args[i].find_last_of("/\\") + 1)});
+            continue;
         }
-        else{
-
-            const char* fname = argv[args[i]];
-            long long f = filesize(fname);
-            if(f > UINT_MAX){
-                printf("%s: file too big\n", fname);
+        const fs::path folder = fs::canonical(args[i], ec);
+        std::vector<fs::path> paths;
+        if (ec || !ListFolder(folder.string(), true, &paths)) {
+            error = 1;
+        }
+        paths.push_back(folder);
+        const size_t parent = folder.parent_path().generic_string().length();
+        for (const fs::path& path : paths) {
+            std::string file = path.string(), name = path.generic_string().substr(parent);
+            name.erase(0, name.find_first_not_of('/'));
+            if (fs::is_directory(path, ec)) {
+                //The folders of files exist implicitly
+                if (!fs::is_empty(path, ec) || ec || name.empty()) {continue;}
+                name += "/";
+            } else if (!fs::is_regular_file(path, ec)) {
+                fprintf(stderr, "%s: not a regular file, skipped\n", file.c_str());
                 continue;
             }
-            if(f < 0){
-                printf("%s: can't read file\n", fname);
-                continue;
-            }
-            char* file = (char*)malloc(f);
-            if(!file){
-                exit(1);
-            }
-
-            FILE * stream = fopen (fname, "rb");
-            if (!stream){
-                free(file); error = 1; continue;
-            }
-            if (fread(file, 1, f, stream) != f){
-                fclose(stream); free(file); error = 1; continue;
-            }
-
-            fclose(stream);
-            if (!mz_zip_add_mem_to_archive_file_in_place(zipfilename.c_str(), ((std::string)argv[args[i]]).substr(((std::string)argv[args[i]]).find_last_of("/\\") + 1).c_str(), file, f, 0, 0, argv[args[i]])
-                ) {
-                printf("can't add file '%s'\n", argv[0]);
-                free(file); error = 1; continue;
-            }
-            local_bytes += filesize(argv[args[i]]);
-
-            free(file);
-
+            inputs.push_back({file, name});
         }
     }
-    size_t localProcessedFiles = 0;
-    error |= ReZipFile(zipfilename.c_str(), Options, &localProcessedFiles, depth);
-    if(t >= 0){
-        set_file_time(zipfilename.c_str(), t);
+    if (!existing && inputs.empty()) {
+        return 1;
     }
 
-    /* Only the top-level archive contributes to the totals. Nested archives
-       re-enter here through Zip::RecompressFile, and counting them too made
-       the report add every layer's bytes on top of the outer file's (an 8-level
-       nest of a 39KB archive reported 193KB processed over 5 "files"). */
-    if(!depth){
-        long long newsize = filesize(zipfilename.c_str());
-        processedfiles.fetch_add(localProcessedFiles);
-        bytes.fetch_add(local_bytes);
-        if(newsize >= 0){
-            savings.fetch_add(local_bytes - newsize);
-        }
+    long long before = existing ? filesize(archive.c_str()) : 0;
+    for (const ZipInput& input : inputs) {
+        if (input.name.back() != '/') {before += std::max(0ll, filesize(input.path.c_str()));}
+    }
+    const time_t t = existing && Options.keep ? get_file_time(archive.c_str()) : -1;
+    size_t entries = 0;
+    error |= OptimizeZip(archive.c_str(), !existing, inputs, Options, &entries);
+    if (t >= 0) {
+        set_file_time(archive.c_str(), t);
+    }
+    const long long after = filesize(archive.c_str());
+    if (after >= 0) {
+        processedfiles.fetch_add(entries);
+        bytes.fetch_add(before);
+        savings.fetch_add(before - after);
     }
     return error;
 }
@@ -812,9 +635,7 @@ int main(int argc, const char * argv[]) {
     Options.Progressive = false;
     Options.Autorotate = 0;
     Options.Mode = 3;
-#ifdef FS_SUPPORTED
     Options.Recurse = false;
-#endif
     Options.PNG_ACTIVE = true;
     Options.JPEG_ACTIVE = true;
     Options.Arithmetic = false;
@@ -862,9 +683,7 @@ int main(int argc, const char * argv[]) {
             else if (strncmp(argv[i], "-keep", strlen) == 0) {Options.keep = true;}
             else if (strcmp(argv[i], "--disable-jpeg") == 0 || strcmp(argv[i], "--disable-jpg") == 0 ){Options.JPEG_ACTIVE = false;}
             else if (strcmp(argv[i], "--disable-png") == 0){Options.PNG_ACTIVE = false;}
-#ifdef FS_SUPPORTED
             else if (strncmp(argv[i], "-recurse", strlen) == 0)  {Options.Recurse = 1;}
-#endif
             else if (strncmp(argv[i], "--try-orientations", 18) == 0) {
                 if (strncmp(argv[i], "--try-orientations=", 19) == 0) {
                     int n = atoi(argv[i] + 19);
@@ -953,36 +772,29 @@ int main(int argc, const char * argv[]) {
             Options.Allfilters = 0;
         }
         if(Options.Zip && files){
-            error |= zipHandler(args, argv, files, Options);
+            std::vector<std::string> names;
+            for (int i : args) {names.push_back(argv[i]);}
+            error |= zipHandler(names, Options);
         }
         else {
             std::vector<std::string> fileList;
             for (int j = 0; j < files; j++){
-#ifdef FS_SUPPORTED
-                if (std::filesystem::is_regular_file(argv[args[j]])){
-                    fileList.push_back(argv[args[j]]);
-                }
-                else if (std::filesystem::is_directory(argv[args[j]])){
-                    if(Options.Recurse){std::filesystem::recursive_directory_iterator a(argv[args[j]]), b;
-                        std::vector<std::filesystem::path> paths(a, b);
-                        for(unsigned i = 0; i < paths.size(); i++){
-                            fileList.push_back(paths[i].string());
-                        }
-                    }
-                    else{
-                        std::filesystem::directory_iterator a(argv[args[j]]), b;
-                        std::vector<std::filesystem::path> paths(a, b);
-                        for(unsigned i = 0; i < paths.size(); i++){
-                            fileList.push_back(paths[i].string());
-                        }
+                const char* path = argv[args[j]];
+                if (isDirectory(path)) {
+                    std::vector<std::filesystem::path> paths;
+                    if (!ListFolder(path, Options.Recurse, &paths)) {error = 1;}
+                    for (const std::filesystem::path& p : paths) {
+                        std::error_code ec;
+                        if (std::filesystem::is_regular_file(p, ec)) {fileList.push_back(p.string());}
                     }
                 }
-                else{
+                else if (exists(path)) {
+                    fileList.push_back(path);
+                }
+                else {
+                    fprintf(stderr, "%s: can't read file\n", path);
                     error = 1;
                 }
-#else
-                fileList.push_back(argv[args[j]]);
-#endif
             }
 #ifndef NOMULTI
             /* Per-file threading is byte-identical to serial and scales nearly

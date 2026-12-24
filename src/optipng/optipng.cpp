@@ -172,6 +172,21 @@ static int opng_copy_file(struct opng_session *session, FILE *in_stream, FILE *o
     return opng_copy_png(&context, in_stream, session->Infile, out_stream, session->Outfile);
 }
 
+/* Closes the temporary file and moves its contents to Infile, unless that would
+   make it bigger than max_size. */
+static void opng_replace_file(const std::string& temp, FILE* stream, const char* Infile, long long max_size)
+{
+    bool failed = ferror(stream) != 0;
+    failed |= fclose(stream) != 0;
+    std::vector<unsigned char> data;
+    if (failed) {
+        opng_error(Infile, "Can't write the temporary file");
+    } else if (filesize(temp.c_str()) <= max_size && !ReadFile(temp.c_str(), &data)) {
+        ReplaceFile(Infile, data.data(), data.size());
+    }
+    remove(temp.c_str());
+}
+
 static int opng_optimize_impl(struct opng_session *session, const char *Infile, bool force_no_palette)
 {
     FILE * fstream = fopen(Infile, "rb");
@@ -208,37 +223,16 @@ static int opng_optimize_impl(struct opng_session *session, const char *Infile, 
         opng_error(Infile, "Can't write file");
         return -1;
     }
-    // Find a valid backup file descriptor.
-    FILE* backup_stream;
-    char backup_fname[32];
-
+    // The new file is written to a temporary one first.
+    FILE* backup_stream = NULL;
+    std::string backup_fname;
     if (options->optim_level < 2) {
-#ifdef _WIN32
-      memcpy(backup_fname, "tmpXXXXXX", 10);
-#ifdef _MSC_VER
-      _mktemp_s(backup_fname, 10);
-#else
-      int descriptor = mkstemp(backup_fname);
-      close(descriptor);
-      //Just in case
-      unlink(backup_fname);
-#endif
-      memcpy(backup_fname + 9, ".png", 5);
-      if (exists(backup_fname)) {
-        opng_error(Infile, "Can't back up the output file");
+      backup_fname = WriteTempFile(".png", NULL, 0);
+      backup_stream = backup_fname.empty() ? NULL : fopen(backup_fname.c_str(), "wb");
+      if (!backup_stream) {
+        opng_error(Infile, "Can't create a temporary file");
         return -1;
       }
-      backup_stream = fopen(backup_fname, "wb");
-#else
-      memcpy(backup_fname, "tmpXXXXXX.png", strlen("tmpXXXXXX.png") + 1);
-
-      int fd = mkstemps(backup_fname, 4);
-      if (fd < 0) {
-        perror("Can't back up the output file");
-        return -1;
-      }
-      backup_stream = fdopen(fd, "wb");
-#endif
     }
 
     int optimal_filter = -1;
@@ -248,16 +242,13 @@ static int opng_optimize_impl(struct opng_session *session, const char *Infile, 
         fstream = fopen(Infile, "rb");
         if (!fstream) {
             opng_error(Infile, "Can't reopen file");
-        } else {
-            if (!backup_stream) {
-                opng_error(Infile, "Can't open file for writing");
-            } else {
-                opng_copy_file(session, fstream, backup_stream);
-                fclose(fstream);
-                fclose(backup_stream);
-                RenameAndReplace(backup_fname, Infile);
-            }
+            fclose(backup_stream);
+            remove(backup_fname.c_str());
+            return -1;
         }
+        opng_copy_file(session, fstream, backup_stream);
+        fclose(fstream);
+        opng_replace_file(backup_fname, backup_stream, Infile, LLONG_MAX);
         return 0;
     }
         uint64_t best_idat = 0;
@@ -290,13 +281,7 @@ static int opng_optimize_impl(struct opng_session *session, const char *Infile, 
 
         if (options->optim_level == 1) {
             opng_write_file(session, backup_stream, optimal_filter == 5, 1, false);
-            long new_size = ftell(backup_stream);
-            fclose(backup_stream);
-            if (new_size <= orig_size) {
-                RenameAndReplace(backup_fname, Infile);
-            } else {
-                unlink(backup_fname);
-            }
+            opng_replace_file(backup_fname, backup_stream, Infile, orig_size);
         }
     return optimal_filter;
 }

@@ -17,7 +17,7 @@ if(NOT CMAKE_BUILD_TYPE)
 endif()
 
 # Link-time optimization across the statically-linked subprojects (lodepng,
-# zopfli, zlib, miniz, optipng, leanify) enables cross-TU inlining of the hot
+# zopfli, zlib, optipng, leanify) enables cross-TU inlining of the hot
 # deflate/match-finder loops.
 include(CheckIPOSupported)
 check_ipo_supported(RESULT ECT_IPO_SUPPORTED OUTPUT ECT_IPO_ERROR)
@@ -140,11 +140,9 @@ endif()
 add_definitions(-DZLIB_CONST)
 
 option(ECT_MULTITHREADING "Enable multithreaded processing support" ON)
-option(ECT_MP3_SUPPORT "Enable MP3 support (not currently working)" OFF)
 
 add_subdirectory(leanify EXCLUDE_FROM_ALL)
 add_subdirectory(lodepng EXCLUDE_FROM_ALL)
-add_subdirectory(miniz EXCLUDE_FROM_ALL)
 add_subdirectory(zlib EXCLUDE_FROM_ALL)
 # Make the find_package(ZLIB) call in the bundled libpng (via optipng below) use
 # the zlib target above. Otherwise it finds a system or vcpkg copy, and two zlibs
@@ -207,7 +205,6 @@ set_property(TARGET mozjpeg-static PROPERTY IMPORTED_LOCATION ${BINARY_DIR}/${MO
 target_link_libraries(ect
   leanify::leanify
   lodepng::lodepng
-  miniz::miniz
   optipng::optipng
   zopfli::zopfli
   zlib::zlib
@@ -226,12 +223,6 @@ if(NOT ECT_MULTITHREADING)
   target_compile_definitions(ect
     PRIVATE
     NOMULTI=1)
-endif()
-
-if(ECT_MP3_SUPPORT)
-  target_compile_definitions(ect
-    PRIVATE
-    MP3_SUPPORTED=1)
 endif()
 
 # `make check-apng` optimizes a set of hand-built animations and checks each

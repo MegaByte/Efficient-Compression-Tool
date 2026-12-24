@@ -5,6 +5,9 @@
 //  Created by Felix Hanau on 02.01.15.
 //
 
+#ifndef ECT_MAIN_H_
+#define ECT_MAIN_H_
+
 #include <cstdio>
 #include <cstdlib>
 #include <string>
@@ -13,8 +16,6 @@
 #include <vector>
 #include <climits>
 
-/* Folder input uses std::filesystem and requires C++17. */
-#define FS_SUPPORTED
 #include <filesystem>
 
 struct ECTOptions{
@@ -43,9 +44,7 @@ struct ECTOptions{
   bool Genetic = false;
   //Number of differently-seeded parses raced per deflate (0/1 = one attempt).
   unsigned Extreme = 0;
-#ifdef FS_SUPPORTED
   bool Recurse = false;
-#endif
   unsigned DeflateMultithreading = 0;
   unsigned FileMultithreading = 0;
   bool keep = false;
@@ -74,16 +73,16 @@ int Zopflipng(bool strip, const char * Infile, bool strict, unsigned Mode, int f
 #ifndef NOMULTI
 int ZopflipngBatch(bool strip, const char * Infile, bool strict, unsigned Mode, const int* trial_filters, unsigned n_trials, unsigned threads, unsigned multithreading, unsigned quiet, unsigned iterations, unsigned stagnations, unsigned ultra, std::vector<unsigned char>& filter_bank, int first_filter_index, unsigned extreme = 0, bool srgb_compat = false);
 #endif
-int mozjpegtran (bool arithmetic, bool progressive, bool strip, unsigned autorotate, const char * Infile, const char * Outfile, size_t* stripped_outsize);
-int ZopfliGzip(const char* filename, const char* outname, unsigned mode, unsigned multithreading, unsigned ZIP, unsigned char isGZ, const char* gzip_name, unsigned iterations, unsigned stagnations, unsigned ultra);
+/* Returns 0 on success, including when the file could not be made smaller. */
+int OptimizeJPEG(const char* Infile, const ECTOptions& Options);
+/* Appends the raw DEFLATE stream of in to *out, which is reallocated. Needs a
+   few readable bytes after the end of in. */
 void ZopfliBuffer(unsigned mode, unsigned multithreading, const unsigned char* in, size_t insize, unsigned char** out, size_t* outsize, unsigned iterations, unsigned stagnations, unsigned ultra);
-// Maximum nesting depth for recursive optimization of zips inside zips; the
-// zipHandler -> ReZipFile -> Zip::Leanify -> Zip::RecompressFile -> zipHandler
-// cycle is otherwise unbounded (zip bombs). Entries nested deeper are copied
-// verbatim. The depth is passed by value through the call chain, so it is
-// safe under --mt-file threading.
+/* Archives nested deeper than this inside each other are kept as they are,
+   because there is no limit to how deep they can be nested. */
 #define ECT_MAX_ZIP_DEPTH 4
+/* Optimizes one file. internal is set for temporary files that hold an entry of
+   an archive, which do not count for the statistics. */
 unsigned fileHandler(const char * Infile, const ECTOptions& Options, int internal);
-unsigned zipHandler(std::vector<int> args, const char * argv[], int files, const ECTOptions& Options, unsigned depth = 0);
-// Returns 0 on success, nonzero if the zip container could not be processed at all.
-int ReZipFile(const char* file_path, const ECTOptions& Options, size_t* files, unsigned depth = 0);
+
+#endif /* ECT_MAIN_H_ */
