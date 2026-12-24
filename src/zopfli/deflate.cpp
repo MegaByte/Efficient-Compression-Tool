@@ -449,6 +449,12 @@ only the parse step is monotone.
 
 This changes how a tree is DESCRIBED, never the tree itself, the tokens, or the
 decoded bytes, and the result is used only when it beats the greedy encoding.
+
+RFC 1951 allows a 16 right after a 17 or 18, where it repeats a zero length.
+Apple's libcompression and the macOS kernel's decmpfs decoder reject it; zlib,
+libdeflate and ImageIO accept it. ZOPFLI_NO_REPEAT_AFTER_ZERO_RUN keeps it out
+of the parse, for streams that those two have to read. The greedy encoder never
+emits it.
 --------------------------------------------------------------------------- */
 
 #define TREEPLAN_MAX 320
@@ -466,11 +472,21 @@ typedef struct {
    Fills plan->sym/extra/nsym and returns the histogram in clcounts. */
 static void TreePlanParse(const unsigned char* lld, unsigned n,
                           const unsigned* cost, TreePlan* plan, size_t* clcounts) {
-  /* dp[i]: cheapest way to describe lld[i..n). back[i]: chosen (symbol, run). */
+  /* dp[i]: cheapest way to describe lld[i..n), by (bsym[i], brun[i]). */
   unsigned dp[TREEPLAN_MAX + 1];
   unsigned char bsym[TREEPLAN_MAX];
   unsigned char brun[TREEPLAN_MAX];
   unsigned i;
+#ifdef ZOPFLI_NO_REPEAT_AFTER_ZERO_RUN
+  /* The same without a 16 at i, for a position that follows a 17 or 18. */
+  unsigned zdp[TREEPLAN_MAX + 1];
+  unsigned char zsym[TREEPLAN_MAX];
+  unsigned char zrun[TREEPLAN_MAX];
+  unsigned after_zero_run = 0;
+  zdp[n] = 0;
+#else
+  const unsigned* const zdp = dp;
+#endif
 
   dp[n] = 0;
   for (i = n; i-- > 0; ) {
@@ -478,26 +494,31 @@ static void TreePlanParse(const unsigned char* lld, unsigned n,
     unsigned bs = lld[i], br = 1;
     unsigned run, r, c;
 
+    if (!lld[i]) {
+      run = 0;
+      while (run < 138 && i + run < n && !lld[i + run]) run++;
+      for (r = 3; r <= run && r <= 10; r++) {
+        c = cost[17] + 3 + zdp[i + r];
+        if (c < best) { best = c; bs = 17; br = r; }
+      }
+      for (r = 11; r <= run; r++) {
+        c = cost[18] + 7 + zdp[i + r];
+        if (c < best) { best = c; bs = 18; br = r; }
+      }
+    }
+#ifdef ZOPFLI_NO_REPEAT_AFTER_ZERO_RUN
+    zdp[i] = best;
+    zsym[i] = bs;
+    zrun[i] = br;
+#endif
     if (i) {
-      /* 16 repeats lld[i-1] 3..6 times. */
+      /* 16 repeats lld[i-1] 3..6 times. It wins a tie with 17 and 18. */
       unsigned prev = lld[i - 1];
       run = 0;
       while (run < 6 && i + run < n && lld[i + run] == prev) run++;
       for (r = 3; r <= run; r++) {
         c = cost[16] + 2 + dp[i + r];
-        if (c < best) { best = c; bs = 16; br = r; }
-      }
-    }
-    if (!lld[i]) {
-      run = 0;
-      while (run < 138 && i + run < n && !lld[i + run]) run++;
-      for (r = 3; r <= run && r <= 10; r++) {
-        c = cost[17] + 3 + dp[i + r];
-        if (c < best) { best = c; bs = 17; br = r; }
-      }
-      for (r = 11; r <= run; r++) {
-        c = cost[18] + 7 + dp[i + r];
-        if (c < best) { best = c; bs = 18; br = r; }
+        if (c < best || (c == best && bs > 16)) { best = c; bs = 16; br = r; }
       }
     }
     dp[i] = best;
@@ -509,6 +530,10 @@ static void TreePlanParse(const unsigned char* lld, unsigned n,
   plan->nsym = 0;
   for (i = 0; i < n; ) {
     unsigned s = bsym[i], r = brun[i];
+#ifdef ZOPFLI_NO_REPEAT_AFTER_ZERO_RUN
+    if (after_zero_run) { s = zsym[i]; r = zrun[i]; }
+    after_zero_run = s > 16;
+#endif
     plan->sym[plan->nsym] = s;
     plan->extra[plan->nsym] = s == 16 ? r - 3 : s == 17 ? r - 3 : s == 18 ? r - 11 : 0;
     plan->nsym++;
