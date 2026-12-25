@@ -343,7 +343,7 @@ Bytes MakeZlib(const Bytes& deflated, const unsigned char* data, size_t size) {
   return out;
 }
 
-Bytes EncodeImage(const unsigned char* pixels, const ColorMode& from, const Header& header, const EncoderSettings& settings) {
+Bytes FilterPixels(const unsigned char* pixels, const ColorMode& from, const Header& header, const FilterSettings& settings, bool clean) {
   const ColorMode& mode = header.mode;
   const size_t rowbytes = mode.RowBytes(header.w);
   Bytes converted;
@@ -355,8 +355,8 @@ Bytes EncodeImage(const unsigned char* pixels, const ColorMode& from, const Head
 
   Bytes filtered;
   for (const Pass& pass : GetPasses(header)) {
-    ImageRows rows = {pixels, pass.h, mode.RowBytes(pass.w), mode.PixelBytes(), settings.clean && mode.type == RGBA && mode.depth == 8};
-    FilterSettings filter(settings.filter);
+    ImageRows rows = {pixels, pass.h, mode.RowBytes(pass.w), mode.PixelBytes(), clean && mode.type == RGBA && mode.depth == 8};
+    FilterSettings filter(settings);
     Bytes part, types;
     if (header.interlaced) {
       part.resize(pass.h * rows.linebytes);
@@ -372,7 +372,11 @@ Bytes EncodeImage(const unsigned char* pixels, const ColorMode& from, const Head
     filtered.resize(start + pass.h * (1 + rows.linebytes));
     FilterImage(rows, filter, &filtered[start]);
   }
-  Bytes().swap(converted);
+  return filtered;
+}
+
+Bytes EncodeImage(const unsigned char* pixels, const ColorMode& from, const Header& header, const EncoderSettings& settings) {
+  const Bytes filtered = FilterPixels(pixels, from, header, settings.filter, settings.clean);
   return MakeZlib(settings.deflate(filtered.data(), filtered.size()), filtered.data(), filtered.size());
 }
 

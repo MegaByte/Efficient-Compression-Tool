@@ -29,7 +29,7 @@ own version of [zopfli].
 - `-autorotate`, which needs `-strip`, turns images the way their eXIf orientation says and
   removes the orientation. Not all software supports it for PNG.
 - `--try-orientations[=i]` stores images turned the way that compresses best and records in eXIf
-  how to turn them back. On a sample of images this saved 2.2%. Software that ignores the
+  how to turn them back. On a sample of 56 images this saved 0.9%. Software that ignores the
   orientation will show them turned.
 
 ### Animated PNG
@@ -39,7 +39,7 @@ color type for all frames, and compresses each of them like a still image. The r
 and compared with the original. Animations that blend partly transparent pixels keep their
 frames, as the result of that depends on the software, and are only recompressed.
 
-On 23 animations with 20 MB in total this saves 30.3% at `-3`, or 24.9% with `--strict`.
+On 23 animations with 20 MB in total this saves 30.4% at `-3`, or 25.1% with `--strict`.
 
 ### JPEG
 The image data is stored more efficiently, but not changed. Progressive files stay progressive if

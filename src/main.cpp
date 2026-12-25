@@ -72,7 +72,7 @@ static void Usage() {
             " --extreme[=i]     Compress PNG data i times with varied settings, in parallel,\n"
             "                   and keep the smallest result (default 8, max 64)\n"
             " --pal_sort=i      Compress PNGs with the i most promising color types and palette\n"
-            "                   orders instead of only the first one (max 135)\n"
+            "                   orders instead of only the best one (max 135)\n"
             " --ultra=i         Ultra level (0-3)\n"
 #ifndef NOMULTI
             " --mt-deflate      Use per block multithreading in Deflate\n"
@@ -348,8 +348,8 @@ static bool ParseArguments(int argc, const char * argv[], ECTOptions& Options, s
         else if (!strcmp(arg, "--extreme")) {Options.Extreme = 8;}
         else if (HasValue(arg, "--try-orientations", &value)) {valid = ParseNumber(value, 0, 7, &Options.TryOrientations);}
         else if (HasValue(arg, "--extreme", &value)) {valid = ParseNumber(value, 0, 64, &Options.Extreme);}
-        //4 sort orders x 5 priorities x 3 ways to treat transparency x 2
-        //directions, and 5 orders that only depend on the transparency
+        //There are less than 135: up to 32 palette orders with 2 bit depths, with and
+        //without filters, and 2 color types without a palette.
         else if (HasValue(arg, "--pal_sort", &value)) {valid = ParseNumber(value, 0, 135, &Options.palette_sort);}
         else if (HasValue(arg, "--iterations", &value)) {valid = ParseNumber(value, 1, INT_MAX, &Options.Iterations);}
         else if (HasValue(arg, "--stagnations", &value)) {valid = ParseNumber(value, 1, INT_MAX, &Options.Stagnations);}

@@ -37,8 +37,9 @@ class StillImage {
   /* One way to encode the image. */
   struct Trial {
     FilterStrategy strategy;
+    ColorMode mode;
     unsigned scorer;  // for the genetic search, see GeneticSettings
-    std::vector<ColorMode> modes;  // to choose from
+    Bytes filtered;  // what to compress, once it is known
     Bytes result;
   };
 
@@ -50,9 +51,12 @@ class StillImage {
   bool Clean(FilterStrategy strategy) const { return hidden_ && !options_.Strict && !frames_ && strategy != FILTER_GIVEN; }
   void ReadMetadata();
   void RankModes();
-  void AddTrial(FilterStrategy strategy);
-  void Preselect();
-  void Run(Trial* trial, unsigned threads, bool deflate_threads) const;
+  void AddTrial(FilterStrategy strategy, const ColorMode& mode) { trials_.push_back({strategy, mode, 0, {}, {}}); }
+  void AddTrials(FilterStrategy strategy);
+  void AddBestTrials(size_t max, size_t limit);
+  void Run(Trial* trial, const ECTOptions& options, unsigned threads) const;
+  void RunAll(const ECTOptions& options, bool again);
+  void RunRace();
   void RunTrials();
   void AddGeneticTrials();
   bool Verify(const Bytes& result) const;
@@ -105,63 +109,76 @@ void StillImage::RankModes() {
   ranked_ = RankColorModes(cleaned.empty() ? pixels_.data() : cleaned.data(), header_.w, header_.h, depth_, search);
 }
 
-void StillImage::AddTrial(FilterStrategy strategy) {
-  Trial trial = {strategy, 0, {}, {}};
-  if (strategy == FILTER_GIVEN || frames_) {
-    trial.modes.push_back(header_.mode);
-  } else {
-    /* The ranking shows which modes are good with and without filters. */
-    const size_t max = std::max(options_.palette_sort, 1u);
-    for (const RankedMode& ranked : ranked_) {
-      if (trial.modes.size() < max && (strategy == FILTER_GENETIC || ranked.filtered == (strategy != FILTER_NONE))) trial.modes.push_back(ranked.mode);
+/* Adds trials for the best color modes with this filter strategy. */
+void StillImage::AddTrials(FilterStrategy strategy) {
+  if (strategy == FILTER_GIVEN || frames_) return AddTrial(strategy, header_.mode);
+  /* The ranking shows which modes are good with and without filters. */
+  size_t left = std::max(options_.palette_sort, 1u);
+  for (const RankedMode& ranked : ranked_) {
+    if (left && (strategy == FILTER_GENETIC || ranked.filtered == (strategy != FILTER_NONE))) {
+      AddTrial(strategy, ranked.mode);
+      left--;
     }
   }
-  trials_.push_back(trial);
 }
 
-/* Removes the one with filters or the one without if it is unlikely to be smaller. */
-void StillImage::Preselect() {
-  size_t best[2] = {SIZE_MAX, SIZE_MAX};
-  for (const RankedMode& ranked : ranked_) best[ranked.filtered] = std::min(best[ranked.filtered], ranked.size);
-  const size_t smallest = std::min(best[0], best[1]);
-  /* If the difference is small, only the real encoder can tell. */
-  const size_t limit = level_ >= 9 ? smallest + smallest / 100 : smallest;
-  if (limit == smallest && best[0] == best[1]) best[1]++;
-  trials_.erase(std::remove_if(trials_.begin(), trials_.end(), [&](const Trial& t) {return best[t.strategy != FILTER_NONE] > limit;}), trials_.end());
-}
-
-void StillImage::Run(Trial* trial, unsigned threads, bool deflate_threads) const {
-  const FilterStrategy strategy = trial->strategy;
-  ECTOptions options(options_);
-  if (!deflate_threads) options.DeflateMultithreading = 0;
-  EncoderSettings settings = GetEncoderSettings(options, strategy, threads);
-  settings.filter.genetic.scorer = trial->scorer;
-  settings.filter.types = strategy == FILTER_GENETIC ? population_.data() : filters_.data();
-  settings.clean = Clean(strategy);
-  Bytes cleaned;
-  if (settings.clean) {
-    cleaned = pixels_;
-    CleanHiddenPixels(&cleaned, depth_, header_.w, header_.h, strategy <= FILTER_PAETH ? strategy : FILTER_SUB);
+/* Adds up to max trials for what the ranking estimates to be the smallest, and not larger than
+   limit. */
+void StillImage::AddBestTrials(size_t max, size_t limit) {
+  const FilterStrategy strategy = options_.Allfilterscheap ? FILTER_ALL_INCREMENTAL : level_ < 2 ? FILTER_ENTROPY : FILTER_DEFAULT;
+  for (const RankedMode& ranked : ranked_) {
+    if (trials_.size() < max && ranked.size <= limit) AddTrial(ranked.filtered ? strategy : FILTER_NONE, ranked.mode);
   }
+}
+
+void StillImage::Run(Trial* trial, const ECTOptions& options, unsigned threads) const {
+  const FilterStrategy strategy = trial->strategy;
+  EncoderSettings settings = GetEncoderSettings(options, strategy, threads);
   Header header(header_);
   header.interlaced = frames_ && header_.interlaced;
-  for (const ColorMode& mode : trial->modes) {
-    header.mode = mode;
-    const Bytes& pixels = settings.clean ? cleaned : pixels_;
-    const Bytes result = MakeFile(header, EncodeImage(pixels.data(), ColorMode(RGBA, depth_), header, settings));
-    if (trial->result.empty() || result.size() < trial->result.size()) trial->result = result;
+  header.mode = trial->mode;
+  if (trial->filtered.empty()) {
+    settings.filter.genetic.scorer = trial->scorer;
+    settings.filter.types = strategy == FILTER_GENETIC ? population_.data() : filters_.data();
+    const bool clean = Clean(strategy);
+    Bytes cleaned;
+    if (clean) {
+      cleaned = pixels_;
+      CleanHiddenPixels(&cleaned, depth_, header_.w, header_.h, strategy <= FILTER_PAETH ? strategy : FILTER_SUB);
+    }
+    trial->filtered = FilterPixels(clean ? cleaned.data() : pixels_.data(), ColorMode(RGBA, depth_), header, settings.filter, clean);
   }
+  const Bytes& filtered = trial->filtered;
+  trial->result = MakeFile(header, MakeZlib(settings.deflate(filtered.data(), filtered.size()), filtered.data(), filtered.size()));
+}
+
+/* Runs all trials. again is whether they run another time. */
+void StillImage::RunAll(const ECTOptions& options, bool again) {
+  /* The genetic search uses all threads itself. */
+  const unsigned workers = trials_[0].strategy == FILTER_GENETIC ? 1 : std::min<size_t>(threads_, trials_.size());
+  ECTOptions single(options);
+  if (workers > 1) single.DeflateMultithreading = 0;
+  RunJobs(trials_.size(), workers, [&](size_t i) {
+    Run(&trials_[i], single, threads_ / workers);
+    if (!again) Bytes().swap(trials_[i].filtered);
+  });
+}
+
+/* Encodes all trials with little effort, and only keeps the best one. */
+void StillImage::RunRace() {
+  if (trials_.size() < 2) return;
+  ECTOptions options(options_);
+  options.Mode = 3;
+  options.Iterations = 1;
+  options.Extreme = 0;
+  RunAll(options, true);
+  const auto best = std::min_element(trials_.begin(), trials_.end(), [](const Trial& a, const Trial& b) {return a.result.size() < b.result.size();});
+  trials_ = {Trial(*best)};
 }
 
 /* Runs all trials and updates the best result. */
 void StillImage::RunTrials() {
-  /* The slowest one goes first. */
-  std::vector<Trial*> order;
-  for (Trial& trial : trials_) order.push_back(&trial);
-  std::stable_partition(order.begin(), order.end(), [](const Trial* t) {return t->strategy == FILTER_DEFAULT;});
-  /* The genetic search uses all threads itself. */
-  const unsigned workers = trials_[0].strategy == FILTER_GENETIC ? 1 : std::min<size_t>(threads_, trials_.size());
-  RunJobs(order.size(), workers, [&](size_t i) {Run(order[i], threads_ / workers, workers == 1);});
+  RunAll(options_, false);
   for (const Trial& trial : trials_) {
     if (best_.empty() || trial.result.size() < best_.size()) best_ = trial.result;
   }
@@ -185,8 +202,9 @@ void StillImage::AddGeneticTrials() {
   trials_.clear();
   /* Which of the three ways to estimate the size works best depends on the image. */
   for (unsigned scorer = 0; scorer < 3; scorer++) {
-    AddTrial(FILTER_GENETIC);
-    trials_.back().scorer = scorer;
+    const size_t first = trials_.size();
+    AddTrials(FILTER_GENETIC);
+    for (size_t i = first; i < trials_.size(); i++) trials_[i].scorer = scorer;
   }
 }
 
@@ -222,16 +240,20 @@ bool StillImage::Optimize(Bytes* result) {
   ReadMetadata();
 
   if (options_.Reuse) {
-    AddTrial(FILTER_GIVEN);
+    AddTrials(FILTER_GIVEN);
   } else {
     RankModes();
     if (options_.Allfilters) {
-      AddTrial(FILTER_GIVEN);
-      for (FilterStrategy strategy : GetAllStrategies(options_)) AddTrial(strategy);
+      AddTrials(FILTER_GIVEN);
+      for (FilterStrategy strategy : GetAllStrategies(options_)) AddTrials(strategy);
     } else {
-      AddTrial(FILTER_NONE);
-      AddTrial(options_.Allfilterscheap ? FILTER_ALL_INCREMENTAL : level_ == 1 ? FILTER_ENTROPY : FILTER_DEFAULT);
-      Preselect();
+      if (options_.palette_sort) {
+        AddBestTrials(options_.palette_sort, SIZE_MAX);
+      } else {
+        /* A race of several modes saves more than a higher deflate effort for one. */
+        AddBestTrials(level_ < 6 ? 1 : level_ < 8 ? 3 : level_ < 9 ? 5 : 8, ranked_[0].size + ranked_[0].size / 32);
+        RunRace();
+      }
     }
   }
   RunTrials();

@@ -106,6 +106,10 @@ struct EncoderSettings {
   std::function<Bytes(const unsigned char*, size_t)> deflate;
 };
 
+/* Converts pixels from one mode to that of the header, and filters them. The result is what an
+   IDAT chunk contains before the compression. */
+Bytes FilterPixels(const unsigned char* pixels, const ColorMode& from, const Header& header, const FilterSettings& settings, bool clean);
+
 /* Encodes pixels in the mode from to the contents of an IDAT chunk. */
 Bytes EncodeImage(const unsigned char* pixels, const ColorMode& from, const Header& header, const EncoderSettings& settings);
 
