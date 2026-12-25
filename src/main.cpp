@@ -348,8 +348,8 @@ static bool ParseArguments(int argc, const char * argv[], ECTOptions& Options, s
         else if (!strcmp(arg, "--extreme")) {Options.Extreme = 8;}
         else if (HasValue(arg, "--try-orientations", &value)) {valid = ParseNumber(value, 0, 7, &Options.TryOrientations);}
         else if (HasValue(arg, "--extreme", &value)) {valid = ParseNumber(value, 0, 64, &Options.Extreme);}
-        //There are less than 135: up to 32 palette orders with 2 bit depths, with and
-        //without filters, and 2 color types without a palette.
+        //They are chosen from up to about 100 palette orders, each with 2 bit depths and
+        //with and without filters, and 2 color types without a palette.
         else if (HasValue(arg, "--pal_sort", &value)) {valid = ParseNumber(value, 0, 135, &Options.palette_sort);}
         else if (HasValue(arg, "--iterations", &value)) {valid = ParseNumber(value, 1, INT_MAX, &Options.Iterations);}
         else if (HasValue(arg, "--stagnations", &value)) {valid = ParseNumber(value, 1, INT_MAX, &Options.Stagnations);}

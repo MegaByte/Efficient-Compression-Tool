@@ -53,7 +53,7 @@ class StillImage {
   void RankModes();
   void AddTrial(FilterStrategy strategy, const ColorMode& mode) { trials_.push_back({strategy, mode, 0, {}, {}}); }
   void AddTrials(FilterStrategy strategy);
-  void AddBestTrials(size_t max, size_t limit);
+  void AddBestTrials(size_t max, size_t limit, bool orders);
   void Run(Trial* trial, const ECTOptions& options, unsigned threads) const;
   void RunAll(const ECTOptions& options, bool again);
   void RunRace();
@@ -123,12 +123,19 @@ void StillImage::AddTrials(FilterStrategy strategy) {
 }
 
 /* Adds up to max trials for what the ranking estimates to be the smallest, and not larger than
-   limit. */
-void StillImage::AddBestTrials(size_t max, size_t limit) {
-  const FilterStrategy strategy = options_.Allfilterscheap ? FILTER_ALL_INCREMENTAL : level_ < 2 ? FILTER_ENTROPY : FILTER_DEFAULT;
+   limit. The best one of each color type comes first, as different types are harder to compare
+   by estimates than the orders of one palette. Without orders, it is the only one. */
+void StillImage::AddBestTrials(size_t max, size_t limit, bool orders) {
+  std::vector<const RankedMode*> best, others;
   for (const RankedMode& ranked : ranked_) {
-    if (trials_.size() < max && ranked.size <= limit) AddTrial(ranked.filtered ? strategy : FILTER_NONE, ranked.mode);
+    if (ranked.size > limit) break;
+    const bool known = std::any_of(best.begin(), best.end(), [&](const RankedMode* other) {return other->mode.type == ranked.mode.type;});
+    (known ? others : best).push_back(&ranked);
   }
+  if (orders) best.insert(best.end(), others.begin(), others.end());
+  if (best.size() > max) best.resize(max);
+  const FilterStrategy strategy = options_.Allfilterscheap ? FILTER_ALL_INCREMENTAL : level_ < 2 ? FILTER_ENTROPY : FILTER_DEFAULT;
+  for (const RankedMode* ranked : best) AddTrial(ranked->filtered ? strategy : FILTER_NONE, ranked->mode);
 }
 
 void StillImage::Run(Trial* trial, const ECTOptions& options, unsigned threads) const {
@@ -164,16 +171,24 @@ void StillImage::RunAll(const ECTOptions& options, bool again) {
   });
 }
 
-/* Encodes all trials with little effort, and only keeps the best one. */
+/* Encodes the most promising color modes with little effort, and only keeps the best trial. This
+   saves more than a higher effort for one mode. */
 void StillImage::RunRace() {
+  const size_t limit = ranked_[0].size + ranked_[0].size / 32;
+  if (options_.Allfilters) AddBestTrials(8, limit, true);
+  else AddBestTrials(level_ < 2 ? 1 : level_ < 8 ? 3 : level_ < 9 ? 5 : 8, limit, level_ > 5);
   if (trials_.size() < 2) return;
   ECTOptions options(options_);
   options.Mode = 3;
   options.Iterations = 1;
   options.Extreme = 0;
   RunAll(options, true);
-  const auto best = std::min_element(trials_.begin(), trials_.end(), [](const Trial& a, const Trial& b) {return a.result.size() < b.result.size();});
-  trials_ = {Trial(*best)};
+  std::stable_sort(trials_.begin(), trials_.end(), [](const Trial& a, const Trial& b) {return a.result.size() < b.result.size();});
+  /* These sizes are better than the estimates. */
+  std::vector<RankedMode> raced;
+  for (const Trial& trial : trials_) raced.push_back({trial.mode, trial.strategy != FILTER_NONE, trial.result.size()});
+  ranked_.insert(ranked_.begin(), raced.begin(), raced.end());
+  trials_.resize(1);
 }
 
 /* Runs all trials and updates the best result. */
@@ -243,17 +258,12 @@ bool StillImage::Optimize(Bytes* result) {
     AddTrials(FILTER_GIVEN);
   } else {
     RankModes();
+    if (options_.palette_sort && !options_.Allfilters) AddBestTrials(options_.palette_sort, SIZE_MAX, true);
+    else if (!options_.palette_sort) RunRace();
     if (options_.Allfilters) {
+      trials_.clear();
       AddTrials(FILTER_GIVEN);
       for (FilterStrategy strategy : GetAllStrategies(options_)) AddTrials(strategy);
-    } else {
-      if (options_.palette_sort) {
-        AddBestTrials(options_.palette_sort, SIZE_MAX);
-      } else {
-        /* A race of several modes saves more than a higher deflate effort for one. */
-        AddBestTrials(level_ < 6 ? 1 : level_ < 8 ? 3 : level_ < 9 ? 5 : 8, ranked_[0].size + ranked_[0].size / 32);
-        RunRace();
-      }
     }
   }
   RunTrials();

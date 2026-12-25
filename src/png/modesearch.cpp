@@ -208,20 +208,21 @@ Order JoinChains(const PaletteStats& s, const std::vector<uint32_t>& adjacent) {
 }
 
 /* Returns up to count different orders, the ones that are the most likely to be good
-   first. For gray images, that is the one by brightness. */
+   first. For gray images, that is the one by brightness. The others are sorted by how much
+   each one adds to those before it, measured on 171 images. */
 std::vector<Order> MakeOrders(const PaletteStats& s, size_t count, bool gray) {
-  size_t common = 0, dark = 0, light = 0;
-  for (size_t i = 1; i < s.n; i++) {
-    if (s.count[i] > s.count[common]) common = i;
-    if (Luma(s.color(i)) < Luma(s.color(dark))) dark = i;
-    if (Luma(s.color(i)) > Luma(s.color(light))) light = i;
-  }
+  const auto brightness = [&](unsigned char i) {return Luma(s.color(i));};
+  const auto rgb = [&](unsigned char i) {return s.color(i)[0] << 16 | s.color(i)[1] << 8 | s.color(i)[2];};
+  const auto alpha_brightness = [&](unsigned char i) {return s.color(i)[3] * 256 + Luma(s.color(i));};
+  const auto popularity = [&](unsigned char i) {return -(double)s.count[i];};
+  const Order by_brightness = SortBy(s, brightness), by_rgb = SortBy(s, rgb), by_popularity = SortBy(s, popularity);
+  const size_t common = by_popularity[0], rare = by_popularity[s.n - 1];
+  const size_t dark = by_brightness[0], light = by_brightness[s.n - 1];
   bool transparent = false;
   for (size_t i = 0; i < s.n; i++) transparent |= s.color(i)[3] < 255;
 
   std::vector<Order> orders;
-  const auto brightness = [&](unsigned char i) {return Luma(s.color(i));};
-  auto add = [&](const Order& order) {
+  const auto add = [&](const Order& order) {
     if (std::find(orders.begin(), orders.end(), order) == orders.end()) orders.push_back(order);
     if (transparent) {
       /* With these colors first, the tRNS chunk is as short as possible. */
@@ -231,26 +232,39 @@ std::vector<Order> MakeOrders(const PaletteStats& s, size_t count, bool gray) {
     }
     return orders.size() < count;
   };
-  (void)((!gray || add(SortBy(s, brightness))) &&
-         add(Chain(s, common, CHAIN_ADJACENT)) &&
-         add(Chain(s, common, CHAIN_COUNT)) &&
-         add(SortBy(s, brightness)) &&
-         add(SortBy(s, [&](unsigned char i) {return s.color(i)[0] << 16 | s.color(i)[1] << 8 | s.color(i)[2];})) &&
-         add(SortBy(s, [&](unsigned char i) {return -(double)s.count[i];})) &&
-         add(JoinChains(s, s.adjacent)) &&
-         add(GrowBothEnds(s, s.adjacent)) &&
-         add(Chain(s, dark, CHAIN_ADJACENT)) &&
-         add(Chain(s, light, CHAIN_ADJACENT)) &&
-         add(Chain(s, dark, CHAIN_COUNT)) &&
-         add(Chain(s, common, CHAIN_COUNT | CHAIN_ADJACENT)) &&
-         add(Chain(s, dark, CHAIN_COLOR)) &&
-         add(Chain(s, common, CHAIN_COLOR)) &&
-         add(Chain(s, light, CHAIN_COUNT)) &&
-         add(Chain(s, light, CHAIN_COLOR)) &&
-         add(SortByPrincipalAxis(s)) &&
-         add(SortByInterleavedBits(s)) &&
-         add(JoinChains(s, s.with_diagonal)) &&
-         add(GrowBothEnds(s, s.with_diagonal)));
+  const auto add_reverse = [&](const Order& order) {return add(Order(order.rbegin(), order.rend()));};
+
+  if (!((!gray || add(by_brightness)) &&
+        add(Chain(s, common, CHAIN_ADJACENT)) &&
+        add(SortByPrincipalAxis(s)) &&
+        add(JoinChains(s, s.adjacent)) &&
+        add(Chain(s, light, CHAIN_ADJACENT)) &&
+        add(SortBy(s, alpha_brightness)) &&
+        add(Chain(s, dark, CHAIN_COLOR)) &&
+        add(JoinChains(s, s.with_diagonal)) &&
+        add(Chain(s, light, CHAIN_COLOR)) &&
+        add_reverse(SortByPrincipalAxis(s)) &&
+        add_reverse(JoinChains(s, s.adjacent)) &&
+        add_reverse(Chain(s, common, CHAIN_ADJACENT)) &&
+        add_reverse(by_rgb) &&
+        add(Chain(s, common, CHAIN_COUNT | CHAIN_ADJACENT)) &&
+        add(Chain(s, rare, CHAIN_ADJACENT)) &&
+        add(Chain(s, by_rgb[s.n - 1], CHAIN_ADJACENT)) &&
+        add(Chain(s, rare, CHAIN_COLOR)) &&
+        add(GrowBothEnds(s, s.adjacent)) &&
+        add(GrowBothEnds(s, s.with_diagonal)))) return orders;
+
+  /* These are rarely the best ones. */
+  Order appearance(s.n);
+  std::iota(appearance.begin(), appearance.end(), 0);
+  for (const Order& order : {appearance, by_rgb, by_brightness, by_popularity, SortByInterleavedBits(s)}) {
+    if (!add(order) || !add_reverse(order)) return orders;
+  }
+  for (size_t start : {common, dark, light, rare, (size_t)by_rgb[0], (size_t)by_rgb[s.n - 1]}) {
+    for (int type = CHAIN_COLOR; type <= (CHAIN_COUNT | CHAIN_ADJACENT); type++) {
+      if (!add(Chain(s, start, type))) return orders;
+    }
+  }
   return orders;
 }
 
