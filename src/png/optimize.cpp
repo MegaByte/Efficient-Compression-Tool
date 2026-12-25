@@ -150,8 +150,8 @@ class StillImage {
   std::vector<Trial> trials_;
 
   struct Known {
-    size_t estimate = 0;  // of the compressed size, or 0 if there is none
-    size_t size = 0;      // or 0 if it was not compressed
+    size_t estimate = 0;   // of the compressed size, or 0 if there is none
+    size_t sizes[2] = {};  // without and with --mt-deflate, or 0 if it was not compressed
   };
   std::mutex mutex_;  // for the following
   std::map<Fingerprint, Known> known_;
@@ -258,11 +258,13 @@ size_t StillImage::Encode(const Trial& trial, const ECTOptions& options, unsigne
   const Bytes& filtered = trial.filtered;
   const Header header = GetHeader(trial.mode);
   const Fingerprint fingerprint(filtered);
+  /* With threads, the blocks are independent of each other, so the result is another one. */
+  const bool independent = options.DeflateMultithreading > 1;
   {
     std::lock_guard<std::mutex> lock(mutex_);
     const auto known = known_.find(fingerprint);
-    if (known != known_.end() && known->second.size) {
-      const size_t size = known->second.size + MakeFile(header, {}).size();
+    if (known != known_.end() && known->second.sizes[independent]) {
+      const size_t size = known->second.sizes[independent] + MakeFile(header, {}).size();
       if (size >= best_.size()) return size;
     }
   }
@@ -270,7 +272,7 @@ size_t StillImage::Encode(const Trial& trial, const ECTOptions& options, unsigne
   Bytes result = MakeFile(header, idat);
   const size_t size = result.size();
   std::lock_guard<std::mutex> lock(mutex_);
-  known_[fingerprint].size = idat.size();
+  known_[fingerprint].sizes[independent] = idat.size();
   /* The order in which threads finish must not matter. */
   if (best_.empty() || size < best_.size() || (size == best_.size() && result < best_)) {
     best_.swap(result);
@@ -444,8 +446,9 @@ StillImage::Usual StillImage::RunUsualModes(FilterStrategy strategy, unsigned sc
     for (size_t i = 0, without = 0; i < numbers.size() && without < kMaxWithoutGain;) {
       const size_t step = std::min(kMaxWithoutGain - without, numbers.size() - i);
       const unsigned workers = strategy == FILTER_GENETIC ? 1 : std::min<size_t>(threads, step);
-      ECTOptions single(options);
-      if (workers > 1) single.DeflateMultithreading = 0;
+      /* Not less than 2 threads, because that would change the result. */
+      ECTOptions shared(options);
+      if (workers > 1) shared.DeflateMultithreading = std::min(shared.DeflateMultithreading, 2u);
       std::vector<Trial> trials(step, {strategy, ColorMode(PALETTE, simple.depth), {}, 0});
       std::vector<size_t> sizes(step, SIZE_MAX);
       std::vector<Order> orders(step);
@@ -459,7 +462,7 @@ StillImage::Usual StillImage::RunUsualModes(FilterStrategy strategy, unsigned sc
         for (unsigned char color : orders[k]) trial.mode.palette.insert(trial.mode.palette.end(), palette.color(color), palette.color(color) + 4);
         trial.filtered = Filter(pixels, strategy, trial.mode, scorer, threads / workers);
         Estimate(trial);
-        sizes[k] = Encode(trial, single, threads / workers);
+        sizes[k] = Encode(trial, shared, threads / workers);
       });
       for (size_t k = 0; k < step; k++) without = update(trials[k], sizes[k]) ? 0 : without + 1;
       i += step;
@@ -510,11 +513,21 @@ void StillImage::RunUsualTrials() {
     }
   }
   /* With few strategies, it is better to use the threads for the parts of an image. */
-  const unsigned workers = options_.Allfilters ? std::min<size_t>(threads_, strategies.size()) : 1;
-  ECTOptions options(options_);
-  if (workers > 1) options.DeflateMultithreading = 0;
-  std::vector<Usual> results(strategies.size());
-  RunJobs(strategies.size(), workers, [&](size_t i) {results[i] = RunUsualModes(strategies[i], 0, options, threads_ / workers);});
+  unsigned workers = 1;
+  std::vector<ECTOptions> variants(1, options_);
+  if (options_.Allfilters) {
+    workers = std::min<size_t>(threads_, strategies.size());
+    if (workers > 1) variants[0].DeflateMultithreading = 0;
+  } else if ((level_ == 9 || unusual_) && strategies.size() > 1 && threads_ > 1 && options_.DeflateMultithreading > 1) {
+    /* Earlier versions of ECT only used --mt-deflate for these if one of the strategies was
+       clearly better. It changes the result, so try both. */
+    workers = 2;
+    variants.push_back(options_);
+    variants[1].DeflateMultithreading = 0;
+  }
+  const size_t count = strategies.size();
+  std::vector<Usual> results(count * variants.size());
+  RunJobs(results.size(), workers, [&](size_t i) {results[i] = RunUsualModes(strategies[i % count], 0, variants[i / count], threads_ / workers);});
 
   /* The genetic search starts with the best filter types so far. */
   const Usual& best = *std::min_element(results.begin(), results.end(), [](const Usual& a, const Usual& b) {return a.size < b.size;});
