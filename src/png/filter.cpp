@@ -499,9 +499,10 @@ GeneticSearch::Genome GeneticSearch::TryAll() {
   std::vector<unsigned char> out(outsize_);
   struct libdeflate_compressor* compressor = libdeflate_alloc_compressor(3);
   if (!compressor) exit(1);
+  std::vector<unsigned char> packed(libdeflate_deflate_compress_bound(compressor, outsize_));
   for (bool more = true; more;) {
     ApplyFilters(image_, genome.data(), out.data());
-    const size_t size = libdeflate_deflate_compress_size(compressor, out.data(), out.size());
+    const size_t size = libdeflate_deflate_compress(compressor, out.data(), outsize_, packed.data(), packed.size());
     if (size < bestsize) {
       bestsize = size;
       best = genome;
