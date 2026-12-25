@@ -214,7 +214,7 @@ def main(outdir):
     b = Builder(W, H, ct=0, bd=8, trns=struct.pack('>H', 0))
     for i in range(3):
         b.add(0, 0, W, H, enc(gradient(W, H, i), W, H, 0, 8))
-    b.build(f'{outdir}/grey_key.png')
+    b.build(f'{outdir}/gray_key.png')
 
     # 11. Single frame animation.
     b = Builder(W, H, plays=3)

@@ -4,11 +4,11 @@
 //  Copyright (c) 2014-2026 Felix Hanau.
 
 #include "main.h"
-#include "apng.h"
 #include "support.h"
 #include "gztools.h"
 #include "parallel.h"
 #include "leanify/zip.h"
+#include "png/optimize.h"
 #include <algorithm>
 #include <atomic>
 #include <cctype>
@@ -71,7 +71,8 @@ static void Usage() {
             " --genetic         Try all PNG filter modes, then a genetic algorithm filter finder\n"
             " --extreme[=i]     Compress PNG data i times with varied settings, in parallel,\n"
             "                   and keep the smallest result (default 8, max 64)\n"
-            " --pal_sort=i      Try i ways to sort PNG palettes (max 135)\n"
+            " --pal_sort=i      Compress PNGs with the i most promising color types and palette\n"
+            "                   orders instead of only the first one (max 135)\n"
             " --ultra=i         Ultra level (0-3)\n"
 #ifndef NOMULTI
             " --mt-deflate      Use per block multithreading in Deflate\n"
@@ -110,156 +111,13 @@ static void ECT_ReportSavings(){
     }
 }
 
-//A dSIG chunk signs the bytes of the file, so any change makes the signature
-//invalid. Signed files are left alone, unless -strip was given, which removes the
-//signature.
-static bool HasDigitalSignature(const char * Infile){
-    FILE* fp = fopen(Infile, "rb");
-    if (!fp) {return false;}
-    static const unsigned char sig[8] = {137, 80, 78, 71, 13, 10, 26, 10};
-    unsigned char buf[8];
-    bool found = false;
-    if (fread(buf, 1, 8, fp) == 8 && !memcmp(buf, sig, 8)) {
-        while (fread(buf, 1, 8, fp) == 8) {
-            if (!memcmp(buf + 4, "dSIG", 4)) {found = true; break;}
-            if (!memcmp(buf + 4, "IEND", 4)) {break;}
-            unsigned len = ((unsigned)buf[0] << 24) | ((unsigned)buf[1] << 16) | ((unsigned)buf[2] << 8) | buf[3];
-            if (len > 0x7fffffffu || fseek(fp, (long)len + 4, SEEK_CUR)) {break;}
-        }
-    }
-    fclose(fp);
-    return found;
-}
-
 //The files that are processed at the same time share the machine.
-static unsigned ThreadsPerFile(const ECTOptions& Options){
+unsigned GetThreadsPerFile(const ECTOptions& Options){
 #ifdef NOMULTI
     return 1;
 #else
     return std::max(std::thread::hardware_concurrency() / std::max(Options.FileMultithreading, 1u), 1u);
 #endif
-}
-
-static unsigned OptimizePNGOnce(const char * Infile, const ECTOptions& GivenOptions){
-    ECTOptions Options = GivenOptions;
-    unsigned mode = std::min(Options.Mode % 10000, 9u);
-    const auto raise_mode = [&]() {
-        Options.Mode += 2 - mode;
-        mode = 2;
-    };
-    //Level 1 is optipng, which has none of these.
-    if (mode == 1 && (Options.Reuse || Options.Allfilters || Options.Allfilterscheap || Options.Extreme > 1 || Options.palette_sort)) {
-        raise_mode();
-    }
-
-    const unsigned threads = ThreadsPerFile(Options);
-
-    if (ECTIsAnimatedPNG(Infile)) {
-        //The frames have to be encoded again, which optipng can't do. It would
-        //also rewrite IHDR for the default image alone, which breaks the frames.
-        if (mode == 1) {raise_mode();}
-        const int res = OptimizeAPNG(Infile, Options, threads);
-        //A malformed animation is handled like a still image with extra chunks.
-        if (res != ECT_APNG_NOT_APNG) {
-            return res == ECT_APNG_ERROR;
-        }
-    }
-
-    if (mode == 1) {
-        if (Optipng(1, Infile, false, Options.Strict) >= 0) {
-            return Options.strip && StripPNG(Infile, Options) < 0;
-        }
-        //optipng gives up at any warning from libpng.
-        raise_mode();
-    }
-
-    std::vector<int> strategies;
-    if (Options.Reuse) {
-        strategies = {LFS_PREDEFINED};
-    } else if (Options.Allfilters) {
-        strategies = {LFS_PREDEFINED, LFS_ZERO, LFS_BRUTE_FORCE, LFS_SUB, LFS_UP, LFS_AVG, LFS_PAETH, LFS_ENTROPY,
-                      LFS_DISTINCT_BIGRAMS, LFS_INCREMENTAL, LFS_INCREMENTAL2, LFS_INCREMENTAL3};
-        if (Options.Allfiltersbrute) {
-            strategies.insert(strategies.end(), {LFS_DISTINCT_BYTES, LFS_MINSUM});
-        }
-    } else {
-        //Compresses the image unfiltered and filtered with zlib, and returns 0
-        //or the filter to use. Which filter depends on the level: 11 above
-        //level 3, which is worse than 5 at every mode.
-        int filter = Optipng(std::min(mode, 3u), Infile, false, 1);
-        if (filter && Options.Allfilterscheap) {
-            filter = LFS_ALL_CHEAP;
-        }
-        if (filter < 0) {
-            //There is no answer if libpng has any warning about the file.
-            strategies = {LFS_ZERO, LFS_BRUTE_FORCE};
-        } else if (!filter && mode == 9) {
-            //It is often wrong about images that are better unfiltered at its
-            //own, low effort.
-            strategies = {LFS_ZERO, LFS_BRUTE_FORCE};
-        } else {
-            strategies = {filter};
-        }
-    }
-
-    std::vector<unsigned char> filter_bank;
-    unsigned error = Zopflipng(Infile, Options, strategies, !Options.Allfilters, threads, filter_bank) < 0;
-    //The genetic search starts from the filters found so far.
-    if (!error && (Options.Allfiltersbrute || Options.Genetic)) {
-        error = Zopflipng(Infile, Options, {LFS_GENETIC}, false, threads, filter_bank) < 0;
-    }
-    return error;
-}
-
-//With --try-orientations, the image is also stored in other orientations, with an
-//eXIf orientation that makes it display as before. The estimate they are sorted by
-//rarely finds the best one, but it is usually among the first four.
-static unsigned OptimizePNG(const char * Infile, const ECTOptions& Options){
-    if (filesize(Infile) < 0) {
-        fprintf(stderr, "%s: can't read file\n", Infile);
-        return 1;
-    }
-    if (!Options.strip && HasDigitalSignature(Infile)) {
-        if (Options.SavingsCounter) {
-            fprintf(stderr, "%s: digitally signed, left alone (use -strip to drop the signature and optimize)\n", Infile);
-        }
-        return 0;
-    }
-
-    if (Options.Autorotate) {
-        PNGAutorotate(Infile);
-    }
-    unsigned order[8];
-    unsigned original_tag = 1;
-    PNGOrientCtx* ctx = Options.TryOrientations ? PNGOrientOpen(Infile, order, &original_tag, ThreadsPerFile(Options)) : 0;
-    if (!ctx) {
-        return OptimizePNGOnce(Infile, Options);
-    }
-    //-strip removes the eXIf chunk, but the image is wrong without the tag.
-    const auto optimize = [&](const char* file, unsigned tag) {
-        return !OptimizePNGOnce(file, Options) && !(Options.strip && PNGSetOrientation(file, tag) < 0);
-    };
-    std::vector<unsigned char> best;
-    unsigned tried = 0;
-    for (unsigned i = 0; i < 8 && tried < Options.TryOrientations; i++) {
-        //The original orientation comes last.
-        if (order[i] == 1) {continue;}
-        tried++;
-        unsigned tag = 1;
-        std::string temp;
-        if (PNGWriteOriented(ctx, order[i], &tag, &temp)) {continue;}
-        std::vector<unsigned char> result;
-        if (optimize(temp.c_str(), tag) && !ReadFile(temp.c_str(), &result) && (best.empty() || result.size() < best.size())) {
-            best.swap(result);
-        }
-        remove(temp.c_str());
-    }
-    PNGOrientClose(ctx);
-    const bool ok = optimize(Infile, original_tag);
-    if (!best.empty() && (long long)best.size() < filesize(Infile)) {
-        return ReplaceFile(Infile, best.data(), best.size());
-    }
-    return !ok;
 }
 
 enum FileType {TYPE_OTHER, TYPE_PNG, TYPE_JPEG};

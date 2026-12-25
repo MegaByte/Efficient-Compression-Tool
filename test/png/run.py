@@ -18,6 +18,8 @@ OPTIONS = [
     ["-3", "--allfilters", "--extreme=2"], ["-3", "--allfilters", "--extreme"],
     ["-1", "--allfilters"], ["-3", "--allfilters-c"], ["-2", "--try-orientations"],
     ["-2", "-strip", "--try-orientations"], ["-2", "-strip", "-autorotate"],
+    ["-2", "--strict", "--allfilters-b", "--stagnations=9"], ["-2", "--genetic", "--stagnations=99"],
+    ["-5", "--mt-deflate=2"], ["-7", "--mt-file"], ["-2", "--strict", "--reuse"],
 ]
 FORMATS = [(0, 1), (0, 2), (0, 4), (0, 8), (0, 16), (2, 8), (2, 16),
            (3, 1), (3, 2), (3, 4), (3, 8), (4, 8), (4, 16), (6, 8), (6, 16)]

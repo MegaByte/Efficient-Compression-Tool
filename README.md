@@ -39,8 +39,7 @@ color type for all frames, and compresses each of them like a still image. The r
 and compared with the original. Animations that blend partly transparent pixels keep their
 frames, as the result of that depends on the software, and are only recompressed.
 
-On 23 animations with 20 MB in total this saves 30.3% at `-3`, or 24.9% with `--strict`. The
-lowest level for animations is `-2`; `-1` uses that as well.
+On 23 animations with 20 MB in total this saves 30.3% at `-3`, or 24.9% with `--strict`.
 
 ### JPEG
 The image data is stored more efficiently, but not changed. Progressive files stay progressive if
@@ -82,8 +81,9 @@ File: enwik8, 100,000,000 bytes, compressed into gzip format
 [zopfli]: https://github.com/google/zopfli
 
 ## Building
-Clone the repository with its submodules; downloading an archive of it is not enough. On x86 you
-also need `nasm`.
+Clone the repository with its submodules; downloading an archive of it is not enough. You need CMake
+3.13 or later and a compiler with support for C++17, and on x86 also `nasm`. ECT is tested on macOS
+and Ubuntu with Clang and GCC, and on Windows with MSYS2 (MinGW).
 
 ```bash
 git clone --recursive https://github.com/fhanau/Efficient-Compression-Tool.git

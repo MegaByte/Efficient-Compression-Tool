@@ -1,10 +1,9 @@
-cmake_minimum_required(VERSION 3.10 FATAL_ERROR)
+cmake_minimum_required(VERSION 3.13 FATAL_ERROR)
 project(ect VERSION 0.9.6 LANGUAGES CXX C)
-cmake_policy(SET CMP0048 NEW)
-# Allow use of ZLIB_ROOT
-cmake_policy(SET CMP0074 NEW)
-# timestamp does not matter for local external project
-cmake_policy(SET CMP0135 NEW)
+# The timestamps do not matter for a local external project.
+if(POLICY CMP0135)
+  cmake_policy(SET CMP0135 NEW)
+endif()
 
 include(GNUInstallDirs)
 include(ExternalProject)
@@ -16,9 +15,7 @@ if(NOT CMAKE_BUILD_TYPE)
   set(CMAKE_BUILD_TYPE Release)
 endif()
 
-# Link-time optimization across the statically-linked subprojects (lodepng,
-# zopfli, zlib, optipng, leanify) enables cross-TU inlining of the hot
-# deflate/match-finder loops.
+# Link-time optimization makes the match finders and other inner loops faster.
 include(CheckIPOSupported)
 check_ipo_supported(RESULT ECT_IPO_SUPPORTED OUTPUT ECT_IPO_ERROR)
 if(ECT_IPO_SUPPORTED AND NOT CMAKE_BUILD_TYPE STREQUAL "Debug")
@@ -28,25 +25,20 @@ else()
 endif()
 
 # Check that submodules are present only if source was downloaded with git
-if(EXISTS "${CMAKE_SOURCE_DIR}/../.git" AND NOT EXISTS "${CMAKE_SOURCE_DIR}/../src/libpng/README")
+if(EXISTS "${CMAKE_SOURCE_DIR}/../.git" AND NOT EXISTS "${CMAKE_SOURCE_DIR}/../src/mozjpeg/README.md")
     message (FATAL_ERROR "Submodules are not initialized. Run \n\tgit submodule update --init --recursive\n within the repository")
 endif()
 
 add_executable(ect
   main.cpp
-  apng.cpp
   gztools.cpp
   jpegtran.cpp
   support.cpp
-  zopflipng.cpp
   # Add headers so they get added to things like Xcode projects
-  apng.h
   fastdeflate.h
   gztools.h
-  imagescore.h
   parallel.h
   main.h
-  pngusr.h
   support.h
   mozjpeg/transupp.c
 )
@@ -113,68 +105,32 @@ if(MSVC_IDE AND CMAKE_GENERATOR_PLATFORM MATCHES "arm64")
   set(CPU_TYPE arm64)
 endif()
 
-#Enable vector extensions. May also add these for ARM if needed.
-#32-bit x86 is no longer officially supported and might not work, but do enable the compile flags for it.
-if(CPU_TYPE STREQUAL "x86_64" OR CPU_TYPE STREQUAL "i386")
-  add_definitions(-DADLER32_SIMD_SSSE3)
-  add_definitions(-DINFLATE_CHUNK_SIMD_SSE2)
-  add_definitions(-DINFLATE_CHUNK_READ_64LE)
-  add_definitions(-DHAS_PCLMUL)
-elseif(CPU_TYPE STREQUAL arm64)
-  add_definitions(-DADLER32_SIMD_NEON)
-  add_definitions(-DINFLATE_CHUNK_SIMD_NEON)
-  add_definitions(-DINFLATE_CHUNK_READ_64LE)
-  set(PNG_ARM_NEON "on")
-endif()
-
+# The hash of the match finders uses CRC instructions. 32-bit x86 is not officially supported
+# any more and might not work.
 if (CMAKE_CXX_COMPILER_ID STREQUAL "GNU" OR CMAKE_CXX_COMPILER_ID STREQUAL "Clang"
     OR CMAKE_CXX_COMPILER_ID STREQUAL "AppleClang" OR CMAKE_CXX_COMPILER_ID STREQUAL "ARMClang")
   if(CPU_TYPE STREQUAL "x86_64" OR CPU_TYPE STREQUAL "i386")
-    set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} -mpclmul -msse4.2")
-    set(CMAKE_C_FLAGS "${CMAKE_C_FLAGS} -mpclmul -msse4.2")
+    set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} -msse4.2")
+    set(CMAKE_C_FLAGS "${CMAKE_C_FLAGS} -msse4.2")
   elseif(CPU_TYPE STREQUAL arm64)
     set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} -march=armv8-a+crc")
     set(CMAKE_C_FLAGS "${CMAKE_C_FLAGS} -march=armv8-a+crc")
   endif()
 endif()
 
-# Enable ZLIB_CONST for everything
-add_definitions(-DZLIB_CONST)
-
 option(ECT_MULTITHREADING "Enable multithreaded processing support" ON)
 
 add_subdirectory(leanify EXCLUDE_FROM_ALL)
-add_subdirectory(lodepng EXCLUDE_FROM_ALL)
-add_subdirectory(zlib EXCLUDE_FROM_ALL)
-# Make the find_package(ZLIB) call in the bundled libpng (via optipng below) use
-# the zlib target above. Otherwise it finds a system or vcpkg copy, and two zlibs
-# in one binary define the same symbols twice: GNU ld and Apple's ld silently
-# pick one, MSVC's link.exe reports an error. The ZLIB::ZLIB alias has to exist
-# before that call, because FindZLIB only defines the target if it is missing.
-add_library(ZLIB::ZLIB ALIAS zlib)
-set(ZLIB_LIBRARY ${CMAKE_CURRENT_BINARY_DIR}/zlib/${CMAKE_STATIC_LIBRARY_PREFIX}zlib${CMAKE_STATIC_LIBRARY_SUFFIX})
-set(ZLIB_INCLUDE_DIR ${CMAKE_CURRENT_SOURCE_DIR}/zlib)
+add_subdirectory(png EXCLUDE_FROM_ALL)
 
-# libdeflate: whole-buffer DEFLATE/zlib/gzip plus CRC-32 and Adler-32, all
-# substantially faster than the bundled zlib fork. It has no streaming API, so
-# zlib stays for the incremental size-only scorer (deflate_nooutput) that PNG
-# filter selection depends on.
+# libdeflate decompresses, calculates checksums, and compresses for estimates and the
+# lowest level.
 set(LIBDEFLATE_BUILD_SHARED_LIB OFF CACHE BOOL "" FORCE)
 set(LIBDEFLATE_BUILD_STATIC_LIB ON CACHE BOOL "" FORCE)
 set(LIBDEFLATE_BUILD_GZIP OFF CACHE BOOL "" FORCE)
 set(LIBDEFLATE_BUILD_TESTS OFF CACHE BOOL "" FORCE)
 add_subdirectory(libdeflate EXCLUDE_FROM_ALL)
 add_subdirectory(zopfli EXCLUDE_FROM_ALL)
-# Fixes to the vendored submodules, which cannot be committed to them from
-# here. See src/cmake/ECTPatch.cmake and src/patches/.
-include(${CMAKE_SOURCE_DIR}/cmake/ECTPatch.cmake)
-ect_apply_patches(libpng "${CMAKE_SOURCE_DIR}/libpng" "${CMAKE_SOURCE_DIR}/patches/libpng")
-ect_apply_patches(mozjpeg "${CMAKE_SOURCE_DIR}/mozjpeg" "${CMAKE_SOURCE_DIR}/patches/mozjpeg")
-
-file(COPY ${CMAKE_SOURCE_DIR}/pngusr.h DESTINATION ${CMAKE_SOURCE_DIR}/libpng/)
-add_subdirectory(optipng EXCLUDE_FROM_ALL)
-# Mozjpeg changes the install prefix if it thinks the current is defaulted
-set(CMAKE_INSTALL_PREFIX_INITIALIZED_TO_DEFAULT FALSE)
 if(MSVC)
   # mozjpeg only renames the jpeg-static target's output to libjpeg.a when
   # NOT building with MSVC; under MSVC it keeps the target's own name.
@@ -183,7 +139,7 @@ else()
   set(MOZJPEG_LIB_NAME libjpeg.a)
 endif()
 # An external project does not inherit any settings.
-set(MOZJPEG_ARGS "-DCMAKE_C_FLAGS=$CACHE{CMAKE_C_FLAGS}")
+set(MOZJPEG_ARGS "-DCMAKE_C_FLAGS=$CACHE{CMAKE_C_FLAGS}" "-DCMAKE_INSTALL_PREFIX=<INSTALL_DIR>")
 foreach(var CMAKE_BUILD_TYPE CMAKE_C_COMPILER CMAKE_TOOLCHAIN_FILE CMAKE_OSX_ARCHITECTURES
     CMAKE_OSX_DEPLOYMENT_TARGET CMAKE_OSX_SYSROOT CMAKE_MSVC_RUNTIME_LIBRARY WITH_SIMD)
   if(NOT "${${var}}" STREQUAL "")
@@ -205,10 +161,8 @@ set_property(TARGET mozjpeg-static PROPERTY IMPORTED_LOCATION ${BINARY_DIR}/${MO
 
 target_link_libraries(ect
   leanify::leanify
-  lodepng::lodepng
-  optipng::optipng
+  png::png
   zopfli::zopfli
-  zlib::zlib
   libdeflate::libdeflate_static
   mozjpeg-static
 )
