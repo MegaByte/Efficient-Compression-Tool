@@ -151,6 +151,20 @@ Block ParseBlock(const ZopfliOptions& options, const unsigned char* in, const In
   return block;
 }
 
+/* Writes blocks that end at the position end. The last one ends at insize. */
+void WriteBlocks(const std::vector<Block>& blocks, const unsigned char* in, size_t end, size_t insize, BitWriter* writer) {
+  for (size_t i = 0; i < blocks.size(); i++) {
+    const Block& block = blocks[i];
+    const size_t blockend = i + 1 < blocks.size() ? blocks[i + 1].start : end;
+    assert(VerifyLZ77(block.tokens.data(), block.tokens.size(), in, block.start, blockend));
+    if (GetStoredSize(blockend - block.start) < block.size) {
+      WriteStored(&in[block.start], blockend - block.start, blockend == insize, writer);
+    } else {
+      WriteBlock(block, blockend == insize, writer);
+    }
+  }
+}
+
 }  // namespace
 
 std::vector<unsigned char> ZopfliDeflate(const ZopfliOptions& options, const unsigned char* in, size_t insize) {
@@ -200,17 +214,28 @@ std::vector<unsigned char> ZopfliDeflate(const ZopfliOptions& options, const uns
     }
 
     RefineBlocks(options, in, &blocks);
-    for (size_t i = 0; i < blocks.size(); i++) {
-      const Block& block = blocks[i];
-      const size_t blockend = i + 1 < blocks.size() ? blocks[i + 1].start : end;
-      assert(VerifyLZ77(block.tokens.data(), block.tokens.size(), in, block.start, blockend));
-      if (GetStoredSize(blockend - block.start) < block.size) {
-        WriteStored(&in[block.start], blockend - block.start, blockend == insize, &writer);
-      } else {
-        WriteBlock(block, blockend == insize, &writer);
-      }
-    }
+    WriteBlocks(blocks, in, end, insize, &writer);
   }
+  writer.Align();
+  return std::move(writer.bytes());
+}
+
+std::vector<unsigned char> ZopfliDeflate(const ZopfliOptions& options, const unsigned char* in, size_t insize, const LZ77Store& tokens) {
+  if (tokens.empty()) return ZopfliDeflate(options, in, insize);
+  std::vector<size_t> splits = SplitTokens(options, LZ77Symbols(tokens.data(), tokens.size()));
+  splits.push_back(tokens.size());
+  std::vector<Block> blocks(splits.size());
+  size_t token = 0, start = 0;
+  for (size_t i = 0; i < splits.size(); i++) {
+    blocks[i].start = start;
+    blocks[i].tokens.assign(tokens.begin() + token, tokens.begin() + splits[i]);
+    start += GetByteSize(blocks[i].tokens.data(), blocks[i].tokens.size());
+    token = splits[i];
+  }
+  assert(start == insize);
+  RefineBlocks(options, in, &blocks);
+  BitWriter writer;
+  WriteBlocks(blocks, in, insize, insize, &writer);
   writer.Align();
   return std::move(writer.bytes());
 }

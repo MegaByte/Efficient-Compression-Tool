@@ -177,18 +177,19 @@ struct RowRater {
 };
 
 /* The sum of the absolute differences. */
+template <bool kSigned>
 struct SumRater : RowRater {
   double Score(const unsigned char* row, size_t size) const {
     /* The values of type 0 are not differences, so they count as unsigned. It is almost never
     chosen because of this, but that is justified. */
-    const bool differences = row[0];
+    const bool differences = kSigned || row[0];
     size_t sum = 0;
     for (size_t i = 1; i < size;) {
       /* 32-bit sums are faster, and can not overflow in a block of this size. */
       const size_t end = std::min<size_t>(size, i + 65536);
       unsigned part = 0;
       if (differences) {
-        for (; i < end; i++) part += std::min<unsigned char>(row[i], 255 - row[i]);
+        for (; i < end; i++) part += row[i] < 128 ? row[i] : (kSigned ? 256 : 255) - row[i];
       } else {
         for (; i < end; i++) part += row[i];
       }
@@ -207,7 +208,7 @@ struct BytesRater : RowRater {
   }
 };
 
-/* The number of different pairs of bytes. */
+/* The number of different pairs of bytes. The type counts as a pair by itself. */
 class BigramsRater : public RowRater {
  public:
   double Score(const unsigned char* row, size_t size) {
@@ -216,12 +217,12 @@ class BigramsRater : public RowRater {
       number_ = 1;
     }
     unsigned count = 0;
-    for (size_t i = 1; i < size; i++) {
+    for (size_t i = 2; i < size; i++) {
       unsigned& last = last_[row[i - 1] << 8 | row[i]];
       count += last != number_;
       last = number_;
     }
-    return count;
+    return count + (last_[row[0]] != number_);
   }
 
  private:
@@ -233,20 +234,30 @@ class BigramsRater : public RowRater {
 /* The entropy of the bytes. */
 class EntropyRater : public RowRater {
  public:
-  explicit EntropyRater(size_t size) : logs_(size + 1) {
-    for (size_t i = 1; i <= size; i++) logs_[i] = i * std::log2((double)i);
+  explicit EntropyRater(size_t size) : bits_(size + 1) {
+    for (size_t i = 1; i <= size; i++) {
+      const float probability = i / (float)size;
+      bits_[i] = std::log2(1 / probability) * probability;
+    }
   }
   double Score(const unsigned char* row, size_t size) const {
     unsigned counts[256] = {0};
     for (size_t i = 0; i < size; i++) counts[row[i]]++;
-    double sum = 0;
-    for (unsigned count : counts) sum -= logs_[count];
+    float sum = 0;
+    for (unsigned count : counts) sum += bits_[count];
     return sum;
   }
 
  private:
-  std::vector<double> logs_;  /* i * log2(i) */
+  std::vector<float> bits_;  /* The size of all bytes that occur this often, relative to the row. */
 };
+
+/* The window that is large enough for all data, if possible. */
+unsigned WindowBits(size_t size) {
+  unsigned bits = 9;
+  while (bits < 15 && size >> bits) bits++;
+  return bits;
+}
 
 /* The size after deflate, together with some rows above. How well a row compresses mostly
 depends on how well it matches them, so with them this finds better types for most images. But
@@ -255,8 +266,10 @@ class DeflateRater {
  public:
   enum { kLastFirst = 0 };
 
-  DeflateRater(size_t size, unsigned numrows)
-      : above_(numrows * size), buffer_(above_ + size + DeflateSize::kPadding), size_({false, 0, 258, 258, 100}, size + 262) {}
+  DeflateRater(size_t size, unsigned numrows, bool exact)
+      : above_(numrows * size), buffer_(above_ + size + DeflateSize::kPadding),
+        size_(exact ? DeflateSize::Settings{false, 0, 258, 258, 550, true, WindowBits(above_ + size), 3}
+                    : DeflateSize::Settings{false, 0, 258, 258, 100}, size) {}
 
   double Score(const unsigned char* row, size_t size) {
     memcpy(&buffer_[filled_], row, size);
@@ -295,7 +308,8 @@ class IncrementalRater {
   IncrementalRater(const ImageRows& image, FilterStrategy strategy)
       : buffer_(image.h * (image.linebytes + 1) + DeflateSize::kPadding),
         size_({strategy == FILTER_INCREMENTAL3, 16, 258, 258,
-               strategy == FILTER_INCREMENTAL ? 200u : strategy == FILTER_INCREMENTAL2 ? 1100u : 4096u}, image.linebytes + 263) {
+               strategy == FILTER_INCREMENTAL ? 200u : strategy == FILTER_INCREMENTAL2 ? 1100u : 4096u,
+               true, WindowBits(image.h * (image.linebytes + 1)), 8}, image.linebytes + 1) {
     size_.Start(buffer_.data());
   }
   double Score(const unsigned char* row, size_t size) {
@@ -317,7 +331,12 @@ class IncrementalRater {
 /* Three ways to estimate the size of a filtered image. Which one ranks best depends on the image.
    Short chains are good enough for this. But it has to search for matches: with the entropy or the
    sum of absolute differences, the genetic search finds nothing better than the other strategies. */
-const DeflateSize::Settings kImageSettings[3] = {{false, 0, 258, 258, 32}, {false, 0, 258, 258, 200}, {false, 0, 64, 64, 8}};
+DeflateSize::Settings GetImageSettings(unsigned scorer, size_t size) {
+  static const DeflateSize::Settings kSettings[3] = {{false, 0, 258, 258, 32, true}, {false, 0, 258, 258, 200, true}, {false, 0, 64, 64, 8, true}};
+  DeflateSize::Settings settings(kSettings[scorer]);
+  settings.window_bits = WindowBits(size);
+  return settings;
+}
 
 /* xorshift+ */
 class Random {
@@ -425,7 +444,7 @@ GeneticSearch::GeneticSearch(const ImageRows& image, const FilterSettings& setti
   /* More threads than children would only help once, for the initial population. */
   const unsigned threads = std::min(settings.threads, std::max(settings.genetic.offspring, 2u));
   workers_.reserve(std::max(threads, 1u));
-  while (workers_.size() < workers_.capacity()) workers_.emplace_back(outsize_, kImageSettings[settings.genetic.scorer]);
+  while (workers_.size() < workers_.capacity()) workers_.emplace_back(outsize_, GetImageSettings(settings.genetic.scorer, outsize_));
 }
 
 /* Sets the sizes of these individuals. */
@@ -539,11 +558,7 @@ GeneticSearch::Genome GeneticSearch::Run() {
   const unsigned numchildren = std::min<size_t>(settings_.genetic.offspring, population_.size() - 1);
   size_t bestsize = SIZE_MAX;
   unsigned since = 0;
-  for (unsigned generation = 0; generation < settings_.genetic.generations && since < stagnations; generation++) {
-    if (interrupted.load()) {
-      if (!quiet) printf("Received SIGINT, stopping\n");
-      break;
-    }
+  for (unsigned generation = 0;; generation++) {
     sort();
     const size_t size = population_[ranking_[0]].size;
     if (size < bestsize) {
@@ -555,6 +570,11 @@ GeneticSearch::Genome GeneticSearch::Run() {
       }
     } else {
       since++;
+    }
+    if (since >= stagnations || generation == settings_.genetic.generations) break;
+    if (interrupted.load()) {
+      if (!quiet) printf("Received SIGINT, stopping\n");
+      break;
     }
 
     /* The children are made one after the other, as a child can be a parent of the next
@@ -569,12 +589,11 @@ GeneticSearch::Genome GeneticSearch::Run() {
     Score(children);
     for (unsigned child : children) totalsize_ += population_[child].size;
   }
-  sort();
   return population_[ranking_[0]].genome;
 }
 
-/* Uses the strategy with the smallest estimate for the whole image. */
-void UseBest(const ImageRows& image, const FilterSettings& settings, const std::vector<FilterStrategy>& strategies, unsigned char* out) {
+/* Uses the strategy with the smallest size for the whole image. scorer is how to get that. */
+void UseBest(const ImageRows& image, const FilterSettings& settings, const std::vector<FilterStrategy>& strategies, const DeflateSize::Settings& scorer, unsigned char* out) {
   const size_t size = image.h * (image.linebytes + 1);
   std::vector<unsigned char> best;
   std::pair<uint64_t, size_t> bestsize(UINT64_MAX, 0);  // with the index, so that ties do not depend on the order
@@ -584,7 +603,7 @@ void UseBest(const ImageRows& image, const FilterSettings& settings, const std::
     FilterSettings single(settings);
     single.strategy = strategies[i];
     FilterImage(image, single, filtered.data());
-    DeflateSize estimate(kImageSettings[0], 0);
+    DeflateSize estimate(scorer, 0);
     estimate.Start(filtered.data());
     const std::pair<uint64_t, size_t> result(estimate.Finish(size), i);
     std::lock_guard<std::mutex> lock(mutex);
@@ -604,15 +623,25 @@ void FilterImage(const ImageRows& image, const FilterSettings& settings, unsigne
   /* The strategies that search for matches can not handle this. */
   if (strategy > FILTER_BIGRAMS && strategy != FILTER_GIVEN && image.h * (image.linebytes + 1) > DeflateSize::kMaxSize) strategy = FILTER_ENTROPY;
   switch (strategy) {
-    case FILTER_NONE: case FILTER_SUB: case FILTER_UP: case FILTER_AVERAGE: case FILTER_PAETH:
-      ApplyFilters(image, std::vector<unsigned char>(image.h, (unsigned char)strategy).data(), out);
+    case FILTER_NONE: case FILTER_SUB: case FILTER_UP: case FILTER_AVERAGE: case FILTER_PAETH: {
+      /* CleanHiddenPixels() already knows the type, and also looks at the pixels that follow. */
+      ImageRows rows(image);
+      rows.clean = false;
+      ApplyFilters(rows, std::vector<unsigned char>(image.h, (unsigned char)strategy).data(), out);
       break;
+    }
     case FILTER_GIVEN:
       ApplyFilters(image, settings.types, out);
       break;
     case FILTER_SUM:
-      ChooseFilters(image, out, SumRater());
+      ChooseFilters(image, out, SumRater<false>());
       break;
+    case FILTER_SUM_SIGNED: {
+      ImageRows rows(image);
+      rows.clean = false;
+      ChooseFilters(rows, out, SumRater<true>());
+      break;
+    }
     case FILTER_BYTES:
       ChooseFilters(image, out, BytesRater());
       break;
@@ -623,19 +652,26 @@ void FilterImage(const ImageRows& image, const FilterSettings& settings, unsigne
       ChooseFilters(image, out, EntropyRater(image.linebytes + 1));
       break;
     case FILTER_BRUTE_FORCE:
-      ChooseFilters(image, out, DeflateRater(image.linebytes + 1, 0));
+      ChooseFilters(image, out, DeflateRater(image.linebytes + 1, 0, false));
       break;
     case FILTER_BRUTE_FORCE_ROWS:
-      ChooseFilters(image, out, DeflateRater(image.linebytes + 1, 2));
+      ChooseFilters(image, out, DeflateRater(image.linebytes + 1, 2, false));
+      break;
+    case FILTER_EXACT:
+      ChooseFilters(image, out, DeflateRater(image.linebytes + 1, 0, true));
+      break;
+    case FILTER_EXACT_ROWS:
+      ChooseFilters(image, out, DeflateRater(image.linebytes + 1, 2, true));
       break;
     case FILTER_INCREMENTAL: case FILTER_INCREMENTAL2: case FILTER_INCREMENTAL3:
       ChooseFilters(image, out, IncrementalRater(image, strategy));
       break;
     case FILTER_ALL_INCREMENTAL:
-      UseBest(image, settings, {FILTER_INCREMENTAL, FILTER_INCREMENTAL2, FILTER_INCREMENTAL3}, out);
+      UseBest(image, settings, {FILTER_INCREMENTAL, FILTER_INCREMENTAL2, FILTER_INCREMENTAL3},
+              GetImageSettings(0, image.h * (image.linebytes + 1)), out);
       break;
     case FILTER_DEFAULT:
-      UseBest(image, settings, {FILTER_BRUTE_FORCE, FILTER_BRUTE_FORCE_ROWS, FILTER_ENTROPY}, out);
+      UseBest(image, settings, {FILTER_BRUTE_FORCE, FILTER_BRUTE_FORCE_ROWS, FILTER_ENTROPY}, {false, 0, 258, 258, 32}, out);
       break;
     case FILTER_GENETIC:
       ApplyFilters(image, GeneticSearch(image, settings).Run().data(), out);

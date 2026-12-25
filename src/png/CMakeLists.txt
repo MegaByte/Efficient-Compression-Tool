@@ -12,6 +12,7 @@ add_library(png
 	modesearch.cpp
 	optimize.cpp
 	orientation.cpp
+	paletteorder.cpp
 	png.cpp
 
 	animation.h
@@ -25,6 +26,7 @@ add_library(png
 	modesearch.h
 	optimize.h
 	orientation.h
+	paletteorder.h
 	png.h)
 
 add_library(png::png ALIAS png)

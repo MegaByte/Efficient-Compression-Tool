@@ -6,10 +6,12 @@
 #include "encode.h"
 
 #include <algorithm>
+#include <climits>
 
 #include "../fastdeflate.h"
 #include "../parallel.h"
 #include "../zopfli/deflate.h"
+#include "deflatesize.h"
 
 namespace png {
 
@@ -56,11 +58,34 @@ Bytes DeflateSeveral(const unsigned char* in, size_t size, const ZopfliOptions& 
   return *std::min_element(results.begin(), results.end(), [](const Bytes& a, const Bytes& b) {return a.size() < b.size();});
 }
 
+/* For level 1. Finds matches like zlib, and encodes them better. The result is never larger than that
+   of zlib. */
+Bytes DeflateFast(const unsigned char* in, size_t size, bool short_matches) {
+  if (size > DeflateSize::kMaxSize) return FastDeflate(in, size, 9);
+  Bytes padded(size + DeflateSize::kPadding);
+  std::copy(in, in + size, padded.begin());
+  LZ77Store tokens;
+  DeflateSize zlib({true, 16, 258, 258, 4096, true, 15, 8, short_matches}, 0);
+  zlib.Record(&tokens);
+  zlib.Start(padded.data());
+  const size_t goal = zlib.Finish(size) / 2048;
+  ZopfliOptions options;
+  ZopfliInitOptions(&options, 2, 0, 1, UINT_MAX, 0, UINT_MAX);
+  Bytes result = ZopfliDeflate(options, in, size, tokens);
+  /* A real search does not take long for short data. For more data, it is almost never necessary. */
+  for (unsigned level = 2; level < 10 && (result.size() > goal || (level == 2 && size < 32768)); level++) {
+    ZopfliInitOptions(&options, level, 0, 1, UINT_MAX, 0, UINT_MAX);
+    const Bytes other = ZopfliDeflate(options, in, size);
+    if (other.size() < result.size()) result = other;
+  }
+  return result;
+}
+
 }  // namespace
 
-std::vector<FilterStrategy> GetAllStrategies(const ECTOptions& options) {
+std::vector<FilterStrategy> GetAllStrategies(const ECTOptions& options, FilterStrategy exact) {
   std::vector<FilterStrategy> all = {
-    FILTER_NONE, FILTER_BRUTE_FORCE, FILTER_BRUTE_FORCE_ROWS, FILTER_SUB, FILTER_UP, FILTER_AVERAGE, FILTER_PAETH,
+    FILTER_NONE, exact, FILTER_BRUTE_FORCE, FILTER_BRUTE_FORCE_ROWS, FILTER_SUB, FILTER_UP, FILTER_AVERAGE, FILTER_PAETH,
     FILTER_ENTROPY, FILTER_BIGRAMS, FILTER_INCREMENTAL, FILTER_INCREMENTAL2, FILTER_INCREMENTAL3
   };
   if (options.Allfiltersbrute) all.insert(all.end(), {FILTER_BYTES, FILTER_SUM});
@@ -68,16 +93,14 @@ std::vector<FilterStrategy> GetAllStrategies(const ECTOptions& options) {
 }
 
 EncoderSettings GetEncoderSettings(const ECTOptions& options, FilterStrategy strategy, unsigned threads) {
-  const unsigned level = options.Mode % 10000;
   EncoderSettings settings;
   settings.filter.strategy = strategy;
   settings.filter.threads = threads;
   settings.filter.quiet = !options.SavingsCounter;
   if (options.Stagnations) settings.filter.genetic.stagnations = options.Stagnations;
 
-  if (level < 2) {
-    /* The highest level takes too long for large images. */
-    settings.deflate = [](const unsigned char* in, size_t size) {return FastDeflate(in, size, size < 65536 ? 12 : 9);};
+  if (options.Mode % 10000 < 2) {
+    settings.deflate = [strategy](const unsigned char* in, size_t size) {return DeflateFast(in, size, strategy == FILTER_NONE);};
     return settings;
   }
   ZopfliOptions zopfli;

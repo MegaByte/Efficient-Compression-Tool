@@ -26,9 +26,14 @@ Author: jyrki.alakuijala@gmail.com (Jyrki Alakuijala)
 
 #include <vector>
 
+#include "lz77.h"
 #include "zopfli.h"
 
 /* Compresses to a deflate stream. */
 std::vector<unsigned char> ZopfliDeflate(const ZopfliOptions& options, const unsigned char* in, size_t insize);
+
+/* The same, but starts from the tokens of another compressor. This only finds the blocks and codes
+for them, which is much faster. */
+std::vector<unsigned char> ZopfliDeflate(const ZopfliOptions& options, const unsigned char* in, size_t insize, const LZ77Store& tokens);
 
 #endif  /* ZOPFLI_DEFLATE_H_ */

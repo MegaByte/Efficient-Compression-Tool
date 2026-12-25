@@ -24,14 +24,14 @@ unsigned char Paeth(int a, int b, int c) {
 bool FindUnusedColor(const Bytes& pixels, unsigned char* color) {
   std::vector<bool> used(1 << 24);
   for (size_t i = 0; i < pixels.size(); i += 4) {
-    if (pixels[i + 3]) used[pixels[i] << 16 | pixels[i + 1] << 8 | pixels[i + 2]] = true;
+    if (pixels[i + 3]) used[pixels[i] | pixels[i + 1] << 8 | pixels[i + 2] << 16] = true;
   }
   unsigned value = 0;
   while (value < 0xffffff && used[value]) value += 0x010101;
   if (used[value]) {
     for (value = 0; value < 0xffffff && used[value];) value++;
   }
-  for (int k = 0; k < 3; k++) color[k] = value >> (16 - 8 * k);
+  for (int k = 0; k < 3; k++) color[k] = value >> 8 * k;
   return !used[value];
 }
 
@@ -55,14 +55,24 @@ bool FindUnusedGray(const Bytes& pixels, unsigned char* color) {
   return !used[value];
 }
 
-/* Whether there are up to 256 colors, if all hidden pixels have the same. */
-bool HasFewColors(const Bytes& pixels) {
+inline bool IsGray(const unsigned char* color) { return color[0] == color[1] && color[0] == color[2]; }
+
+/* Whether all visible pixels are shades of gray. */
+bool IsGray(const Bytes& pixels) {
+  for (size_t i = 0; i < pixels.size(); i += 4) {
+    if (pixels[i + 3] && !IsGray(&pixels[i])) return false;
+  }
+  return true;
+}
+
+/* Returns the number of colors if all hidden pixels have the same, or 257 if there are more. */
+size_t CountColors(const Bytes& pixels) {
   ColorTable table;
   int count = 0;
   for (size_t i = 0; i < pixels.size() && count <= 256; i += 4) {
     count += table.Add(pixels[i + 3] ? ECTLoadU32(&pixels[i]) : 0, count);
   }
-  return count <= 256;
+  return count;
 }
 
 /* Copies colors from the nearest visible pixel on the right, or else on the left. */
@@ -84,6 +94,14 @@ void CopyColors(const unsigned char* from, unsigned char* row, size_t w) {
   }
 }
 
+void SetHiddenPixels(Bytes* pixels, unsigned depth, const unsigned char* color) {
+  const size_t pixel = depth / 2, alpha = pixel / 4 * 3;
+  for (size_t i = 0; i < pixels->size(); i += pixel) {
+    unsigned char* p = &(*pixels)[i];
+    if (!p[alpha] && !p[pixel - 1]) memcpy(p, color, alpha);
+  }
+}
+
 }  // namespace
 
 bool HasHiddenPixels(const Bytes& pixels, unsigned depth) {
@@ -94,7 +112,12 @@ bool HasHiddenPixels(const Bytes& pixels, unsigned depth) {
   return false;
 }
 
-void CleanHiddenPixels(Bytes* pixels, unsigned depth, size_t w, size_t h, unsigned type) {
+void ClearHiddenPixels(Bytes* pixels, unsigned depth) {
+  const unsigned char black[6] = {0};
+  SetHiddenPixels(pixels, depth, black);
+}
+
+void CleanHiddenPixels(Bytes* pixels, unsigned depth, size_t w, size_t h, unsigned type, size_t maxcolors, bool keep_gray) {
   const size_t pixel = depth / 2, alpha = pixel / 4 * 3;
   /* A color can only stand for transparency if nothing is partly transparent. */
   bool key_possible = true;
@@ -103,14 +126,12 @@ void CleanHiddenPixels(Bytes* pixels, unsigned depth, size_t w, size_t h, unsign
     key_possible = p[alpha] == p[pixel - 1] && (p[alpha] == 0 || p[alpha] == 255);
   }
   unsigned char color[6] = {0};
-  const bool key = key_possible && (depth == 16 ? FindUnusedGray(*pixels, color) : FindUnusedColor(*pixels, color));
+  bool key = key_possible && (depth == 16 ? FindUnusedGray(*pixels, color) : FindUnusedColor(*pixels, color));
+  if (key && keep_gray && depth == 8 && !IsGray(color) && IsGray(*pixels)) key = false;
   if (!key) memset(color, 0, sizeof(color));
   /* In a palette, each different color would take space. */
-  if (key || !type || depth == 16 || HasFewColors(*pixels)) {
-    for (size_t i = 0; i < pixels->size(); i += pixel) {
-      unsigned char* p = &(*pixels)[i];
-      if (!p[alpha] && !p[pixel - 1]) memcpy(p, color, alpha);
-    }
+  if (key || !type || depth == 16 || CountColors(*pixels) <= maxcolors) {
+    SetHiddenPixels(pixels, depth, color);
     return;
   }
 

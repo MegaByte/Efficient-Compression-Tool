@@ -18,22 +18,27 @@ enum FilterStrategy {
   FILTER_NONE, FILTER_SUB, FILTER_UP, FILTER_AVERAGE, FILTER_PAETH,
   /* The type with the smallest sum of absolute differences for each row. */
   FILTER_SUM,
+  /* The same, but without a disadvantage for type 0, and it does not change hidden pixels. */
+  FILTER_SUM_SIGNED,
   /* The lowest entropy. */
   FILTER_ENTROPY,
   /* The fewest different bytes. */
   FILTER_BYTES,
   /* The fewest different pairs of bytes. */
   FILTER_BIGRAMS,
-  /* The smallest size after deflate. */
+  /* The smallest size after deflate, estimated by the entropy. */
   FILTER_BRUTE_FORCE,
-  /* The smallest size after deflate, together with the two rows above. */
+  /* The same, together with the two rows above. */
   FILTER_BRUTE_FORCE_ROWS,
+  /* Like these two, but with the exact size after deflate. On average this is a little worse, but
+     for many images it is better. */
+  FILTER_EXACT, FILTER_EXACT_ROWS,
   /* The smallest size after deflate as a continuation of all rows above, with three levels
      of effort. */
   FILTER_INCREMENTAL, FILTER_INCREMENTAL2, FILTER_INCREMENTAL3,
   /* The best one of these three. */
   FILTER_ALL_INCREMENTAL,
-  /* The best one of the entropy and the two brute force strategies. */
+  /* The best one of the entropy and the first two brute force strategies. */
   FILTER_DEFAULT,
   /* A genetic search for the best combination of types. */
   FILTER_GENETIC,

@@ -145,7 +145,7 @@ std::vector<unsigned> OrientedImage::Rank(unsigned threads) const {
     Header header;
     const Bytes turned = GetPixels(order[i], &header);
     const size_t pixel = depth_ / 2;
-    sizes[order[i]] = ImageScorer().Score(turned.data(), header.w * pixel, header.h, pixel);
+    sizes[order[i]] = ImageEncoder(9).GetSize(turned.data(), header.w * pixel, header.h, pixel, FILTER_SUM_SIGNED);
   });
   std::stable_sort(order.begin(), order.end(), [&](unsigned a, unsigned b) {return sizes[a] < sizes[b];});
   return order;
@@ -168,11 +168,10 @@ Bytes OrientedImage::Turn(unsigned turn) const {
 
   Header header;
   const Bytes turned = GetPixels(turn, &header);
-  ModeSearch search;
-  search.family = GetColorFamily(metadata_, header_.mode.type);
-  search.orders = 1;
-  header.mode = RankColorModes(turned.data(), header.w, header.h, depth_, search)[0].mode;
+  const ColorStats stats = GetColorStats({{turned.data(), (size_t)header.w * header.h}}, depth_);
+  header.mode = GetSimpleMode(stats, header.w, header.h, 3, GetColorFamily(metadata_, header_.mode.type));
   EncoderSettings settings;
+  settings.filter.strategy = FILTER_ENTROPY;  // also used later for --reuse and --allfilters
   settings.deflate = [](const unsigned char* in, size_t size) {return FastDeflate(in, size, 9);};
   const Bytes png = MakeFile(header, EncodeImage(turned.data(), ColorMode(RGBA, depth_), header, settings));
   Bytes check;

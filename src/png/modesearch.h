@@ -39,6 +39,10 @@ ColorMode GetPaletteMode(const ColorStats& stats);
 /* The smallest color mode without a palette. use_key allows ColorMode::key. */
 ColorMode GetDirectMode(const ColorStats& stats, ColorFamily family, bool use_key);
 
+/* Chooses a color mode by simple rules. A palette is used if the image has at least factor pixels
+   for each byte of it. */
+ColorMode GetSimpleMode(const ColorStats& stats, size_t w, size_t h, unsigned factor, ColorFamily family);
+
 /* Compares ways to store an image: color types, bit depths and orders of the palette, each
    with and without filters. Returns them with the most promising ones first. The pixels are
    RGBA with 8 or 16 bits per channel. */

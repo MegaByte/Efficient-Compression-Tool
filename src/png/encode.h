@@ -15,8 +15,8 @@
 
 namespace png {
 
-/* The filter strategies for --allfilters. */
-std::vector<FilterStrategy> GetAllStrategies(const ECTOptions& options);
+/* The filter strategies for --allfilters. exact is FILTER_EXACT or FILTER_EXACT_ROWS. */
+std::vector<FilterStrategy> GetAllStrategies(const ECTOptions& options, FilterStrategy exact);
 
 /* threads is for the genetic filter search and for trying several parses. */
 EncoderSettings GetEncoderSettings(const ECTOptions& options, FilterStrategy strategy, unsigned threads);

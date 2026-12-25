@@ -30,6 +30,7 @@
 #include "imagescore.h"
 #include "metadata.h"
 #include "modesearch.h"
+#include "paletteorder.h"
 
 namespace png {
 
@@ -410,10 +411,9 @@ bool DiffBox(const unsigned char* dst, const unsigned char* target, unsigned cw,
    allow_over is false for the first frame, as both ops are equivalent on an empty
    canvas.
 
-   The candidates are compared with a fast estimate. Encoding them properly takes more
-   than twice as long and gains almost nothing. */
+   The candidates are encoded with little effort to compare them. */
 void DeriveFrame(const unsigned char* dst, const unsigned char* target, unsigned cw, unsigned ch,
-                 unsigned pb, bool force_full, bool allow_over, ImageScorer* scorer, Candidate* out) {
+                 unsigned pb, bool force_full, bool allow_over, ImageEncoder* encoder, Candidate* out) {
   unsigned x0, y0, x1, y1;
   /* Without changes the frame is still needed for its delay. It must not be empty, so
      use one pixel. */
@@ -480,14 +480,14 @@ void DeriveFrame(const unsigned char* dst, const unsigned char* target, unsigned
     }
   }
 
-  size_t plain_cost = scorer->Score(&plain[0], (size_t)w * pb, h, pb);
+  size_t plain_cost = encoder->GetSize(&plain[0], (size_t)w * pb, h, pb, FILTER_SUM_SIGNED);
   size_t best_cost = plain_cost;
   int best = 0;
   if (over_ok) {
-    size_t over_cost = scorer->Score(&over[0], (size_t)w * pb, h, pb);
+    size_t over_cost = encoder->GetSize(&over[0], (size_t)w * pb, h, pb, FILTER_SUM_SIGNED);
     if (over_cost <= best_cost) { best_cost = over_cost; best = 1; }
     if (mixed_ok) {
-      size_t mixed_cost = scorer->Score(&mixed[0], (size_t)w * pb, h, pb);
+      size_t mixed_cost = encoder->GetSize(&mixed[0], (size_t)w * pb, h, pb, FILTER_SUM_SIGNED);
       if (mixed_cost < best_cost) { best_cost = mixed_cost; best = 2; }
     }
   }
@@ -548,7 +548,7 @@ bool DeriveFrames(const Animation& a, bool zero_hidden, std::vector<Frame>* out,
   const unsigned cw = a.header.w, ch = a.header.h;
   const size_t pixels = a.CanvasPixels();
   const unsigned pb = PixelBytes(a);
-  ImageScorer scorer;
+  ImageEncoder encoder;
   const unsigned beam = DisposeBeam(pixels * pb);
 
   /* A canvas that the next frame can be drawn onto, the cost of all frames before that,
@@ -576,7 +576,7 @@ bool DeriveFrames(const Animation& a, bool zero_hidden, std::vector<Frame>* out,
     for (size_t k = 0; w.Next(&target, &dn, &dd); k++) {
       for (size_t i = 0; i < level.size(); i++) {
         DeriveFrame(&level[i].dst[0], &(*target)[0], cw, ch, pb, !k && a.default_in_anim, k != 0,
-                    &scorer, &level[i].cand);
+                    &encoder, &level[i].cand);
         level[i].cost += level[i].cand.cost;
       }
       /* Keep the cheapest. Those that only differ in the op before this frame had the
@@ -649,7 +649,7 @@ bool DeriveFrames(const Animation& a, bool zero_hidden, std::vector<Frame>* out,
   Bytes* target;
   unsigned long long dn, dd;
   for (size_t k = 0; w2.Next(&target, &dn, &dd); k++) {
-    DeriveFrame(&dst[0], &(*target)[0], cw, ch, pb, !k && a.default_in_anim, k != 0, &scorer, &cur);
+    DeriveFrame(&dst[0], &(*target)[0], cw, ch, pb, !k && a.default_in_anim, k != 0, &encoder, &cur);
     before.swap(dst);
 
     Frame f = {cur.w, cur.h, cur.x, cur.y, (unsigned)dn, (unsigned)dd, k < n ? ops[k] : (unsigned char)DISPOSE_NONE, cur.blend_op, {}, {}};
@@ -706,38 +706,93 @@ bool BuildAtlas(const std::vector<Frame>& images, unsigned pb, Bytes* atlas, uns
   return true;
 }
 
-/* Picks the color mode for the whole animation, by comparing them for an atlas of all
-   images. */
-ColorMode ChooseColorMode(const std::vector<Frame>& images, unsigned pb, const ECTOptions& options, ColorFamily family, unsigned threads) {
+/* Chooses color modes for the whole animation, by comparing them for an atlas of all images. The
+   result is the best of the simple ones and, if that is a different one, the best of those that rank
+   highest in a more thorough search. Which one is better for the frames only shows once they are
+   encoded. */
+std::vector<ColorMode> ChooseColorModes(const std::vector<Frame>& images, unsigned pb, const ECTOptions& options, ColorFamily family, unsigned threads) {
+  const unsigned level = options.Mode % 10000;
   const ColorMode raw(RGBA, pb * 2);
+  std::vector<ColorMode> result;
+  const auto add = [](std::vector<ColorMode>* modes, const ColorMode& mode) {
+    if (!std::count(modes->begin(), modes->end(), mode)) modes->push_back(mode);
+  };
   Bytes atlas;
   unsigned w, h;
   if (!BuildAtlas(images, pb, &atlas, &w, &h)) {
     std::vector<PixelRange> ranges;
     for (const Frame& image : images) ranges.push_back({image.pixels.data(), (size_t)image.w * image.h});
     const ColorStats stats = GetColorStats(ranges, raw.depth);
-    return CanUsePalette(stats, family) ? GetPaletteMode(stats) : GetDirectMode(stats, family, true);
+    if (CanUsePalette(stats, family)) return {GetPaletteMode(stats)};
+    for (bool allow_key : {false, true}) {
+      result.push_back(GetDirectMode(stats, family, allow_key));
+      result.back().depth = std::max(result.back().depth, 8u);
+    }
+    if (result[0] == result[1]) result.pop_back();
+    return result;
   }
+
+  /* Returns the mode that leads to the smallest atlas. */
+  const auto find_best = [&](const std::vector<ColorMode>& modes) {
+    if (modes.size() == 1) return modes[0];
+    std::vector<size_t> sizes(modes.size());
+    RunJobs(modes.size(), threads, [&](size_t i) {
+      const ColorMode& mode = modes[i];
+      Bytes pixels(h * mode.RowBytes(w)), colors;
+      Convert(atlas.data(), raw, pixels.data(), mode, w, h);
+      AppendColors(&colors, mode);
+      sizes[i] = colors.size() + ImageEncoder().GetSize(pixels.data(), mode.RowBytes(w), h, mode.PixelBytes(), FILTER_INCREMENTAL);
+    });
+    return modes[std::min_element(sizes.begin(), sizes.end()) - sizes.begin()];
+  };
+
+  /* How large an image has to be for a palette to pay off cannot be told from the number of
+     colors. */
+  const ColorStats stats = GetColorStats({{atlas.data(), (size_t)w * h}}, raw.depth);
+  std::vector<ColorMode> modes;
+  for (unsigned factor : {6, 3, 2}) add(&modes, GetSimpleMode(stats, w, h, factor, family));
+  ColorMode simple = find_best(modes);
+  if (simple.type == PALETTE) {
+    if (stats.numcolors > 1) {
+      Bytes indexes((size_t)w * h);
+      ColorMode wide(simple);
+      wide.depth = 8;
+      Convert(atlas.data(), raw, indexes.data(), wide, w, h);
+      const PaletteStats palette(wide, indexes.data(), w, h);
+      const unsigned count = options.palette_sort ? options.palette_sort : level >= 4 ? 3 : 1;
+      std::vector<unsigned> numbers;
+      for (unsigned i = 0; i < kNumVariedOrders && numbers.size() < count; i++) {
+        if (stats.transparent || !VariedOrderNeedsAlpha(i)) numbers.push_back(i);
+      }
+      std::vector<ColorMode> sorted(numbers.size(), ColorMode(PALETTE, simple.depth));
+      RunJobs(sorted.size(), threads, [&](size_t i) {
+        for (unsigned char color : MakeVariedOrder(palette, numbers[i], 1)) {
+          sorted[i].palette.insert(sorted[i].palette.end(), palette.color(color), palette.color(color) + 4);
+        }
+      });
+      modes = {simple};
+      for (const ColorMode& mode : sorted) add(&modes, mode);
+      simple = find_best(modes);
+    }
+    if (simple.depth < 8) {
+      ColorMode wide(simple);
+      wide.depth = 8;
+      simple = find_best({simple, wide});
+    }
+  }
+  result.push_back(simple);
 
   ModeSearch search;
   search.family = family;
-  search.orders = std::max(options.Mode % 10000 >= 8 ? 16u : 8u, options.palette_sort);
+  search.orders = std::max(level >= 8 ? 16u : 8u, options.palette_sort);
   search.threads = threads;
-  std::vector<ColorMode> modes;
+  modes.clear();
   for (const RankedMode& ranked : RankColorModes(atlas.data(), w, h, raw.depth, search)) {
-    if (modes.size() < std::max(4u, options.palette_sort) && !std::count(modes.begin(), modes.end(), ranked.mode)) modes.push_back(ranked.mode);
+    if (modes.size() < std::max(4u, options.palette_sort)) add(&modes, ranked.mode);
   }
-  if (modes.size() == 1) return modes[0];
-  /* The frames use better filters than the ranking. */
-  std::vector<size_t> sizes(modes.size());
-  RunJobs(modes.size(), threads, [&](size_t i) {
-    const ColorMode& mode = modes[i];
-    Bytes pixels(h * mode.RowBytes(w)), colors;
-    Convert(atlas.data(), raw, pixels.data(), mode, w, h);
-    AppendColors(&colors, mode);
-    sizes[i] = colors.size() + ImageScorer().Score(pixels.data(), mode.RowBytes(w), h, mode.PixelBytes(), FILTER_INCREMENTAL);
-  });
-  return modes[std::min_element(sizes.begin(), sizes.end()) - sizes.begin()];
+  add(&modes, simple);
+  add(&result, find_best(modes));
+  return result;
 }
 
 // ---------------------------------------------------------------------------
@@ -749,7 +804,7 @@ std::vector<FilterStrategy> GetStrategies(const ECTOptions& options) {
   const unsigned level = options.Mode % 10000;
   if (options.Reuse) return {FILTER_GIVEN};
   std::vector<FilterStrategy> strategies;
-  if (options.Allfilters) strategies = GetAllStrategies(options);
+  if (options.Allfilters) strategies = GetAllStrategies(options, level < 7 ? FILTER_EXACT : FILTER_EXACT_ROWS);
   if (options.Allfiltersbrute || options.Genetic) strategies.push_back(FILTER_GENETIC);
   if (!strategies.empty()) return strategies;
   if (options.Allfilterscheap) return {FILTER_ALL_INCREMENTAL};
@@ -757,7 +812,7 @@ std::vector<FilterStrategy> GetStrategies(const ECTOptions& options) {
      with many transparent pixels. The strategy of the lower levels is tried as well, so
      that a higher level does not give a larger file. From level 7 on this gains more than
      the higher zopfli effort of the next level, which takes as long. */
-  if (level >= 7) return {FILTER_DEFAULT, FILTER_ALL_INCREMENTAL};
+  if (level >= 7) return {FILTER_DEFAULT, FILTER_EXACT_ROWS, FILTER_ALL_INCREMENTAL};
   if (level >= 3) return {FILTER_ALL_INCREMENTAL};
   return {FILTER_INCREMENTAL};
 }
@@ -780,9 +835,9 @@ struct ThreadPlan {
    the mode from. types are the filter types for FILTER_GIVEN. */
 Bytes EncodeFrame(const Bytes& pixels, const ColorMode& from, const Header& header, const ThreadPlan& plan, bool clean, const Bytes& types) {
   Bytes best;
+  std::vector<Bytes> known;
   for (const FilterStrategy strategy : GetStrategies(plan.options)) {
     EncoderSettings settings = GetEncoderSettings(plan.options, strategy, plan.per_image);
-    settings.clean = clean;
     settings.filter.types = types.data();
     Bytes population;
     if (strategy == FILTER_GENETIC) {
@@ -790,7 +845,10 @@ Bytes EncodeFrame(const Bytes& pixels, const ColorMode& from, const Header& head
       RandomFilters(population.data(), population.size());
       settings.filter.types = population.data();
     }
-    Bytes idat = EncodeImage(pixels.data(), from, header, settings);
+    Bytes filtered = FilterPixels(pixels.data(), from, header, settings.filter, clean);
+    if (std::count(known.begin(), known.end(), filtered)) continue;
+    Bytes idat = MakeZlib(settings.deflate(filtered.data(), filtered.size()), filtered.data(), filtered.size());
+    known.push_back(std::move(filtered));
     if (best.empty() || idat.size() < best.size()) best.swap(idat);
   }
   return best;
@@ -800,19 +858,19 @@ Bytes EncodeFrame(const Bytes& pixels, const ColorMode& from, const Header& head
 // Writing
 // ---------------------------------------------------------------------------
 
-/* Writes an animation with new frames. The rest comes from a. keep_mode_metadata keeps the chunks
-   that depend on the color mode. */
-Bytes WriteAnimation(const Animation& a, const ColorMode& mode, const std::vector<Frame>& frames, const Bytes& still, bool keep_mode_metadata, bool strip) {
+/* Writes an animation with new images, in the order of GetImages(). The rest comes from a. */
+Bytes WriteAnimation(const Animation& a, const ColorMode& mode, const std::vector<Frame>& images, bool strip) {
   Header header(a.header);
   header.mode = mode;
   header.interlaced = false;
   /* A default image that is not part of the animation comes before the first fcTL.
      Otherwise it is frame 0 and comes after it. */
-  const Bytes image = MakeFile(header, still.empty() ? frames[0].idat : still);
+  const Bytes file = MakeFile(header, a.default_in_anim ? images[0].idat : images.back().idat);
+  const size_t numframes = images.size() - !a.default_in_anim;
 
   Metadata chunks;
   Bytes data;
-  Append32(&data, frames.size());
+  Append32(&data, numframes);
   Append32(&data, a.num_plays);
   chunks.lists[0].push_back(StoredChunk("acTL", data));
   for (int position = 0; position < 3 && !strip; position++) {
@@ -821,19 +879,19 @@ Bytes WriteAnimation(const Animation& a, const ColorMode& mode, const std::vecto
     const Metadata::List& from = a.metadata.lists[position];
     const Metadata::List& mode_from = a.mode_metadata.lists[position];
     list.insert(list.end(), from.begin(), from.end());
-    /* These come after PLTE. */
-    if (keep_mode_metadata) chunks.lists[std::max(position, 1)].insert(chunks.lists[std::max(position, 1)].end(), mode_from.begin(), mode_from.end());
+    /* These come after PLTE, and depend on the color mode. */
+    if (mode == a.header.mode) chunks.lists[std::max(position, 1)].insert(chunks.lists[std::max(position, 1)].end(), mode_from.begin(), mode_from.end());
   }
   Metadata::List frame_chunks;
   unsigned sequence = 0;
-  for (size_t k = 0; k < frames.size(); k++) {
-    const Frame& f = frames[k];
+  for (size_t k = 0; k < numframes; k++) {
+    const Frame& f = images[k];
     data.clear();
     for (unsigned value : {sequence++, f.w, f.h, f.x, f.y, f.delay_num << 16 | f.delay_den}) Append32(&data, value);
     data.push_back(f.dispose_op);
     data.push_back(f.blend_op);
     const StoredChunk control("fcTL", data);
-    if (!k && still.empty()) {
+    if (!k && a.default_in_anim) {
       chunks.lists[1].push_back(control);
       continue;
     }
@@ -844,7 +902,7 @@ Bytes WriteAnimation(const Animation& a, const ColorMode& mode, const std::vecto
     frame_chunks.push_back(StoredChunk("fdAT", data));
   }
   chunks.lists[2].insert(chunks.lists[2].begin(), frame_chunks.begin(), frame_chunks.end());
-  return chunks.AddTo(image);
+  return chunks.AddTo(file);
 }
 
 // ---------------------------------------------------------------------------
@@ -901,12 +959,7 @@ Bytes RewriteFrames(const Animation& a, const ECTOptions& options, unsigned thre
     if (idat.size() < f.idat.size() || a.header.interlaced) f.idat.swap(idat);
   });
   if (std::count(ok.begin(), ok.end(), 0)) return {};
-  Bytes still;
-  if (!a.default_in_anim) {
-    still.swap(images.back().idat);
-    images.pop_back();
-  }
-  return WriteAnimation(a, a.header.mode, images, still, true, options.strip);
+  return WriteAnimation(a, a.header.mode, images, options.strip);
 }
 
 // ---------------------------------------------------------------------------
@@ -927,22 +980,19 @@ Bytes RebuildFrames(const Animation& a, const ECTOptions& options, unsigned thre
     images.push_back({a.header.w, a.header.h, 0, 0, 0, 0, 0, 0, {}, still});
   }
 
-  const ColorMode mode = ChooseColorMode(images, pb, options, GetColorFamily(a.metadata, a.header.mode.type), threads);
-  const ThreadPlan plan(options, images.size(), threads);
-  RunJobs(images.size(), plan.images, [&](size_t k) {
-    Frame& f = images[k];
-    Header header = FrameHeader(a, f.w, f.h);
-    header.mode = mode;
-    header.interlaced = false;
-    f.idat = EncodeFrame(f.pixels, ColorMode(RGBA, pb * 2), header, plan, zero_hidden, {});
-    Bytes().swap(f.pixels);
-  });
-  Bytes still_idat;
-  if (!a.default_in_anim) {
-    still_idat.swap(images.back().idat);
-    images.pop_back();
+  Bytes result;
+  for (const ColorMode& mode : ChooseColorModes(images, pb, options, GetColorFamily(a.metadata, a.header.mode.type), threads)) {
+    const ThreadPlan plan(options, images.size(), threads);
+    RunJobs(images.size(), plan.images, [&](size_t k) {
+      Frame& f = images[k];
+      Header header = FrameHeader(a, f.w, f.h);
+      header.mode = mode;
+      header.interlaced = false;
+      f.idat = EncodeFrame(f.pixels, ColorMode(RGBA, pb * 2), header, plan, zero_hidden, {});
+    });
+    Bytes file = WriteAnimation(a, mode, images, options.strip);
+    if (result.empty() || file.size() < result.size()) result.swap(file);
   }
-  const Bytes result = WriteAnimation(a, mode, images, still_idat, mode == a.header.mode, options.strip);
 
   /* Decode the new animation and compare it with the original. The second comparison is for a
      viewer that does not clear the canvas between loops, which the specification leaves open.
