@@ -706,10 +706,10 @@ bool BuildAtlas(const std::vector<Frame>& images, unsigned pb, Bytes* atlas, uns
   return true;
 }
 
-/* Chooses color modes for the whole animation, by comparing them for an atlas of all images. The
-   result is the best of the simple ones and, if that is a different one, the best of those that rank
-   highest in a more thorough search. Which one is better for the frames only shows once they are
-   encoded. */
+/* Chooses color modes for the whole animation, by comparing them for an atlas of all images. To get
+   the smallest files, the result is the best of the simple ones and, if that is a different one, the
+   best of those that rank highest in a more thorough search. Which one is better for the frames only
+   shows once they are encoded. Otherwise, it is the best one for the atlas. */
 std::vector<ColorMode> ChooseColorModes(const std::vector<Frame>& images, unsigned pb, const ECTOptions& options, ColorFamily family, unsigned threads) {
   const unsigned level = options.Mode % 10000;
   const ColorMode raw(RGBA, pb * 2);
@@ -791,6 +791,7 @@ std::vector<ColorMode> ChooseColorModes(const std::vector<Frame>& images, unsign
     if (modes.size() < std::max(4u, options.palette_sort)) add(&modes, ranked.mode);
   }
   add(&modes, simple);
+  if (!IsExhaustive(options)) return {find_best(modes)};
   add(&result, find_best(modes));
   return result;
 }

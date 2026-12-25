@@ -38,7 +38,9 @@ enum FilterStrategy {
   FILTER_INCREMENTAL, FILTER_INCREMENTAL2, FILTER_INCREMENTAL3,
   /* The best one of these three. */
   FILTER_ALL_INCREMENTAL,
-  /* The best one of the entropy and the first two brute force strategies. */
+  /* The better one of FILTER_ENTROPY and FILTER_BRUTE_FORCE_ROWS. */
+  FILTER_FAST,
+  /* The best one of these two and FILTER_BRUTE_FORCE. */
   FILTER_DEFAULT,
   /* A genetic search for the best combination of types. */
   FILTER_GENETIC,

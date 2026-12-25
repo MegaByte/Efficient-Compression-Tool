@@ -113,6 +113,8 @@ class StillImage {
   void AddTrial(FilterStrategy strategy, const ColorMode& mode) { trials_.push_back({strategy, mode, {}, 0}); }
   void AddTrials(FilterStrategy strategy);
   void AddBestTrials(size_t max, size_t limit, bool orders);
+  void AddFilterTrials();
+  FilterStrategy GetUsualStrategy() const;
   Header GetHeader(const ColorMode& mode) const;
   Bytes Filter(const Bytes& pixels, FilterStrategy strategy, const ColorMode& mode, unsigned scorer, unsigned threads) const;
   size_t Estimate(const Trial& trial);
@@ -133,7 +135,7 @@ class StillImage {
   const Bytes& png_;
   ECTOptions options_;
   const unsigned threads_;
-  unsigned level_;
+  const unsigned level_;
 
   Header header_;
   unsigned depth_;     // of the decoded pixels
@@ -143,6 +145,7 @@ class StillImage {
   bool unusual_;       // whether the file has a color profile, or something that is often wrong
   Bytes population_;   // the filter types that the genetic search starts with
   bool frames_;        // whether there are frames of an animation
+  bool thorough_;      // whether to encode many trials, instead of the one with the best estimate
   bool hidden_;        // whether there are fully transparent pixels
   bool reduced_ = false;  // whether 8 bits per sample are enough, although the file has 16
   Metadata metadata_;
@@ -186,7 +189,12 @@ void StillImage::RankModes() {
   ModeSearch search;
   search.family = GetColorFamily(metadata_, header_.mode.type);
   if (frames_) search.fixed = &header_.mode;
-  search.orders = std::max(level_ < 2 ? 1u : level_ < 3 ? 8u : level_ < 5 ? 16u : 32u, options_.palette_sort);
+  if (thorough_) {
+    search.orders = std::max(level_ < 3 ? 8u : level_ < 5 ? 16u : 32u, options_.palette_sort);
+  } else {
+    search.orders = level_ < 2 ? 4 : level_ < 5 ? 16 : 32;
+    search.maxpixels = 100000;
+  }
   search.threads = threads_;
   ranked_ = RankColorModes(GetPixels(FILTER_SUB).data(), header_.w, header_.h, depth_, search);
 }
@@ -216,8 +224,28 @@ void StillImage::AddBestTrials(size_t max, size_t limit, bool orders) {
   }
   if (orders) best.insert(best.end(), others.begin(), others.end());
   if (best.size() > max) best.resize(max);
-  const FilterStrategy strategy = options_.Allfilterscheap ? FILTER_ALL_INCREMENTAL : level_ < 2 ? FILTER_ENTROPY : FILTER_DEFAULT;
-  for (const RankedMode* ranked : best) AddTrial(ranked->filtered ? strategy : FILTER_NONE, ranked->mode);
+  for (const RankedMode* ranked : best) AddTrial(ranked->filtered ? GetUsualStrategy() : FILTER_NONE, ranked->mode);
+}
+
+/* Adds trials for the color type of the first one. The ranking only uses simple filters, so it is
+   not always right about whether they help. */
+void StillImage::AddFilterTrials() {
+  const ColorMode mode = trials_[0].mode;
+  const bool filtered = trials_[0].strategy != FILTER_NONE;
+  /* With palettes, it is wrong more often. */
+  const size_t limit = ranked_[0].size + ranked_[0].size / 20 * (filtered && mode.type == PALETTE ? 10 : 1);
+  for (const RankedMode& ranked : ranked_) {
+    if (ranked.filtered == filtered || ranked.mode.type != mode.type) continue;
+    if (ranked.size <= limit) AddTrial(filtered ? FILTER_NONE : GetUsualStrategy(), ranked.mode);
+    break;
+  }
+  if (filtered && level_ > 3 && !options_.Allfilterscheap) AddTrial(FILTER_INCREMENTAL, mode);
+}
+
+/* The filter strategy for images that are better with filters. */
+FilterStrategy StillImage::GetUsualStrategy() const {
+  if (options_.Allfilterscheap) return FILTER_ALL_INCREMENTAL;
+  return level_ < 2 ? FILTER_ENTROPY : thorough_ ? FILTER_DEFAULT : FILTER_FAST;
 }
 
 Header StillImage::GetHeader(const ColorMode& mode) const {
@@ -281,11 +309,13 @@ size_t StillImage::Encode(const Trial& trial, const ECTOptions& options, unsigne
   return size;
 }
 
-/* Estimates the sizes for the most promising color modes, and only keeps the best trial. */
+/* Estimates the sizes for the most promising color modes and filters, and only keeps the best trials. */
 void StillImage::RunRace() {
   const size_t limit = ranked_[0].size + ranked_[0].size / 32;
   if (options_.Allfilters) AddBestTrials(8, limit, true);
-  else AddBestTrials(level_ < 2 ? 1 : level_ < 8 ? 3 : level_ < 9 ? 5 : 8, limit, level_ > 5);
+  else AddBestTrials(!thorough_ ? 1 : level_ < 8 ? 3 : level_ < 9 ? 5 : 8, limit, level_ > 5);
+  if (!IsExhaustive(options_)) AddFilterTrials();
+  if (!thorough_ && trials_.size() == 1) return;
   RunJobs(trials_.size(), threads_, [&](size_t i) {
     Trial& trial = trials_[i];
     trial.filtered = Filter(GetPixels(trial.strategy), trial.strategy, trial.mode, 0, 1);
@@ -296,7 +326,7 @@ void StillImage::RunRace() {
   std::vector<RankedMode> raced;
   for (const Trial& trial : trials_) raced.push_back({trial.mode, trial.strategy != FILTER_NONE, trial.size});
   ranked_.insert(ranked_.begin(), raced.begin(), raced.end());
-  trials_.resize(std::min<size_t>(trials_.size(), level_ < 6 ? 1 : 3));
+  trials_.resize(std::min<size_t>(trials_.size(), !thorough_ || level_ < 6 ? 1 : 3));
 }
 
 /* Returns the color mode that is closest to that of the file. cleared is whether hidden pixels are black. */
@@ -335,18 +365,25 @@ size_t StillImage::GetQuickSize(const Bytes& pixels, Trial* trial) const {
   return GetZlibSize(trial->filtered, {true, 8, 16, 32, 32, true, 15, 8, level_ > 1 || trial->strategy == FILTER_NONE});
 }
 
-/* Compares the best trial with the color mode that is closest to that of the file. The ranking is only
-   a rough estimate, so it can miss that the file is good already. */
+/* Encodes the best trial, or the color mode that is closest to that of the file. The ranking is only a
+   rough estimate, so it can miss that the file is good already. */
 void StillImage::RunFastTrials() {
   Bytes pixels(pixels_);
   const bool clear = Clean(FILTER_NONE);
   if (clear) ClearHiddenPixels(&pixels, depth_);
   const ColorMode mode = GetSimilarMode(pixels, clear);
-  Trial plain = {FILTER_NONE, mode, {}, 0}, filtered = {FILTER_SUM_SIGNED, mode, {}, 0};
-  const size_t plainsize = GetQuickSize(pixels, &plain);
-  Encode(GetQuickSize(pixels, &filtered) < plainsize ? filtered : plain, options_, threads_);
-  if (trials_[0].size <= best_.size()) Encode(trials_[0], options_, threads_);
+  std::vector<Trial> trials = {{FILTER_NONE, mode, {}, 0}, {FILTER_SUM_SIGNED, mode, {}, 0}};
+  AddBestTrials(1, SIZE_MAX, false);
+  if (trials_[0].strategy != FILTER_NONE || !(trials_[0].mode == mode)) trials.push_back(trials_[0]);
   trials_.clear();
+  RunJobs(trials.size(), threads_, [&](size_t i) {
+    Trial& trial = trials[i];
+    trial.size = GetQuickSize(i < 2 ? pixels : GetPixels(trial.strategy), &trial) + MakeFile(GetHeader(trial.mode), {}).size();
+  });
+  size_t best = trials[1].size < trials[0].size;
+  /* Small differences can be wrong. */
+  if (trials.size() > 2 && trials[2].size + trials[2].size / 200 < trials[best].size) best = 2;
+  Encode(trials[best], options_, threads_);
 }
 
 /* Adds trials for the best palettes of the ranking. Stops when the estimates for several in a row are
@@ -375,13 +412,16 @@ void StillImage::AddSortedTrials() {
 /* Encodes the trials with the smallest estimates, unless there was something better before. */
 void StillImage::RunTrials() {
   unsigned workers = std::min<size_t>(threads_, trials_.size());
+  const bool compare = trials_.size() > 1 || !best_.empty();
   RunJobs(trials_.size(), workers, [&](size_t i) {
     Trial& trial = trials_[i];
     if (trial.filtered.empty()) trial.filtered = Filter(GetPixels(trial.strategy), trial.strategy, trial.mode, 0, threads_ / workers);
-    trial.size = Estimate(trial);
+    if (compare) trial.size = Estimate(trial);
   });
-  const size_t limit = estimate_ + estimate_ * (level_ < 4 ? 0 : level_ < 6 ? 2 : level_ < 8 ? 5 : 10) / 1000;
-  trials_.erase(std::remove_if(trials_.begin(), trials_.end(), [&](const Trial& trial) {return trial.size > limit;}), trials_.end());
+  if (compare) {
+    const size_t limit = estimate_ + estimate_ * (level_ < 4 ? 0 : level_ < 6 ? 2 : level_ < 8 ? 5 : 10) / 1000;
+    trials_.erase(std::remove_if(trials_.begin(), trials_.end(), [&](const Trial& trial) {return trial.size > limit;}), trials_.end());
+  }
   workers = std::min<size_t>(threads_, trials_.size());
   ECTOptions options(options_);
   if (workers > 1) options.DeflateMultithreading = 0;
@@ -392,8 +432,7 @@ void StillImage::RunTrials() {
 /* Encodes the image with a filter strategy, and with the color mode that simple rules choose. Then
    tries what is sometimes better: other orders of the palette, 8 bits per pixel, and no palette.
    The estimates for the ranking are not always right, so this makes sure that such a result is
-   found. It never skips anything because of an estimate, so that no version of ECT makes a file larger than
-   an earlier one.
+   found. It never skips anything because of an estimate, see IsExhaustive().
    Appends the color modes to modes. */
 StillImage::Usual StillImage::RunUsualModes(FilterStrategy strategy, unsigned scorer, const ECTOptions& options, unsigned threads, std::vector<ColorMode>* modes) {
   const size_t w = header_.w, h = header_.h, numpixels = w * h;
@@ -601,12 +640,9 @@ bool StillImage::Optimize(Bytes* result) {
   frames_ = HasChunk(png_, "acTL") || HasChunk(png_, "fcTL") || HasChunk(png_, "fdAT");
   if (header_.mode.type == PALETTE) lastindex_ = GetLastIndex(stored, header_);
   unusual_ = HasChunk(png_, "iCCP") || (header_.mode.type == PALETTE && lastindex_ >= header_.mode.NumColors());
-  /* These files are rare. As level 1 made them as small as level 2 before, it still does. */
-  if (level_ < 2 && unusual_) {
-    options_.Mode += 2 - level_;
-    level_ = 2;
-  }
   for (const char* chunk : {"bKGD", "hIST", "sBIT"}) unusual_ |= HasChunk(png_, chunk);
+  /* It does not take long for small images either. */
+  thorough_ = IsExhaustive(options_) || (level_ > 1 && (size_t)header_.w * header_.h <= 16384);
   depth_ = header_.mode.depth == 16 ? 16 : 8;
   const ColorMode raw(RGBA, depth_);
   pixels_.resize(header_.h * raw.RowBytes(header_.w));
@@ -618,6 +654,9 @@ bool StillImage::Optimize(Bytes* result) {
   if (options_.Reuse) {
     AddTrial(FILTER_GIVEN, header_.mode);
     RunTrials();
+  } else if (level_ < 2) {
+    RankModes();
+    RunFastTrials();
   } else {
     RankModes();
     RunRace();
@@ -625,12 +664,8 @@ bool StillImage::Optimize(Bytes* result) {
     if (options_.Allfilters) {
       for (FilterStrategy strategy : GetAllStrategies(options_, level_ < 8 ? FILTER_EXACT : FILTER_EXACT_ROWS)) AddTrials(strategy);
     }
-    if (level_ < 2) {
-      RunFastTrials();
-    } else {
-      RunUsualTrials();
-      RunTrials();
-    }
+    if (thorough_) RunUsualTrials();
+    RunTrials();
     if (options_.Allfiltersbrute || options_.Genetic) RunGeneticTrials();
   }
 

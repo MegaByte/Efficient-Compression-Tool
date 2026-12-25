@@ -15,6 +15,10 @@
 
 namespace png {
 
+/* Whether the options ask for the smallest files, no matter how long it takes. Then no file may become
+   larger than with earlier versions of ECT, so everything that they tried is tried as well. */
+bool IsExhaustive(const ECTOptions& options);
+
 /* The filter strategies for --allfilters. exact is FILTER_EXACT or FILTER_EXACT_ROWS. */
 std::vector<FilterStrategy> GetAllStrategies(const ECTOptions& options, FilterStrategy exact);
 

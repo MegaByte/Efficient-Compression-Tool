@@ -8,6 +8,8 @@
 #ifndef ECT_PNG_MODESEARCH_H_
 #define ECT_PNG_MODESEARCH_H_
 
+#include <cstddef>
+#include <cstdint>
 #include <vector>
 
 #include "color.h"
@@ -23,6 +25,8 @@ struct ModeSearch {
   const ColorMode* fixed = 0;
   /* The number of palette orders to compare. */
   unsigned orders = 8;
+  /* For images with more pixels, only some of the rows are compressed to compare the modes. */
+  size_t maxpixels = SIZE_MAX;
   unsigned threads = 1;
 };
 

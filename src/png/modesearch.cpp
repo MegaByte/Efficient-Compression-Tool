@@ -35,7 +35,15 @@ size_t Overhead(const ColorMode& mode) {
 class Ranking {
  public:
   Ranking(const unsigned char* pixels, unsigned w, unsigned h, unsigned depth, const ModeSearch& search)
-      : pixels_(pixels), w_(w), h_(h), raw_(RGBA, depth), search_(search) {}
+      : pixels_(pixels), w_(w), h_(h), raw_(RGBA, depth), search_(search) {
+    const size_t rows = std::max<size_t>(search.maxpixels / w_ / kMaxBands, 8);
+    if (w_ * h_ > search.maxpixels && rows * kMaxBands < h_) {
+      bands_ = kMaxBands;
+      bandrows_ = rows;
+    } else {
+      bandrows_ = h_;
+    }
+  }
 
   std::vector<RankedMode> Run();
 
@@ -45,12 +53,18 @@ class Ranking {
   }
   void AddPalettes(const ColorStats& stats, bool gray);
   void Measure();
+  /* The first row of a band. The first band is at the top of the image and the last one at the bottom. */
+  size_t GetStart(size_t band) const { return bands_ > 1 ? (h_ - bandrows_) * band / (bands_ - 1) : 0; }
   Bytes GetRows(const Candidate& c) const;
+
+  static const size_t kMaxBands = 8;
 
   const unsigned char* pixels_;
   const size_t w_, h_;
   const ColorMode raw_;
   const ModeSearch& search_;
+  size_t bands_ = 1;  // the parts of the image that are compressed
+  size_t bandrows_;   // the number of rows of each
   Bytes indexes_;  // for the palette before it is sorted
   std::vector<Candidate> candidates_;
   size_t measured_ = 0;  // how many of the candidates have been measured
@@ -59,17 +73,19 @@ class Ranking {
 /* Returns the rows of the image in this color mode. */
 Bytes Ranking::GetRows(const Candidate& c) const {
   const size_t rowbytes = c.mode.RowBytes(w_);
-  Bytes rows(rowbytes * h_);
+  Bytes rows(rowbytes * bandrows_ * bands_);
   if (c.order.empty()) {
-    Convert(pixels_, raw_, rows.data(), c.mode, w_, h_);
+    for (size_t i = 0; i < bands_; i++) {
+      Convert(pixels_ + GetStart(i) * raw_.RowBytes(w_), raw_, &rows[i * bandrows_ * rowbytes], c.mode, w_, bandrows_);
+    }
     return rows;
   }
   /* Faster than looking up the colors again. */
   unsigned char position[256] = {0};
   for (size_t i = 0; i < c.order.size(); i++) position[c.order[i]] = (unsigned char)i;
   const unsigned depth = c.mode.depth;
-  for (size_t y = 0; y < h_; y++) {
-    const unsigned char* in = &indexes_[y * w_];
+  for (size_t y = 0; y < bandrows_ * bands_; y++) {
+    const unsigned char* in = &indexes_[(GetStart(y / bandrows_) + y % bandrows_) * w_];
     unsigned char* out = &rows[y * rowbytes];
     for (size_t x = 0; x < w_; x++) out[x * depth / 8] |= position[in[x]] << (8 - depth - x * depth % 8);
   }
@@ -80,10 +96,11 @@ void Ranking::Measure() {
   RunJobs(candidates_.size() - measured_, search_.threads, [&](size_t k) {
     Candidate& c = candidates_[measured_ + k];
     const Bytes rows = GetRows(c);
+    const size_t h = bandrows_ * bands_;
     ImageScorer scorer;
     for (int i = 0; i < 2; i++) {
       if (!c.measure[i]) continue;
-      c.sizes[i] = Overhead(c.mode) + scorer.Score(rows.data(), c.mode.RowBytes(w_), h_, c.mode.PixelBytes(), i ? FILTER_SUM : FILTER_NONE);
+      c.sizes[i] = Overhead(c.mode) + scorer.Score(rows.data(), c.mode.RowBytes(w_), h, c.mode.PixelBytes(), i ? FILTER_SUM : FILTER_NONE) * h_ / h;
     }
   });
   measured_ = candidates_.size();

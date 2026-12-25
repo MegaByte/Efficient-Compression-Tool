@@ -670,6 +670,9 @@ void FilterImage(const ImageRows& image, const FilterSettings& settings, unsigne
       UseBest(image, settings, {FILTER_INCREMENTAL, FILTER_INCREMENTAL2, FILTER_INCREMENTAL3},
               GetImageSettings(0, image.h * (image.linebytes + 1)), out);
       break;
+    case FILTER_FAST:
+      UseBest(image, settings, {FILTER_BRUTE_FORCE_ROWS, FILTER_ENTROPY}, {false, 0, 258, 258, 32}, out);
+      break;
     case FILTER_DEFAULT:
       UseBest(image, settings, {FILTER_BRUTE_FORCE, FILTER_BRUTE_FORCE_ROWS, FILTER_ENTROPY}, {false, 0, 258, 258, 32}, out);
       break;

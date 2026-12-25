@@ -83,6 +83,10 @@ Bytes DeflateFast(const unsigned char* in, size_t size, bool short_matches) {
 
 }  // namespace
 
+bool IsExhaustive(const ECTOptions& options) {
+  return options.Mode % 10000 >= 9 || options.Allfilters || options.Allfiltersbrute || options.Genetic || options.Extreme > 1 || options.palette_sort;
+}
+
 std::vector<FilterStrategy> GetAllStrategies(const ECTOptions& options, FilterStrategy exact) {
   std::vector<FilterStrategy> all = {
     FILTER_NONE, exact, FILTER_BRUTE_FORCE, FILTER_BRUTE_FORCE_ROWS, FILTER_SUB, FILTER_UP, FILTER_AVERAGE, FILTER_PAETH,
