@@ -61,6 +61,15 @@ struct Tables {
 };
 const Tables tables;
 
+/* A code needs at least 1 bit for each symbol, but the entropy is smaller than that if one symbol
+   makes up most of a block, down to 0 if it is the only one. This is the difference for n symbols
+   with these counts. */
+uint32_t SizeAboveEntropy(const uint16_t* counts, size_t kinds, uint32_t n) {
+  uint32_t most = 0;
+  for (size_t i = 0; i < kinds; i++) most = std::max<uint32_t>(most, counts[i]);
+  return most * 2 <= n ? 0 : n * 256 + tables.total[most] + tables.total[n - most] - tables.total[n];
+}
+
 inline uint32_t Hash(const unsigned char* bytes) {
   return HashBytes(ECTLoadU32(bytes) & 0xffffff) & ((1 << HASH_BITS) - 1);
 }
@@ -105,7 +114,8 @@ inline void DeflateSize::AddMatch(unsigned length, unsigned distance) {
 void DeflateSize::FinishBlock() {
   State& s = state_;
   /* The symbol for the end of the block is not counted. */
-  const uint32_t size = kHeaderSize * 256 + tables.total[s.symbols] + tables.total[s.matches] + s.blocksize;
+  const uint32_t size = kHeaderSize * 256 + tables.total[s.symbols] + tables.total[s.matches] + s.blocksize +
+                        SizeAboveEntropy(s.litlens, kNumLitLens, s.symbols) + SizeAboveEntropy(s.dists, kNumDists, s.matches);
   /* A stored block has 4 more bytes than the data. */
   s.size += std::min<uint64_t>(size, (s.position - s.blockstart + 4) * (uint64_t)2048);
   s.blockstart = s.position;

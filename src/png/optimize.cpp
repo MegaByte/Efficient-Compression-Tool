@@ -58,6 +58,7 @@ class StillImage {
   void RunAll(const ECTOptions& options, bool again);
   void RunRace();
   void RunTrials();
+  void RunSortedTrials();
   void AddGeneticTrials();
   bool Verify(const Bytes& result) const;
 
@@ -199,6 +200,20 @@ void StillImage::RunTrials() {
   }
 }
 
+/* Like RunTrials(), but stops when several trials in a row are not better, as the most promising
+   ones come first. */
+void StillImage::RunSortedTrials() {
+  const size_t kStep = 16;
+  std::vector<Trial> all;
+  all.swap(trials_);
+  for (size_t i = 0; i < all.size(); i += kStep) {
+    const size_t before = best_.size();
+    trials_.assign(all.begin() + i, all.begin() + std::min(i + kStep, all.size()));
+    RunTrials();
+    if (before && best_.size() == before) return;
+  }
+}
+
 /* Adds a genetic search that starts with the filter types of the results so far, and random
    ones. */
 void StillImage::AddGeneticTrials() {
@@ -256,20 +271,26 @@ bool StillImage::Optimize(Bytes* result) {
 
   if (options_.Reuse) {
     AddTrials(FILTER_GIVEN);
+    RunTrials();
   } else {
     RankModes();
-    if (options_.palette_sort && !options_.Allfilters) AddBestTrials(options_.palette_sort, SIZE_MAX, true);
-    else if (!options_.palette_sort) RunRace();
     if (options_.Allfilters) {
+      if (!options_.palette_sort) RunRace();
       trials_.clear();
       AddTrials(FILTER_GIVEN);
       for (FilterStrategy strategy : GetAllStrategies(options_)) AddTrials(strategy);
+      RunTrials();
+      if (options_.Allfiltersbrute || options_.Genetic) {
+        AddGeneticTrials();
+        RunTrials();
+      }
+    } else if (options_.palette_sort) {
+      AddBestTrials(options_.palette_sort, SIZE_MAX, true);
+      RunSortedTrials();
+    } else {
+      RunRace();
+      RunTrials();
     }
-  }
-  RunTrials();
-  if (!options_.Reuse && (options_.Allfiltersbrute || options_.Genetic)) {
-    AddGeneticTrials();
-    RunTrials();
   }
 
   /* The image data of the original is smaller if a stronger encoder made the file. */

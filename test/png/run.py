@@ -7,7 +7,8 @@ The encoder and decoder here use only the standard library, so they share no
 code with ECT. Each option set runs over every color type, bit depth and
 interlacing the format allows, and over images that take special paths. A run
 fails if ECT exits non-zero, writes a file that does not decode, changes a visible
-pixel, or, with --strict, changes the RGB of a fully transparent one.
+pixel, or, with --strict, changes the RGB of a fully transparent one, and if it does
+not find the best way to store an image with only one color.
 """
 import concurrent.futures, os, random, struct, subprocess, sys, tempfile, zlib
 
@@ -94,6 +95,8 @@ def special():
                           chunk(b"iCCP", b"test\0\0" + zlib.compress(profile)))
     # Smaller when stored the other way up
     yield "turned", write(2, 8, 0, w, h, {(x, y): [(x * x * 7 + c * 50) & 255 for c in range(3)] for x, y in grid})
+    # Smaller with 1 bit per pixel, although the matches are the same with 8
+    yield "one-color", write(2, 8, 0, 512, 512, dict.fromkeys(((x, y) for y in range(512) for x in range(512)), (200, 30, 60)))
     # With an orientation, in both byte orders
     for name, order, turned in ("tagged-6", "<", 6), ("tagged-7", ">", 7), ("tagged-8", ">", 8):
         exif = struct.pack(order + "2sHIHHHIHHI", b"II" if order == "<" else b"MM", 42, 8, 1, 0x112, 3, 1, turned, 0, 0)
@@ -230,6 +233,8 @@ def check(name, original, pixels, data, opts):
         gray = [png[25] in (0, 4) for png in (original, data)]  # the color type
         if b"iCCP" not in data or gray[0] != gray[1]:
             return "color profile lost"
+    if name.startswith("one-color") and "--reuse" not in opts and len(data) > 150:
+        return "is too large with %d bytes" % len(data)
     return None
 
 
