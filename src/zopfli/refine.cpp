@@ -268,7 +268,7 @@ struct RefinedBlock {
   LZ77Store tokens;
   SymbolCounts counts;
   size_t size;  /* An estimate. */
-  bool changed;
+  bool changed = false;
 };
 
 class Refiner {

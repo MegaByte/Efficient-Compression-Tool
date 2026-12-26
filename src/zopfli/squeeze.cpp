@@ -22,6 +22,7 @@ Author: jyrki.alakuijala@gmail.com (Jyrki Alakuijala)
 #include "squeeze.h"
 
 #include <float.h>
+#include <limits.h>
 #include <math.h>
 
 #include <algorithm>

@@ -29,7 +29,7 @@ namespace {
 
 struct LengthCodeTable {
   LengthCode codes[ZOPFLI_MAX_MATCH + 1];
-  constexpr LengthCodeTable() : codes() {
+  constexpr LengthCodeTable() : codes{} {
     unsigned length = ZOPFLI_MIN_MATCH;
     for (unsigned symbol = 257; symbol < 285; symbol++) {
       const unsigned extrabits = symbol < 265 ? 0 : (symbol - 261) / 4;

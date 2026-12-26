@@ -36,7 +36,7 @@ struct Block {
 
   /* The rest is set by RefineBlocks. */
   size_t size;  /* In bits. */
-  bool fixed;  /* Uses the fixed code. */
+  bool fixed = false;  /* Uses the fixed code. */
   CodeLengths lengths;
   TreeEncoding tree;
 };
