@@ -70,8 +70,9 @@ struct TreeEncoding {
   size_t size;  /* In bits. */
 };
 
-/* Finds the smallest encoding that it can. applecompat is that of ZopfliOptions. */
-void GetBestTreeEncoding(const CodeLengths& lengths, bool applecompat, TreeEncoding* best);
+/* Finds the smallest encoding that it can, or with fast, one that is almost as small. applecompat is that of
+ZopfliOptions. */
+void GetBestTreeEncoding(const CodeLengths& lengths, bool applecompat, bool fast, TreeEncoding* best);
 
 /* The order of the lengths of the code length code. */
 extern const unsigned char kCodeLengthOrder[19];

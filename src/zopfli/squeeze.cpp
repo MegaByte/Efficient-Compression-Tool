@@ -211,8 +211,8 @@ double GetPrice(const SymbolCounts& counts, const SymbolStats& stats) {
 class Parser {
  public:
   /* With storematches, the first run stores the matches for the next ones. */
-  Parser(const unsigned char* in, size_t start, size_t end, bool storematches, ParserState* state, bool last)
-      : in_(in), start_(start), end_(end), storematches_(storematches), keepfinder_(state && !last), state_(state),
+  Parser(const ZopfliOptions& options, const unsigned char* in, size_t start, size_t end, bool storematches, ParserState* state)
+      : in_(in), start_(start), end_(end), storematches_(storematches), fast_(options.fast > 3), state_(state),
         costs_(end - start + 1), steps_(end - start + 1), matches_(storematches ? end - start + MAX_VALUES : MAX_VALUES) {}
 
   /* Finds the cheapest tokens for these lengths of the symbols. */
@@ -231,12 +231,15 @@ class Parser {
  private:
   /* The most values that a position can have in matches_. */
   enum { MAX_VALUES = (ZOPFLI_MAX_MATCH - ZOPFLI_MIN_MATCH + 1) * 2 + 1 };
+  /* The longest match for RelaxShort(). */
+  enum { SHORT_MATCH = 12 };
 
   static unsigned MatchStep(unsigned length, unsigned dist) { return length | dist << 9; }
   static unsigned LiteralStep(unsigned char literal) { return 1 | (unsigned)literal << 24; }
 
-  std::unique_ptr<MatchFinder> StartMatchFinder() const;
+  MatchFinder* StartMatchFinder();
   void FindSteps();
+  void RelaxShort(const uint16_t* matches, int numvalues, float* costs, unsigned* steps) const;
   void FindStepsWithAllMatches(const CodeLengths& code);
   LZ77Store FollowSteps();
 
@@ -244,8 +247,9 @@ class Parser {
   const size_t start_;
   const size_t end_;
   const bool storematches_;
-  const bool keepfinder_;
+  const bool fast_;
   ParserState* const state_;
+  std::unique_ptr<MatchFinder> finder_;  /* Without a state. */
   bool stored_ = false;
 
   /* For each position in the block, the lowest price to get there, and the last step on the
@@ -260,18 +264,35 @@ class Parser {
 };
 
 /* Returns a match finder for the start of the block. */
-std::unique_ptr<MatchFinder> Parser::StartMatchFinder() const {
-  std::unique_ptr<MatchFinder> finder;
-  size_t before = ZOPFLI_MAX_MATCH;
-  if (state_ && state_->finder && state_->finder->position() + before == &in_[start_]) {
-    finder.swap(state_->finder);
-    finder->set_end(&in_[end_]);
-  } else {
-    before = std::min<size_t>(start_, ZOPFLI_WINDOW_SIZE);
-    finder.reset(new MatchFinder(&in_[start_ - before], &in_[end_]));
+MatchFinder* Parser::StartMatchFinder() {
+  std::unique_ptr<MatchFinder>& finder = state_ ? state_->finder : finder_;
+  if (!finder || finder->position() != &in_[start_]) {
+    if (fast_) finder.reset(new ChainMatchFinder(in_, &in_[start_]));
+    else finder.reset(new TreeMatchFinder(in_, &in_[start_], state_ ? state_->end : &in_[end_]));
   }
-  finder->Skip(before);
-  return finder;
+  return finder.get();
+}
+
+/* Uses the matches at a position, for which costs and steps are, if none of them is long. This does not
+have any branches that are hard to predict. */
+inline void Parser::RelaxShort(const uint16_t* matches, int numvalues, float* costs, unsigned* steps) const {
+  const float* const prices = prices_.dists.data();
+  const uint16_t* match = matches + numvalues - 2;
+  const float cost = costs[0];
+  float distprice = FLT_MAX;
+  unsigned dist = 0;
+  for (unsigned length = match[0]; length >= ZOPFLI_MIN_MATCH; length--) {
+    const float price = prices[match[1]];
+    dist = price < distprice ? match[1] : dist;
+    distprice = price < distprice ? price : distprice;
+    const float old = costs[length];
+    const unsigned oldstep = steps[length];
+    const float x = cost + distprice + prices_.lengths[length];
+    costs[length] = x < old ? x : old;
+    steps[length] = x < old ? MatchStep(length, dist) : oldstep;
+    const uint16_t* const shorter = match - 2 * (match != matches);
+    match = shorter[0] >= length - 1 ? shorter : match;
+  }
 }
 
 /* Finds the cheapest way to the end of the block with the current prices. */
@@ -282,17 +303,9 @@ void Parser::FindSteps() {
   unsigned* const steps = steps_.data();
   const float* const lengthprices = prices_.lengths;
   const bool find = !stored_;
+  MatchFinder* const finder = find ? StartMatchFinder() : 0;
   size_t matchpos = 0;
-  std::unique_ptr<MatchFinder> finder;
-
-  /* What is known about the matches of the next position. */
-  enum {
-    NOTHING,
-    RUN,  /* It has a match with distance 1. */
-    MAX_MATCH,  /* It has a match of the maximum length with the distance maxdist. */
-    LONG_RUN  /* The previous one had a match of the maximum length with distance 1. */
-  } next = NOTHING;
-  unsigned maxdist = 0;
+  bool longrun = false;  /* The previous position had a match of the maximum length with distance 1. */
 
   /* The cost of a position, and for each of its matches the length and the lowest price of a
   distance for that length. */
@@ -305,7 +318,6 @@ void Parser::FindSteps() {
   Position* previous = &positions[0];
   Position* current = &positions[1];
 
-  if (find) finder = StartMatchFinder();
   costs[0] = 0;
   std::fill(costs_.begin() + 1, costs_.end(), FLT_MAX);
 
@@ -319,7 +331,7 @@ void Parser::FindSteps() {
       previous->nummatches = 0;
     }
 
-    if (next == LONG_RUN) {
+    if (longrun) {
       /* If more than ZOPFLI_MAX_MATCH equal bytes follow, only use the longest matches. */
       const unsigned char* runend = GetMatch(&in[i], &in[i - 1], &in[end]);
       if (runend >= &in[i] + ZOPFLI_MAX_MATCH) {
@@ -329,45 +341,26 @@ void Parser::FindSteps() {
           costs[j + ZOPFLI_MAX_MATCH] = costs[j] + price;
           steps[j + ZOPFLI_MAX_MATCH] = MatchStep(ZOPFLI_MAX_MATCH, 1);
         }
-
-        if (!find) {
-          /* Nothing is stored for these positions. */
-        } else if (keepfinder_ && i + ZOPFLI_MAX_MATCH < end && i + count + ZOPFLI_MAX_MATCH >= end) {
-          const size_t before = end - ZOPFLI_MAX_MATCH - i;
-          finder->SkipInRun(before);
-          state_->finder.reset(new MatchFinder(*finder));
-          finder->SkipInRun(count - before);
-        } else {
-          finder->SkipInRun(count);
-        }
+        /* Nothing is stored for these positions. */
+        if (find) finder->Skip(count);
         i += count;
         previous->nummatches = 0;
       }
-      next = i + ZOPFLI_MAX_MATCH < end ? RUN : NOTHING;
     }
 
     if (matches_.size() < matchpos + MAX_VALUES && find) matches_.resize(matches_.size() * 2);
     uint16_t* const matches = &matches_[matchpos + 1];
-    int numvalues;
-    if (!find) numvalues = matches_[matchpos];
-    else if (next == RUN) numvalues = finder->GetMatchesInRun(matches);
-    else if (next == MAX_MATCH) numvalues = finder->GetMatchesUpTo(maxdist, matches);
-    else numvalues = finder->GetMatches(matches);
-    next = NOTHING;
+    int numvalues = find ? finder->GetMatches(&in[end], matches) : matches_[matchpos];
+    longrun = false;
 
-    if (numvalues) {
-      if (find) {
-        const unsigned length = matches[numvalues - 2];
-        const unsigned dist = matches[numvalues - 1];
-        if (length == ZOPFLI_MAX_MATCH && i + length < end && in[i + length] == in[i + length - dist]) {
-          next = MAX_MATCH;
-          maxdist = dist;
-        } else if (matches[1] == 1 && matches[0] > 3 && i + ZOPFLI_MAX_MATCH < end) {
-          next = RUN;
-        }
-        numvalues = RemoveUselessMatches(matches, numvalues);
-      }
-      if (matches[0] == ZOPFLI_MAX_MATCH && matches[1] == 1) next = LONG_RUN;
+    if (find) numvalues = RemoveUselessMatches(matches, numvalues);
+    if (!numvalues) {
+      previous->nummatches = 0;
+    } else if (matches[numvalues - 2] <= SHORT_MATCH) {
+      RelaxShort(matches, numvalues, costs + j, steps + j);
+      previous->nummatches = 0;
+    } else {
+      longrun = matches[0] == ZOPFLI_MAX_MATCH && matches[1] == 1;
 
       /* A match can also be used for a shorter length, and a longer match can have a
       cheaper distance. */
@@ -406,8 +399,6 @@ void Parser::FindSteps() {
       current->nummatches = nummatches;
       current->cost = costs[j];
       std::swap(current, previous);
-    } else {
-      previous->nummatches = 0;
     }
     if (find && storematches_) matches_[matchpos] = numvalues;
     if (storematches_) matchpos += numvalues + 1;
@@ -416,10 +407,6 @@ void Parser::FindSteps() {
     if (cost < costs[j + 1]) {
       costs[j + 1] = cost;
       steps[j + 1] = LiteralStep(in[i]);
-    }
-
-    if (find && keepfinder_ && i + ZOPFLI_MAX_MATCH + 1 == end) {
-      state_->finder.reset(new MatchFinder(*finder));
     }
   }
 
@@ -610,10 +597,21 @@ void CalculateStatistics(SymbolStats* stats) {
 }
 
 LZ77Store OptimalParse(const ZopfliOptions& options, const unsigned char* in, size_t start, size_t end,
-                       const SymbolStats& initialstats, ParserState* state, bool last) {
+                       const SymbolStats& initialstats, ParserState* state) {
   const int numiterations = options.numiterations;
   SymbolStats stats = initialstats;
-  Parser parser(in, start, end, numiterations > 1, state, last);
+  /* The fixed code can be better for few symbols. */
+  const bool storematches = numiterations > 1 || end - start < (size_t)options.trystatic * ZOPFLI_MAX_MATCH;
+  Parser parser(options, in, start, end, storematches, state);
+  const auto finish = [&](LZ77Store&& store) {
+    if (store.size() < options.trystatic) {
+      CodeLengths code;
+      GetFixedCodeLengths(&code);
+      LZ77Store fixed = parser.Run(code.litlens, code.dists);
+      if (GetFixedBlockSize(fixed.data(), fixed.size()) <= GetDynamicBlockSize(store.data(), store.size(), options.searchext)) return fixed;
+    }
+    return std::move(store);
+  };
 
   if (numiterations == 1) {
     if (options.isPNG) AdjustPNGStatistics(&stats, end - start, .35f);
@@ -628,7 +626,7 @@ LZ77Store OptimalParse(const ZopfliOptions& options, const unsigned char* in, si
       CalculateStatistics(&state->stats);
       state->hasstats = true;
     }
-    return store;
+    return finish(std::move(store));
   }
 
   if (options.reuse_costmodel && state && state->hasstats) stats = state->stats;
@@ -690,11 +688,11 @@ LZ77Store OptimalParse(const ZopfliOptions& options, const unsigned char* in, si
     state->stats = kept ? keptstats : beststats;
     state->hasstats = true;
   }
-  return std::move(best.store);
+  return finish(std::move(best.store));
 }
 
-LZ77Store OptimalParseFixed(const unsigned char* in, size_t start, size_t end, ParserState* state, bool last) {
+LZ77Store OptimalParseFixed(const ZopfliOptions& options, const unsigned char* in, size_t start, size_t end, ParserState* state) {
   CodeLengths code;
   GetFixedCodeLengths(&code);
-  return Parser(in, start, end, false, state, last).Run(code.litlens, code.dists);
+  return Parser(options, in, start, end, false, state).Run(code.litlens, code.dists);
 }

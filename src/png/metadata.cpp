@@ -13,6 +13,7 @@
 #include "../libdeflate/libdeflate.h"
 #include "../main.h"
 #include "../zopfli/deflate.h"
+#include "encode.h"
 
 namespace png {
 
@@ -134,6 +135,7 @@ bool InflateAll(const unsigned char* data, size_t size, Bytes* out) {
 Bytes Compress(const unsigned char* data, size_t size, const ECTOptions& options) {
   ZopfliOptions zopfli;
   ZopfliInitOptions(&zopfli, options.Mode, 0, 0, options.Iterations, options.Stagnations, options.Ultra);
+  if (IsExhaustive(options)) zopfli.fast = 0;
   const Bytes out = MakeZlib(ZopfliDeflate(zopfli, data, size), data, size);
   Bytes check;
   if (Inflate(out.data(), out.size(), &check, size) || !std::equal(check.begin(), check.end(), data)) return {};

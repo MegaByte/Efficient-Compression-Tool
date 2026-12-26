@@ -32,7 +32,9 @@ struct ZopfliOptions {
 
   /* Leaves out what takes long for a small gain. With 1, these are the last improvements of the
   finished blocks. With 2, also most of those before, and for PNG a second iteration if the
-  statistics for the first one were good. */
+  statistics for the first one were good. With 3, the search for the best place to split a block
+  estimates the size of the codes instead of making them, and the search for the encoding of the code
+  lengths is shorter. With 4, only a few strings are compared to find the matches. */
   unsigned fast;
 
   /* Blocks up to this many bytes only use the fixed code. */

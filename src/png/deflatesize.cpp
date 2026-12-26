@@ -11,6 +11,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstring>
+#include <mutex>
 
 #include "../unaligned.h"
 #include "../zopfli/lz77.h"
@@ -220,21 +221,75 @@ inline uint32_t Hash(const unsigned char* bytes) { return HashBytes(ECTLoadU32(b
 
 }  // namespace
 
+struct MatchTables {
+  MatchTables(size_t heads, size_t size) : head(heads), previous(new uint32_t[size]), size(size) {}
+
+  /* The last position with each hash. */
+  std::vector<uint32_t> head;
+  /* The position before each one with the same hash. Not initialized, as each entry is written before it
+     is read. */
+  std::unique_ptr<uint32_t[]> previous;
+  size_t size;
+  uint32_t next = 1;  // larger than all positions so far
+};
+
+namespace {
+
+/* Tables that are not used at the moment. To allocate and clear them takes longer than the search in
+   short data. */
+struct UnusedTables {
+  std::mutex mutex;
+  std::vector<std::unique_ptr<MatchTables> > list;
+};
+
+UnusedTables& GetUnusedTables() {
+  static UnusedTables unused;
+  return unused;
+}
+
+std::unique_ptr<MatchTables> GetMatchTables(size_t heads, size_t size) {
+  UnusedTables& unused = GetUnusedTables();
+  {
+    std::lock_guard<std::mutex> lock(unused.mutex);
+    for (std::unique_ptr<MatchTables>& tables : unused.list) {
+      if (tables->head.size() != heads || tables->size != size) continue;
+      tables.swap(unused.list.back());
+      std::unique_ptr<MatchTables> result = std::move(unused.list.back());
+      unused.list.pop_back();
+      return result;
+    }
+  }
+  return std::unique_ptr<MatchTables>(new MatchTables(heads, size));
+}
+
+}  // namespace
+
 DeflateSize::DeflateSize(const Settings& settings, size_t maxpart)
     : settings_(settings), window_(1u << settings.window_bits), maxdistance_(window_ - MIN_LOOKAHEAD),
-      blocksymbols_((64u << settings.memory) - 1), hashmask_((128u << settings.memory) - 1), head_(hashmask_ + 1) {
+      blocksymbols_((64u << settings.memory) - 1), hashmask_((128u << settings.memory) - 1) {
   /* The entries of a part that is only tried must not replace any that are still needed. */
   size_t size = window_;
   while (size < window_ + maxpart + MIN_LOOKAHEAD) size *= 2;
-  previous_.resize(size);
+  tables_ = GetMatchTables(hashmask_ + 1, size);
   mask_ = size - 1;
+}
+
+DeflateSize::DeflateSize(DeflateSize&&) = default;
+
+DeflateSize::~DeflateSize() {
+  /* Larger ones are rare, and would only take memory. There are none after a move. */
+  if (!tables_ || tables_->size > 1 << 16) return;
+  if (data_) tables_->next = state_.position + MIN_LOOKAHEAD + 1;
+  UnusedTables& unused = GetUnusedTables();
+  std::lock_guard<std::mutex> lock(unused.mutex);
+  unused.list.push_back(std::move(tables_));
 }
 
 void DeflateSize::Start(const unsigned char* data) {
   /* The new start is larger than all positions that are in the tables. */
-  start_ = data_ ? state_.position + MIN_LOOKAHEAD + 1 : 1;
+  start_ = data_ ? state_.position + MIN_LOOKAHEAD + 1 : tables_->next;
   if (start_ > 1u << 31) {
-    std::fill(head_.begin(), head_.end(), 0);
+    std::fill(tables_->head.begin(), tables_->head.end(), 0);
     start_ = 1;
   }
   data_ = data - start_;
@@ -289,11 +344,14 @@ inline void DeflateSize::MoveWindow(uint32_t position, uint32_t end) {
   if (before > last || (before == last && end - state_.base < 2 * window_)) state_.base += window_;
 }
 
-/* Returns the length of the longest match that is longer than best, or best if there is none. This
+/* Returns the length of the longest match that is longer than best, or best if there is none. Sets
+   found to its position. This
    searches for a string in the match that is rarer than its start, and follows the hash chain of
    that. */
-unsigned DeflateSize::FindLazy(uint32_t candidate, unsigned best, uint32_t end) {
-  const uint32_t position = state_.position;
+inline unsigned DeflateSize::FindLazy(const uint32_t position, uint32_t candidate, unsigned best, uint32_t end, uint32_t* found) const {
+  const uint32_t* const head = tables_->head.data();
+  const uint32_t* const previous = tables_->previous.get();
+  const uint32_t mask = mask_, hashmask = hashmask_;
   const unsigned char* const scan = data_ + position;
   const unsigned char* const last = data_ + std::min(end, position + MAX_MATCH);
   uint32_t limit = std::max(state_.base, position > maxdistance_ ? position - maxdistance_ : 0);
@@ -311,7 +369,7 @@ unsigned DeflateSize::FindLazy(uint32_t candidate, unsigned best, uint32_t end) 
 
   uint32_t offset = 0;
   if (best >= MIN_MATCH) {
-    const uint32_t other = head_[Hash(scan + best - 2) & hashmask_];
+    const uint32_t other = head[Hash(scan + best - 2) & hashmask];
     if (other < candidate) {
       offset = best - 2;
       if (other <= limit + offset) return best;
@@ -330,20 +388,20 @@ unsigned DeflateSize::FindLazy(uint32_t candidate, unsigned best, uint32_t end) 
       if (length > best) {
         candidate -= offset;
         limit -= offset;
-        state_.match = candidate;
+        *found = candidate;
         best = length;
         if (length >= nice) break;
         offset = 0;
-        uint32_t next = previous_[candidate & mask_];
+        uint32_t next = previous[candidate & mask];
         const unsigned scanend = std::min(length - MIN_MATCH, position - candidate - 1);
         for (unsigned i = run - 3; i <= scanend; i++) {
-          const uint32_t other = previous_[(candidate + i) & mask_];
+          const uint32_t other = previous[(candidate + i) & mask];
           if (other + offset < next + i) {
             next = other;
             offset = i;
           }
         }
-        const uint32_t other = head_[Hash(scan + length - 2) & hashmask_];
+        const uint32_t other = head[Hash(scan + length - 2) & hashmask];
         if (other + offset < next + length - 2) {
           next = other;
           offset = length - 2;
@@ -353,7 +411,7 @@ unsigned DeflateSize::FindLazy(uint32_t candidate, unsigned best, uint32_t end) 
         continue;
       }
     }
-    candidate = previous_[candidate & mask_];
+    candidate = previous[candidate & mask];
   } while (candidate > limit && --chain);
   return best;
 }
@@ -361,8 +419,8 @@ unsigned DeflateSize::FindLazy(uint32_t candidate, unsigned best, uint32_t end) 
 template <bool kExact>
 void DeflateSize::RunGreedy(uint32_t end, bool last) {
   const unsigned char* const data = data_;
-  uint32_t* const head = head_.data();
-  uint32_t* const previous = previous_.data();
+  uint32_t* const head = tables_->head.data();
+  uint32_t* const previous = tables_->previous.get();
   const uint32_t mask = mask_, hashmask = hashmask_, maxdistance = maxdistance_;
   /* Matches can not start at the last two bytes. If more data follows, those have to wait. */
   const uint32_t matchend = end - MIN_MATCH + 1;
@@ -429,11 +487,12 @@ void DeflateSize::RunGreedy(uint32_t end, bool last) {
 
 template <bool kExact>
 void DeflateSize::RunLazy(uint32_t end, bool last) {
-  State& s = state_;
   const unsigned char* const data = data_;
-  uint32_t* const head = head_.data();
-  uint32_t* const previous = previous_.data();
-  const uint32_t mask = mask_, hashmask = hashmask_;
+  uint32_t* const head = tables_->head.data();
+  uint32_t* const previous = tables_->previous.get();
+  const uint32_t mask = mask_, hashmask = hashmask_, maxdistance = maxdistance_;
+  const unsigned maxinsert = settings_.insert, shortest = settings_.short_matches ? MIN_MATCH : 6;
+  std::vector<LZ77Token>* const tokens = kExact ? tokens_ : 0;
   /* Matches can not start at the last two bytes. If more data follows, those have to wait. */
   const uint32_t matchend = end - MIN_MATCH + 1;
   const uint32_t lookahead = last ? 1 : kExact ? MIN_LOOKAHEAD : MIN_MATCH;
@@ -444,44 +503,60 @@ void DeflateSize::RunLazy(uint32_t end, bool last) {
     h = i;
     return candidate;
   };
+  uint32_t position = state_.position, match = state_.match;
+  unsigned length = state_.length, symbolsleft = blocksymbols_ - state_.symbols;
+  bool pending = state_.pending;
+  const auto finish_symbol = [&]() {
+    if (--symbolsleft) return;
+    state_.position = position;
+    state_.symbols = blocksymbols_;
+    FinishBlock<kExact>();
+    symbolsleft = blocksymbols_;
+  };
   for (;;) {
-    if (kExact) MoveWindow(s.position, end);
-    if (end - s.position < lookahead) break;
-    const unsigned lastlength = s.length;
-    const uint32_t lastmatch = s.match;
-    s.length = MIN_MATCH - 1;
-    if (s.position < matchend) {
-      const uint32_t candidate = insert(s.position);
-      if (candidate > s.base && lastlength < settings_.insert && s.position - candidate <= maxdistance_) {
-        s.length = FindLazy(candidate, lastlength, end);
-        if (s.length <= 5 && !settings_.short_matches) s.length = MIN_MATCH - 1;
+    if (kExact) MoveWindow(position, end);
+    if (end - position < lookahead) break;
+    const unsigned lastlength = length;
+    const uint32_t lastmatch = match;
+    length = MIN_MATCH - 1;
+    if (position < matchend) {
+      const uint32_t candidate = insert(position);
+      if (candidate > state_.base && lastlength < maxinsert && position - candidate <= maxdistance) {
+        length = FindLazy(position, candidate, lastlength, end, &match);
+        if (length < shortest) length = MIN_MATCH - 1;
       }
     }
-    if (lastlength >= MIN_MATCH && s.length <= lastlength) {
-      AddMatch<kExact>(lastlength, s.position - 1 - lastmatch);
-      if (kExact && tokens_) tokens_->push_back({(uint16_t)lastlength, (uint16_t)(s.position - 1 - lastmatch)});
-      const uint32_t next = s.position + lastlength - 1;
+    if (lastlength >= MIN_MATCH && length <= lastlength) {
+      const unsigned distance = position - 1 - lastmatch;
+      AddMatch<kExact>(lastlength, distance);
+      if (tokens) tokens->push_back({(uint16_t)lastlength, (uint16_t)distance});
+      const uint32_t next = position + lastlength - 1;
       const uint32_t insertend = std::min(next, matchend);
-      for (uint32_t i = s.position + 1; i < insertend; i++) insert(i);
-      s.position = next;
-      s.length = MIN_MATCH - 1;
-      s.pending = false;
-      if (++s.symbols == blocksymbols_) FinishBlock<kExact>();
+      for (uint32_t i = position + 1; i < insertend; i++) insert(i);
+      position = next;
+      length = MIN_MATCH - 1;
+      pending = false;
+      finish_symbol();
     } else {
-      if (s.pending) {
-        AddLiteral<kExact>(data[s.position - 1]);
-        if (kExact && tokens_) tokens_->push_back({data[s.position - 1], 0});
-        if (++s.symbols == blocksymbols_) FinishBlock<kExact>();
+      if (pending) {
+        AddLiteral<kExact>(data[position - 1]);
+        if (tokens) tokens->push_back({data[position - 1], 0});
+        finish_symbol();
       }
-      s.pending = true;
-      s.position++;
+      pending = true;
+      position++;
     }
   }
+  state_.position = position;
+  state_.match = match;
+  state_.length = length;
+  state_.pending = pending;
+  state_.symbols = blocksymbols_ - symbolsleft;
   if (!last) return;
-  if (s.pending) {
-    AddLiteral<kExact>(data[s.position - 1]);
-    if (kExact && tokens_) tokens_->push_back({data[s.position - 1], 0});
-    s.symbols++;
+  if (pending) {
+    AddLiteral<kExact>(data[position - 1]);
+    if (tokens) tokens->push_back({data[position - 1], 0});
+    state_.symbols++;
   }
   FinishBlock<kExact>();
 }
@@ -508,7 +583,7 @@ uint64_t DeflateSize::Try(size_t end) {
   const uint64_t size = Finish(end);
   state_ = before;
   /* Remove the new positions from the table. */
-  for (uint32_t i = start_ + end - MIN_MATCH; i >= before.position; i--) head_[Hash(data_ + i) & hashmask_] = previous_[i & mask_];
+  for (uint32_t i = start_ + end - MIN_MATCH; i >= before.position; i--) tables_->head[Hash(data_ + i) & hashmask_] = tables_->previous[i & mask_];
   return size;
 }
 

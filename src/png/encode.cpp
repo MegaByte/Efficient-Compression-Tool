@@ -58,26 +58,33 @@ Bytes DeflateSeveral(const unsigned char* in, size_t size, const ZopfliOptions& 
   return *std::min_element(results.begin(), results.end(), [](const Bytes& a, const Bytes& b) {return a.size() < b.size();});
 }
 
-/* For level 1. Finds matches like zlib, and encodes them better. The result is never larger than that
-   of zlib. */
-Bytes DeflateFast(const unsigned char* in, size_t size, bool short_matches) {
-  if (size > DeflateSize::kMaxSize) return FastDeflate(in, size, 9);
-  Bytes padded(size + DeflateSize::kPadding);
-  std::copy(in, in + size, padded.begin());
+/* For level 1. Finds matches like zlib, and encodes them better. */
+Bytes DeflateFast(Bytes* data, bool short_matches) {
+  const size_t size = data->size();
+  if (size > DeflateSize::kMaxSize) return FastDeflate(data->data(), size, 9);
+  data->resize(size + DeflateSize::kPadding);
+  const unsigned char* const in = data->data();
   LZ77Store tokens;
-  DeflateSize zlib({true, 16, 258, 258, 1024, true, 15, 8, short_matches}, 0);
+  /* Filtered data has fewer long matches, so the search for them takes less time. */
+  DeflateSize zlib({true, 8, 258, 258, short_matches ? 128u : 256u, true, 15, 8, short_matches}, 0);
   zlib.Record(&tokens);
-  zlib.Start(padded.data());
+  zlib.Start(in);
   const size_t goal = zlib.Finish(size) / 2048;
   ZopfliOptions options;
   ZopfliInitOptions(&options, 2, 0, 1, UINT_MAX, 0, UINT_MAX);
-  Bytes result = ZopfliDeflate(options, in, size, tokens);
-  /* A real search does not take long for short data. For more data, it is almost never necessary. */
-  for (unsigned level = 2; level < 10 && (result.size() > goal || (level == 2 && size < 32768)); level++) {
+  options.fast = 3;
+  options.advanced = 0;
+  /* A real search does not take long for short data, or if most of it is in long matches. For the rest, it is
+     almost never necessary. */
+  const bool search = size < 8192 || (size < 32768 && tokens.size() * 8 < size);
+  Bytes result = ZopfliDeflate(options, in, size, std::move(tokens));
+  for (unsigned level = 2; level < 10 && (result.size() > goal || (level == 2 && search)); level++) {
     ZopfliInitOptions(&options, level, 0, 1, UINT_MAX, 0, UINT_MAX);
+    if (level == 2) options.fast = 3;
     const Bytes other = ZopfliDeflate(options, in, size);
     if (other.size() < result.size()) result = other;
   }
+  data->resize(size);
   return result;
 }
 
@@ -104,15 +111,15 @@ EncoderSettings GetEncoderSettings(const ECTOptions& options, FilterStrategy str
   if (options.Stagnations) settings.filter.genetic.stagnations = options.Stagnations;
 
   if (options.Mode % 10000 < 2) {
-    settings.deflate = [strategy](const unsigned char* in, size_t size) {return DeflateFast(in, size, strategy == FILTER_NONE);};
+    settings.deflate = [strategy](Bytes* data) {return DeflateFast(data, strategy == FILTER_NONE);};
     return settings;
   }
   ZopfliOptions zopfli;
   ZopfliInitOptions(&zopfli, options.Mode, options.DeflateMultithreading, 1, options.Iterations, options.Stagnations, options.Ultra);
   if (IsExhaustive(options)) zopfli.fast = 0;
   const unsigned count = options.Extreme;
-  settings.deflate = [=](const unsigned char* in, size_t size) {
-    return count > 1 ? DeflateSeveral(in, size, zopfli, count, threads) : ZopfliDeflate(zopfli, in, size);
+  settings.deflate = [=](Bytes* data) {
+    return count > 1 ? DeflateSeveral(data->data(), data->size(), zopfli, count, threads) : ZopfliDeflate(zopfli, data->data(), data->size());
   };
   return settings;
 }

@@ -39,14 +39,15 @@ class BitWriter {
  public:
   void Write(unsigned value, unsigned numbits) {
     buffer_ |= (uint64_t)value << used_;
-    for (used_ += numbits; used_ >= 8; used_ -= 8) {
-      bytes_.push_back((unsigned char)buffer_);
-      buffer_ >>= 8;
-    }
+    used_ += numbits;
+    if (used_ >= 32) Flush();
   }
 
   /* Adds zeros up to the end of the byte. */
-  void Align() { Write(0, (8 - used_) & 7); }
+  void Align() {
+    used_ = (used_ + 7) & ~7u;
+    Flush();
+  }
 
   /* Only after Align(). */
   void WriteBytes(const unsigned char* in, size_t size) { bytes_.insert(bytes_.end(), in, in + size); }
@@ -54,9 +55,17 @@ class BitWriter {
   std::vector<unsigned char>& bytes() { return bytes_; }
 
  private:
+  /* Moves whole bytes to the output. */
+  void Flush() {
+    unsigned char bytes[8];
+    unsigned n = 0;
+    for (; used_ >= 8; used_ -= 8, buffer_ >>= 8) bytes[n++] = (unsigned char)buffer_;
+    bytes_.insert(bytes_.end(), bytes, bytes + n);
+  }
+
   std::vector<unsigned char> bytes_;
   uint64_t buffer_ = 0;
-  unsigned used_ = 0;
+  unsigned used_ = 0;  /* The number of bits in the buffer, below 32 between calls. */
 };
 
 /* Sets the codes for the lengths. Deflate needs their bits in the reverse order. */
@@ -130,24 +139,12 @@ void WriteStored(const unsigned char* in, size_t size, bool final, BitWriter* wr
   }
 }
 
-/* Finds the tokens for a block of the input. For state and last, see OptimalParse. */
-Block ParseBlock(const ZopfliOptions& options, const unsigned char* in, const InputBlock& input, ParserState* state, bool last) {
+/* Finds the tokens for a block of the input. For state, see OptimalParse. */
+Block ParseBlock(const ZopfliOptions& options, const unsigned char* in, const InputBlock& input, ParserState* state) {
   Block block;
-  const size_t size = input.end - input.start;
   block.start = input.start;
-  if (size <= options.skipdynamic) {
-    block.tokens = OptimalParseFixed(in, input.start, input.end, state, last);
-    return block;
-  }
-  block.tokens = OptimalParse(options, in, input.start, input.end, input.stats, state, last);
-  /* The fixed code can be better for few symbols. */
-  if (block.tokens.size() < options.trystatic) {
-    LZ77Store fixed = OptimalParseFixed(in, input.start, input.end, 0, true);
-    if (GetFixedBlockSize(fixed.data(), fixed.size()) <=
-        GetDynamicBlockSize(block.tokens.data(), block.tokens.size(), options.searchext)) {
-      block.tokens.swap(fixed);
-    }
-  }
+  if (input.end - input.start <= options.skipdynamic) block.tokens = OptimalParseFixed(options, in, input.start, input.end, state);
+  else block.tokens = OptimalParse(options, in, input.start, input.end, input.stats, state);
   return block;
 }
 
@@ -204,10 +201,10 @@ std::vector<unsigned char> ZopfliDeflate(const ZopfliOptions& options, const uns
       for (const std::vector<InputBlock>& s : split) inputs.insert(inputs.end(), s.begin(), s.end());
 
       /* Without threads, each block can use what is known from the previous one. */
-      ParserState state;
+      ParserState state(in + end);
       std::vector<Block> parsed(inputs.size());
       RunJobs(inputs.size(), threads, [&](size_t i) {
-        parsed[i] = ParseBlock(options, in, inputs[i], threads > 1 ? 0 : &state, i + 1 == inputs.size());
+        parsed[i] = ParseBlock(options, in, inputs[i], threads > 1 ? 0 : &state);
         assert(VerifyLZ77(parsed[i].tokens.data(), parsed[i].tokens.size(), in, inputs[i].start, inputs[i].end));
       });
       blocks.swap(parsed);
@@ -220,7 +217,7 @@ std::vector<unsigned char> ZopfliDeflate(const ZopfliOptions& options, const uns
   return std::move(writer.bytes());
 }
 
-std::vector<unsigned char> ZopfliDeflate(const ZopfliOptions& options, const unsigned char* in, size_t insize, const LZ77Store& tokens) {
+std::vector<unsigned char> ZopfliDeflate(const ZopfliOptions& options, const unsigned char* in, size_t insize, LZ77Store tokens) {
   if (tokens.empty()) return ZopfliDeflate(options, in, insize);
   std::vector<size_t> splits = SplitTokens(options, LZ77Symbols(tokens.data(), tokens.size()));
   splits.push_back(tokens.size());
@@ -228,7 +225,8 @@ std::vector<unsigned char> ZopfliDeflate(const ZopfliOptions& options, const uns
   size_t token = 0, start = 0;
   for (size_t i = 0; i < splits.size(); i++) {
     blocks[i].start = start;
-    blocks[i].tokens.assign(tokens.begin() + token, tokens.begin() + splits[i]);
+    if (splits.size() > 1) blocks[i].tokens.assign(tokens.begin() + token, tokens.begin() + splits[i]);
+    else blocks[i].tokens.swap(tokens);
     start += GetByteSize(blocks[i].tokens.data(), blocks[i].tokens.size());
     token = splits[i];
   }

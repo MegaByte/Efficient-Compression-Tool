@@ -375,7 +375,7 @@ bool ImproveCodeLengths(const SymbolCounts& counts, bool applecompat, CodeLength
     const size_t limit = best + 1;
     CodeLengths next;
     if (limit <= rest || !search->Find(counts, encoding, limit - rest, &next)) break;
-    GetBestTreeEncoding(next, applecompat, &encoding);
+    GetBestTreeEncoding(next, applecompat, false, &encoding);
     const size_t size = GetSymbolSize(counts, next) + encoding.size;
     if (size == lastsize) break;
     lastsize = size;

@@ -5,6 +5,7 @@
 
 #include "hidden.h"
 
+#include <algorithm>
 #include <cstdlib>
 #include <cstring>
 
@@ -22,15 +23,21 @@ unsigned char Paeth(int a, int b, int c) {
 /* Finds a color that no visible pixel has. Shades of gray come first, because they do not
    need a color image. Returns false if there is none. */
 bool FindUnusedColor(const Bytes& pixels, unsigned char* color) {
+  bool usedgray[256] = {false};
+  for (size_t i = 0; i < pixels.size(); i += 4) {
+    if (pixels[i + 3] && pixels[i] == pixels[i + 1] && pixels[i] == pixels[i + 2]) usedgray[pixels[i]] = true;
+  }
+  const bool* const unused = std::find(usedgray, usedgray + 256, false);
+  if (unused != usedgray + 256) {
+    memset(color, unused - usedgray, 3);
+    return true;
+  }
   std::vector<bool> used(1 << 24);
   for (size_t i = 0; i < pixels.size(); i += 4) {
     if (pixels[i + 3]) used[pixels[i] | pixels[i + 1] << 8 | pixels[i + 2] << 16] = true;
   }
   unsigned value = 0;
-  while (value < 0xffffff && used[value]) value += 0x010101;
-  if (used[value]) {
-    for (value = 0; value < 0xffffff && used[value];) value++;
-  }
+  while (value < 0xffffff && used[value]) value++;
   for (int k = 0; k < 3; k++) color[k] = value >> 8 * k;
   return !used[value];
 }
@@ -69,8 +76,11 @@ bool IsGray(const Bytes& pixels) {
 size_t CountColors(const Bytes& pixels) {
   ColorTable table;
   int count = 0;
+  uint32_t last = pixels[3] ? 0 : 1;
   for (size_t i = 0; i < pixels.size() && count <= 256; i += 4) {
-    count += table.Add(pixels[i + 3] ? ECTLoadU32(&pixels[i]) : 0, count);
+    const uint32_t color = pixels[i + 3] ? ECTLoadU32(&pixels[i]) : 0;
+    if (color != last) count += table.Add(color, count);
+    last = color;
   }
   return count;
 }
@@ -96,6 +106,13 @@ void CopyColors(const unsigned char* from, unsigned char* row, size_t w) {
 
 void SetHiddenPixels(Bytes* pixels, unsigned depth, const unsigned char* color) {
   const size_t pixel = depth / 2, alpha = pixel / 4 * 3;
+  if (depth == 8) {
+    const unsigned char hidden[4] = {color[0], color[1], color[2], 0};
+    const uint32_t value = ECTLoadU32(hidden);
+    unsigned char* const p = pixels->data();
+    for (size_t i = 0, size = pixels->size(); i < size; i += 4) ECTStoreU32(p + i, p[i + 3] ? ECTLoadU32(p + i) : value);
+    return;
+  }
   for (size_t i = 0; i < pixels->size(); i += pixel) {
     unsigned char* p = &(*pixels)[i];
     if (!p[alpha] && !p[pixel - 1]) memcpy(p, color, alpha);
@@ -106,6 +123,15 @@ void SetHiddenPixels(Bytes* pixels, unsigned depth, const unsigned char* color) 
 
 bool HasHiddenPixels(const Bytes& pixels, unsigned depth) {
   const size_t pixel = depth / 2;
+  if (depth == 8) {
+    const unsigned char* const p = pixels.data();
+    for (size_t i = 0; i < pixels.size();) {
+      bool hidden = false;
+      for (const size_t end = std::min(pixels.size(), i + 256); i < end; i += 4) hidden |= !p[i + 3];
+      if (hidden) return true;
+    }
+    return false;
+  }
   for (size_t i = 0; i < pixels.size(); i += pixel) {
     if (!pixels[i + pixel - 1] && !pixels[i + pixel / 4 * 3]) return true;
   }

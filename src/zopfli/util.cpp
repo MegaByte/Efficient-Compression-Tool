@@ -52,11 +52,10 @@ struct ModeOptions {
   unsigned skipdynamic;
 };
 
+/* One iteration uses only the statistics of the block splitter, which can be far off: a periodic file
+of 134 KB needed 78 KB, and only 476 bytes with gzip -9. The second one corrects this. */
 const ModeOptions kModes[8] = {
-  { 1, 0,    0, 180, 800}, /* 2 */
-  /* One iteration uses only the statistics of the block splitter, which can be far off:
-  a periodic file of 134 KB needed 78 KB, and only 476 bytes with gzip -9. The second one
-  corrects this. */
+  { 2, 0,    0, 180, 800}, /* 2 */
   { 2, 0,    0, 180, 512}, /* 3 */
   { 2, 0,    0, 180, 512}, /* 4 */
   { 3, 1,    0, 180, 200}, /* 5 */
@@ -80,8 +79,12 @@ void ZopfliInitOptions(ZopfliOptions* options, unsigned mode, unsigned multithre
 
   const ModeOptions& m = kModes[mode - 2];
   options->numiterations = iterations != UINT_MAX ? iterations > 0 ? iterations : 1 : m.numiterations;
+  /* It is good enough for images. */
+  if (isPNG && mode == 2 && iterations == UINT_MAX) options->numiterations = 1;
   options->numstagnations = stagnations ? stagnations : options->numiterations;
-  options->fast = iterations != UINT_MAX || mode > 5 ? 0 : mode > 3 ? 1 : 2;
+  if (iterations != UINT_MAX || mode > 5) options->fast = 0;
+  else if (isPNG) options->fast = mode > 3 ? 1 : 2;
+  else options->fast = mode > 3 ? 2 : mode == 3 ? 3 : 4;
   options->searchext = m.searchext;
   options->noblocksplit = m.noblocksplit;
   options->trystatic = m.trystatic;

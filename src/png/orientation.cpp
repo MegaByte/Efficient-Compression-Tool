@@ -172,7 +172,7 @@ Bytes OrientedImage::Turn(unsigned turn) const {
   header.mode = GetSimpleMode(stats, header.w, header.h, 3, GetColorFamily(metadata_, header_.mode.type));
   EncoderSettings settings;
   settings.filter.strategy = FILTER_ENTROPY;  // also used later for --reuse and --allfilters
-  settings.deflate = [](const unsigned char* in, size_t size) {return FastDeflate(in, size, 9);};
+  settings.deflate = [](Bytes* data) {return FastDeflate(data->data(), data->size(), 9);};
   const Bytes png = MakeFile(header, EncodeImage(turned.data(), ColorMode(RGBA, depth_), header, settings));
   Bytes check;
   if (DecodeRGBA(png, depth_, &header, &check) || check != turned) return {};

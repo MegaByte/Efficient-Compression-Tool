@@ -787,7 +787,7 @@ std::vector<ColorMode> ChooseColorModes(const std::vector<Frame>& images, unsign
   search.orders = std::max(level >= 8 ? 16u : 8u, options.palette_sort);
   search.threads = threads;
   modes.clear();
-  for (const RankedMode& ranked : RankColorModes(atlas.data(), w, h, raw.depth, search)) {
+  for (const RankedMode& ranked : RankColorModes({atlas.data(), raw}, w, h, search)) {
     if (modes.size() < std::max(4u, options.palette_sort)) add(&modes, ranked.mode);
   }
   add(&modes, simple);
@@ -848,7 +848,8 @@ Bytes EncodeFrame(const Bytes& pixels, const ColorMode& from, const Header& head
     }
     Bytes filtered = FilterPixels(pixels.data(), from, header, settings.filter, clean);
     if (std::count(known.begin(), known.end(), filtered)) continue;
-    Bytes idat = MakeZlib(settings.deflate(filtered.data(), filtered.size()), filtered.data(), filtered.size());
+    const Bytes deflated = settings.deflate(&filtered);
+    Bytes idat = MakeZlib(deflated, filtered.data(), filtered.size());
     known.push_back(std::move(filtered));
     if (best.empty() || idat.size() < best.size()) best.swap(idat);
   }

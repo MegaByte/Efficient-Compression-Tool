@@ -47,8 +47,11 @@ void CalculateStatistics(SymbolStats* stats);
 
 /* What the parser keeps of a block for the next one. */
 struct ParserState {
-  /* At ZOPFLI_MAX_MATCH bytes before the end of the block. */
-  std::unique_ptr<MatchFinder> finder;
+  /* end is that of the last block. */
+  explicit ParserState(const unsigned char* end) : end(end) {}
+
+  const unsigned char* const end;
+  std::unique_ptr<MatchFinder> finder;  /* At the end of the block. */
   SymbolStats stats;
   bool hasstats = false;
 };
@@ -56,13 +59,12 @@ struct ParserState {
 /*
 Finds the cheapest literals and matches for in[start..end). Bytes before start are used as
 the dictionary. initialstats is the first estimate of the statistics.
-state has to be new, or from the block before this one. It can also be 0. last is set if no
-other block uses it after this one.
+state has to be new, or from the block before this one. It can also be 0.
 */
 LZ77Store OptimalParse(const ZopfliOptions& options, const unsigned char* in, size_t start, size_t end,
-                       const SymbolStats& initialstats, ParserState* state, bool last);
+                       const SymbolStats& initialstats, ParserState* state);
 
 /* The same for the fixed code. */
-LZ77Store OptimalParseFixed(const unsigned char* in, size_t start, size_t end, ParserState* state, bool last);
+LZ77Store OptimalParseFixed(const ZopfliOptions& options, const unsigned char* in, size_t start, size_t end, ParserState* state);
 
 #endif  /* ZOPFLI_SQUEEZE_H_ */

@@ -34,6 +34,6 @@ std::vector<unsigned char> ZopfliDeflate(const ZopfliOptions& options, const uns
 
 /* The same, but starts from the tokens of another compressor. This only finds the blocks and codes
 for them, which is much faster. */
-std::vector<unsigned char> ZopfliDeflate(const ZopfliOptions& options, const unsigned char* in, size_t insize, const LZ77Store& tokens);
+std::vector<unsigned char> ZopfliDeflate(const ZopfliOptions& options, const unsigned char* in, size_t insize, LZ77Store tokens);
 
 #endif  /* ZOPFLI_DEFLATE_H_ */

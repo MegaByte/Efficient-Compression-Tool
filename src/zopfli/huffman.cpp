@@ -85,6 +85,28 @@ void GetLimitedCode(const CountedSymbol* symbols, unsigned n, unsigned maxbits, 
   }
 }
 
+/* Sorts symbols that are in the order of their numbers by their counts. */
+void SortByCount(CountedSymbol* symbols, unsigned n) {
+  uint64_t all = 0;
+  for (unsigned i = 0; i < n; i++) all |= symbols[i];
+  CountedSymbol buffer[MAX_SYMBOLS];
+  CountedSymbol* from = symbols;
+  CountedSymbol* to = buffer;
+  for (unsigned shift = 9; shift < 64 && all >> shift; shift += 8) {
+    uint16_t starts[256] = {0};
+    for (unsigned i = 0; i < n; i++) starts[from[i] >> shift & 255]++;
+    unsigned start = 0;
+    for (uint16_t& s : starts) {
+      const unsigned size = s;
+      s = start;
+      start += size;
+    }
+    for (unsigned i = 0; i < n; i++) to[starts[from[i] >> shift & 255]++] = from[i];
+    std::swap(from, to);
+  }
+  if (from != symbols) std::copy(from, from + n, symbols);
+}
+
 }  // namespace
 
 void GetHuffmanCode(const size_t* counts, unsigned n, unsigned maxbits, unsigned* lengths) {
@@ -98,6 +120,7 @@ void GetHuffmanCode(const size_t* counts, unsigned n, unsigned maxbits, unsigned
   assert(numsymbols <= 1u << maxbits);
   if (numsymbols == 1) lengths[Symbol(symbols[0])] = 1;
   if (numsymbols < 2) return;
-  std::sort(symbols, symbols + numsymbols);
+  if (numsymbols < 64) std::sort(symbols, symbols + numsymbols);
+  else SortByCount(symbols, numsymbols);
   if (!GetUnlimitedCode(symbols, numsymbols, maxbits, lengths)) GetLimitedCode(symbols, numsymbols, maxbits, lengths);
 }

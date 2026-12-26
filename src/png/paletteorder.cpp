@@ -17,6 +17,7 @@
 #include <utility>
 
 #include "../parallel.h"
+#include "../unaligned.h"
 #include "imagescore.h"
 
 namespace png {
@@ -487,21 +488,41 @@ PaletteStats::PaletteStats(const ColorMode& mode, const unsigned char* indexes, 
     : n(mode.NumColors()), palette(mode.palette.data()), transparent(false), indexes(indexes), w(w), h(h),
       count(256), adjacent(n * n), with_diagonal(n * n) {
   for (size_t i = 0; i < n; i++) transparent |= color(i)[3] < 255;
-  std::vector<uint32_t> straight(65536), diagonal(65536);
+  std::vector<uint32_t> straight(n * n), diagonal(n * n);
   for (size_t y = 0; y < h; y++) {
     const unsigned char* row = indexes + y * w;
-    for (size_t x = 0; x < w; x++) count[row[x]]++;
-    for (size_t x = 1; x < w; x++) straight[row[x - 1] << 8 | row[x]]++;
-    if (!y) continue;
+    count[row[0]]++;
+    if (!y) {
+      for (size_t x = 1; x < w; x++) {
+        count[row[x]]++;
+        straight[row[x - 1] * n + row[x]]++;
+      }
+      continue;
+    }
     const unsigned char* above = row - w;
-    for (size_t x = 0; x < w; x++) straight[above[x] << 8 | row[x]]++;
-    for (size_t x = 1; x < w; x++) diagonal[above[x - 1] << 8 | row[x]]++;
+    straight[above[0] * n + row[0]]++;
+    for (size_t x = 1; x < w;) {
+      /* Areas of one color only change its count. */
+      const uint64_t pixels = w - x >= 8 ? ECTLoadU64(row + x) : 0;
+      if (w - x >= 8 && ECTLoadU64(row + x - 1) == pixels && ECTLoadU64(above + x) == pixels && ECTLoadU64(above + x - 1) == pixels) {
+        count[row[x]] += 8;
+        x += 8;
+        continue;
+      }
+      for (const size_t end = std::min(w, x + 8); x < end; x++) {
+        const size_t color = row[x];
+        count[color]++;
+        straight[row[x - 1] * n + color]++;
+        straight[above[x] * n + color]++;
+        diagonal[above[x - 1] * n + color]++;
+      }
+    }
   }
   for (size_t a = 0; a < n; a++) {
     for (size_t b = 0; b < n; b++) {
       if (a == b) continue;
-      adjacent[a * n + b] = straight[a << 8 | b] + straight[b << 8 | a];
-      with_diagonal[a * n + b] = 2 * adjacent[a * n + b] + diagonal[a << 8 | b] + diagonal[b << 8 | a];
+      adjacent[a * n + b] = straight[a * n + b] + straight[b * n + a];
+      with_diagonal[a * n + b] = 2 * adjacent[a * n + b] + diagonal[a * n + b] + diagonal[b * n + a];
     }
   }
 }

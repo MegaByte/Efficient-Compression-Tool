@@ -17,6 +17,7 @@
 #include <cstring>
 #include <mutex>
 #include <string>
+#include <numeric>
 #include <unordered_map>
 #include <utility>
 #include <vector>
@@ -26,19 +27,58 @@
 #include "../unaligned.h"
 #include "deflatesize.h"
 
+#if defined(__SSE2__) || defined(_M_X64)
+#include <emmintrin.h>
+#elif defined(__ARM_NEON) && defined(__aarch64__)
+#include <arm_neon.h>
+#endif
+
 namespace png {
 
 namespace {
 
-unsigned char Paeth(short a, short b, short c) {
-  short pa = abs(b - c);
-  short pb = abs(a - c);
-  const short pc = abs(a + b - c - c);
-  if (pb < pa) {
-    a = b;
-    pa = pb;
+/* Only uses 8 bits, so that the compiler can work on many bytes at once. If a and b are on the same side of c,
+   their sum is farther away from c than each of them, so the result is never c. */
+inline unsigned char Paeth(unsigned char a, unsigned char b, unsigned char c) {
+  const unsigned char pa = b > c ? b - c : c - b;
+  const unsigned char pb = a > c ? a - c : c - a;
+  const unsigned char difference = pa > pb ? pa - pb : pb - pa;
+  const unsigned char pc = (a > c) == (b > c) ? 255 : difference;
+  const unsigned char nearest = pb < pa ? b : a;
+  return pc < (pb < pa ? pb : pa) ? c : nearest;
+}
+
+/* The sum of the smaller one of x and flip - x for all bytes x, where flip is 255 or 256. */
+uint64_t SumDifferences(const unsigned char* bytes, size_t size, bool signedbytes) {
+  uint64_t sum = 0;
+  size_t i = 0;
+#if defined(__SSE2__) || defined(_M_X64)
+  const __m128i zero = _mm_setzero_si128(), flip = signedbytes ? zero : _mm_set1_epi8(-1);
+  __m128i sums = zero;
+  for (; size - i >= 16; i += 16) {
+    const __m128i x = _mm_loadu_si128((const __m128i*)(bytes + i));
+    sums = _mm_add_epi64(sums, _mm_sad_epu8(_mm_min_epu8(x, _mm_sub_epi8(flip, x)), zero));
   }
-  return pc < pa ? c : a;
+  uint64_t parts[2];
+  _mm_storeu_si128((__m128i*)parts, sums);
+  sum = parts[0] + parts[1];
+#elif defined(__ARM_NEON) && defined(__aarch64__)
+  const uint8x16_t flip = vdupq_n_u8(signedbytes ? 0 : 255);
+  while (size - i >= 16) {
+    /* So many that the sums of 16 bits can not overflow. */
+    uint16x8_t sums = vdupq_n_u16(0);
+    for (const size_t end = i + std::min<size_t>((size - i) / 16, 128) * 16; i < end; i += 16) {
+      const uint8x16_t x = vld1q_u8(bytes + i);
+      sums = vpadalq_u8(sums, vminq_u8(x, vsubq_u8(flip, x)));
+    }
+    sum += vaddlvq_u16(sums);
+  }
+#endif
+  for (; i < size; i++) {
+    const unsigned char other = (signedbytes ? 0 : 255) - bytes[i];
+    sum += std::min(bytes[i], other);
+  }
+  return sum;
 }
 
 /* Filters one row. prev is the row above, or 0 for the first one. */
@@ -182,20 +222,8 @@ struct SumRater : RowRater {
   double Score(const unsigned char* row, size_t size) const {
     /* The values of type 0 are not differences, so they count as unsigned. It is almost never
     chosen because of this, but that is justified. */
-    const bool differences = kSigned || row[0];
-    size_t sum = 0;
-    for (size_t i = 1; i < size;) {
-      /* 32-bit sums are faster, and can not overflow in a block of this size. */
-      const size_t end = std::min<size_t>(size, i + 65536);
-      unsigned part = 0;
-      if (differences) {
-        for (; i < end; i++) part += row[i] < 128 ? row[i] : (kSigned ? 256 : 255) - row[i];
-      } else {
-        for (; i < end; i++) part += row[i];
-      }
-      sum += part;
-    }
-    return sum;
+    if (kSigned || row[0]) return SumDifferences(row + 1, size - 1, kSigned);
+    return std::accumulate(row + 1, row + size, (uint64_t)0);
   }
 };
 
@@ -231,6 +259,30 @@ class BigramsRater : public RowRater {
   unsigned number_ = 0;
 };
 
+/* Counts how often each byte occurs. Several tables are faster if bytes repeat. */
+void CountBytes(const unsigned char* bytes, size_t size, uint32_t* counts) {
+  std::fill(counts, counts + 256, 0);
+  size_t i = 0;
+  if (size < 512) {
+    for (; i < size; i++) counts[bytes[i]]++;
+    return;
+  }
+  uint32_t parts[3][256] = {{0}};
+  for (; size - i >= 8; i += 8) {
+    const uint64_t x = ECTLoadU64(bytes + i);
+    counts[x & 255]++;
+    parts[0][x >> 8 & 255]++;
+    parts[1][x >> 16 & 255]++;
+    parts[2][x >> 24 & 255]++;
+    counts[x >> 32 & 255]++;
+    parts[0][x >> 40 & 255]++;
+    parts[1][x >> 48 & 255]++;
+    parts[2][x >> 56]++;
+  }
+  for (; i < size; i++) counts[bytes[i]]++;
+  for (i = 0; i < 256; i++) counts[i] += parts[0][i] + parts[1][i] + parts[2][i];
+}
+
 /* The entropy of the bytes. */
 class EntropyRater : public RowRater {
  public:
@@ -241,10 +293,10 @@ class EntropyRater : public RowRater {
     }
   }
   double Score(const unsigned char* row, size_t size) const {
-    unsigned counts[256] = {0};
-    for (size_t i = 0; i < size; i++) counts[row[i]]++;
+    uint32_t counts[256];
+    CountBytes(row, size, counts);
     float sum = 0;
-    for (unsigned count : counts) sum += bits_[count];
+    for (uint32_t count : counts) sum += bits_[count];
     return sum;
   }
 
@@ -619,11 +671,11 @@ void UseBest(const ImageRows& image, const FilterSettings& settings, const std::
 /* Compares the entropy of rows of the same size, faster than EntropyRater. */
 class QuickEntropy {
  public:
-  explicit QuickEntropy(size_t size) : change_(size) {
+  explicit QuickEntropy(size_t size) : sums_(size + 1) {
     double last = 0;
     for (size_t n = 1; n <= size; n++) {
       const double value = n * std::log2((double)n);
-      change_[n - 1] = (uint32_t)((value - last) * 256 + 0.5);
+      sums_[n] = sums_[n - 1] + (uint32_t)((value - last) * 256 + 0.5);
       last = value;
     }
   }
@@ -631,14 +683,15 @@ class QuickEntropy {
   /* The entropy is n * log2(n) - sum of c * log2(c) for n bytes that occur c times each. This returns
      the sum, so the largest result is the best one. */
   uint64_t Score(const unsigned char* row, size_t size) const {
-    uint32_t counts[256] = {0};
+    uint32_t counts[256];
+    CountBytes(row, size, counts);
     uint64_t sum = 0;
-    for (size_t i = 0; i < size; i++) sum += change_[counts[row[i]]++];
+    for (uint32_t count : counts) sum += sums_[count];
     return sum;
   }
 
  private:
-  std::vector<uint32_t> change_;  // how one more occurrence changes the sum
+  std::vector<uint64_t> sums_;  // c * log2(c)
 };
 
 /* Like the better one of FILTER_BRUTE_FORCE_ROWS and FILTER_ENTROPY, but the first one only compares

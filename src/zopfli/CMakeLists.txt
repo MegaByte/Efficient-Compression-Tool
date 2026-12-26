@@ -6,6 +6,7 @@ add_library(zopfli
 	deflate.cpp
 	huffman.cpp
 	lz77.cpp
+	matchfinder.cpp
 	refine.cpp
 	squeeze.cpp
 	tree.cpp

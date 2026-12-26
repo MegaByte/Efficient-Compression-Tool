@@ -33,6 +33,7 @@
 #include <cstdlib>
 
 #include "../libdeflate/libdeflate.h"
+#include "deflatesize.h"
 
 namespace png {
 
@@ -84,27 +85,45 @@ unsigned char Paeth(int a, int b, int c) {
   return pa <= pb && pa <= pc ? a : pb <= pc ? b : c;
 }
 
-/* Reverses the filter of a row. above is the row above, or only zeros. */
-void Unfilter(unsigned type, const unsigned char* in, const unsigned char* above, unsigned char* out, size_t size, size_t bytewidth) {
-  const size_t first = std::min(bytewidth, size);
+/* Reverses the filter of a row whose pixels have this many bytes. above is the row above, or only zeros. */
+template <unsigned bytewidth>
+void Unfilter(unsigned type, const unsigned char* in, const unsigned char* above, unsigned char* out, size_t size) {
+  unsigned char left[bytewidth] = {0}, corner[bytewidth] = {0};
   switch (type) {
     case 0:
       memcpy(out, in, size);
       break;
     case 1:
-      memcpy(out, in, first);
-      for (size_t i = first; i < size; i++) out[i] = in[i] + out[i - bytewidth];
+      for (size_t i = 0; i < size; i += bytewidth) {
+        for (unsigned k = 0; k < bytewidth; k++) out[i + k] = left[k] = in[i + k] + left[k];
+      }
       break;
     case 2:
       for (size_t i = 0; i < size; i++) out[i] = in[i] + above[i];
       break;
     case 3:
-      for (size_t i = 0; i < first; i++) out[i] = in[i] + above[i] / 2;
-      for (size_t i = first; i < size; i++) out[i] = in[i] + (out[i - bytewidth] + above[i]) / 2;
+      for (size_t i = 0; i < size; i += bytewidth) {
+        for (unsigned k = 0; k < bytewidth; k++) out[i + k] = left[k] = in[i + k] + (left[k] + above[i + k]) / 2;
+      }
       break;
     default:
-      for (size_t i = 0; i < first; i++) out[i] = in[i] + above[i];
-      for (size_t i = first; i < size; i++) out[i] = in[i] + Paeth(out[i - bytewidth], above[i], above[i - bytewidth]);
+      for (size_t i = 0; i < size; i += bytewidth) {
+        for (unsigned k = 0; k < bytewidth; k++) {
+          out[i + k] = left[k] = in[i + k] + Paeth(left[k], above[i + k], corner[k]);
+          corner[k] = above[i + k];
+        }
+      }
+  }
+}
+
+void Unfilter(unsigned type, const unsigned char* in, const unsigned char* above, unsigned char* out, size_t size, size_t bytewidth) {
+  switch (bytewidth) {
+    case 1: return Unfilter<1>(type, in, above, out, size);
+    case 2: return Unfilter<2>(type, in, above, out, size);
+    case 3: return Unfilter<3>(type, in, above, out, size);
+    case 4: return Unfilter<4>(type, in, above, out, size);
+    case 6: return Unfilter<6>(type, in, above, out, size);
+    default: return Unfilter<8>(type, in, above, out, size);
   }
 }
 
@@ -346,6 +365,18 @@ Bytes MakeZlib(const Bytes& deflated, const unsigned char* data, size_t size) {
 Bytes FilterPixels(const unsigned char* pixels, const ColorMode& from, const Header& header, const FilterSettings& settings, bool clean) {
   const ColorMode& mode = header.mode;
   const size_t rowbytes = mode.RowBytes(header.w);
+  clean = clean && mode.type == RGBA && mode.depth == 8;
+  const std::vector<Pass> passes = GetPasses(header);
+  size_t size = 0;
+  for (const Pass& pass : passes) size += pass.h * (1 + mode.RowBytes(pass.w));
+  Bytes filtered;
+  filtered.reserve(size + DeflateSize::kPadding);
+  if (settings.strategy == FILTER_NONE && !header.interlaced && !clean) {
+    filtered.resize(size);
+    Convert(pixels, from, &filtered[1], mode, header.w, header.h, 1);
+    return filtered;
+  }
+
   Bytes converted;
   if (from != mode) {
     converted.resize(header.h * rowbytes);
@@ -353,9 +384,8 @@ Bytes FilterPixels(const unsigned char* pixels, const ColorMode& from, const Hea
     pixels = converted.data();
   }
 
-  Bytes filtered;
-  for (const Pass& pass : GetPasses(header)) {
-    ImageRows rows = {pixels, pass.h, mode.RowBytes(pass.w), mode.PixelBytes(), clean && mode.type == RGBA && mode.depth == 8};
+  for (const Pass& pass : passes) {
+    ImageRows rows = {pixels, pass.h, mode.RowBytes(pass.w), mode.PixelBytes(), clean};
     FilterSettings filter(settings);
     Bytes part, types;
     if (header.interlaced) {
@@ -376,8 +406,9 @@ Bytes FilterPixels(const unsigned char* pixels, const ColorMode& from, const Hea
 }
 
 Bytes EncodeImage(const unsigned char* pixels, const ColorMode& from, const Header& header, const EncoderSettings& settings) {
-  const Bytes filtered = FilterPixels(pixels, from, header, settings.filter, settings.clean);
-  return MakeZlib(settings.deflate(filtered.data(), filtered.size()), filtered.data(), filtered.size());
+  Bytes filtered = FilterPixels(pixels, from, header, settings.filter, settings.clean);
+  const Bytes deflated = settings.deflate(&filtered);
+  return MakeZlib(deflated, filtered.data(), filtered.size());
 }
 
 void AppendColors(Bytes* out, const ColorMode& mode) {

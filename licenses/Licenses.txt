@@ -8,5 +8,6 @@ LZ4(https://github.com/Cyan4973/lz4) is (C) 2011-2015, Yann Collet
 fast_zlib (https://github.com/gildor2/fast_zlib) is (C) 2019 Konstantin Nosov, see licenses/LICENSE-fast_zlib.txt.
 libdeflate (https://github.com/ebiggers/libdeflate) is Copyright 2016 Eric Biggers and licensed under the MIT License, see src/libdeflate/COPYING.
 Columbo is Copyright (c) 2026 Andrew C.E. Dent and licensed under the MIT License, see licenses/LICENSE-columbo.txt. The search for code lengths in src/zopfli/treesearch.cpp is based on it.
+sais-lite is Copyright (c) 2008-2010 Yuta Mori, and the lcpit matchfinder of wimlib (https://wimlib.net/) is Copyright 2022 Eric Biggers. Both are licensed under the MIT License, see licenses/LICENSE-sais-lite.txt and licenses/LICENSE-lcpit.txt. src/zopfli/matchfinder.cpp is based on them.
 
-Leanify, Zlib, Mozjpeg, Zopfli, Zopflipng, Brotli, Lodepng, fast_zlib and Columbo have been modified and are NOT the original versions.
+Leanify, Zlib, Mozjpeg, Zopfli, Zopflipng, Brotli, Lodepng, fast_zlib, Columbo, sais-lite and the lcpit matchfinder have been modified and are NOT the original versions.

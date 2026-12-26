@@ -102,8 +102,8 @@ struct EncoderSettings {
   /* Whether the color of fully transparent pixels does not matter. Only has an effect for
      RGBA with 8 bits. */
   bool clean = false;
-  /* Compresses to a raw deflate stream. */
-  std::function<Bytes(const unsigned char*, size_t)> deflate;
+  /* Compresses to a raw deflate stream. It can append to the data, but has to remove that again. */
+  std::function<Bytes(Bytes*)> deflate;
 };
 
 /* Converts pixels from one mode to that of the header, and filters them. The result is what an

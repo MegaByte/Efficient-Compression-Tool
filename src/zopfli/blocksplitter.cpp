@@ -24,10 +24,68 @@ Author: jyrki.alakuijala@gmail.com (Jyrki Alakuijala)
 #include <assert.h>
 
 #include <algorithm>
+#include <cmath>
 
 #include "tree.h"
 
 namespace {
+
+/* The logarithms of small numbers, which are the most frequent ones. */
+struct Logarithms {
+  enum { SIZE = 4096 };
+  float log[SIZE];
+  float product[SIZE];  /* n * log2(n) */
+
+  Logarithms() {
+    log[0] = product[0] = 0;
+    for (unsigned i = 1; i < SIZE; i++) {
+      log[i] = log2f(i);
+      product[i] = i * log[i];
+    }
+  }
+};
+
+/* Estimates the size of a block in bits. This is much faster than to make the codes, and almost as good to
+compare blocks. */
+size_t EstimateBlockSize(const SymbolCounts& counts) {
+  static const Logarithms table;
+  const auto get_log = [](size_t n) {return n < Logarithms::SIZE ? table.log[n] : log2f(n);};
+  const auto get_product = [](size_t n) {return n < Logarithms::SIZE ? table.product[n] : n * log2f(n);};
+  float size = 0;
+  /* About what is left for the header after the encoding of the code lengths. */
+  unsigned header = 60;
+  int last = -1;
+  unsigned repeats = 0;
+  const auto add = [&](const size_t* c, unsigned n) {
+    size_t total = 0;
+    for (unsigned i = 0; i < n; i++) total += c[i];
+    if (!total) return;
+    const float logtotal = get_log(total);
+    /* Symbols need as many bits as in the entropy, and their code lengths about 4 bits, but less if they
+    are 0 or the same as the last ones. */
+    float sum = 0;
+    for (unsigned i = 0; i < n; i++) {
+      int length = 0;
+      if (c[i]) {
+        sum += get_product(c[i]);
+        length = std::max(1, (int)(logtotal - get_log(c[i]) + 0.5f));
+      }
+      if (length != last) {
+        last = length;
+        repeats = 0;
+        header += length ? 4 : 3;
+      } else if (++repeats <= 3) {
+        header += repeats == 3 ? 2 : length ? 3 : 2;
+      }
+    }
+    size += total * logtotal - sum;
+  };
+  add(counts.litlens, kNumLitLens);
+  add(counts.dists, kNumDists);
+  for (unsigned i = 265; i < 285; i++) size += (i - 261) / 4 * counts.litlens[i];
+  for (unsigned i = 4; i < 30; i++) size += (i / 2 - 1) * counts.dists[i];
+  return (size_t)size + header;
+}
 
 /* Finds the best place to split a range of tokens. */
 class RangeSplitter {
@@ -43,6 +101,7 @@ class RangeSplitter {
 
  private:
   size_t BlockSize(const SymbolCounts& counts) const {
+    if (options_.fast > 2) return EstimateBlockSize(counts);
     CodeLengths lengths;
     const size_t size = GetCodeLengths(counts, &lengths);
     return 3 + size + GetTreeSize(lengths, options_.searchext & 2);
@@ -102,6 +161,7 @@ size_t RangeSplitter::Find() const {
   bool first = true;
   while (to - from > num) {
     if (num == 3 && range > 600 && to - from <= range / 100) break;
+    if (options_.fast > 2 && to - from <= std::max<size_t>(range / 16, 64)) break;
     size_t points[MAX_POINTS];
     size_t sizes[MAX_POINTS];
     const size_t known = best;

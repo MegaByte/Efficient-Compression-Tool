@@ -52,21 +52,13 @@ struct Prices {
   float Match(unsigned length, unsigned dist) const { return lengths[length] + Dist(dist); }
 };
 
-CodeLengths GetTokenCodeLengths(const LZ77Store& tokens) {
-  SymbolCounts counts;
-  CodeLengths lengths;
-  CountSymbols(tokens.data(), tokens.size(), &counts);
-  GetCodeLengths(counts, &lengths);
-  return lengths;
-}
-
-/* Replaces matches for which literals are cheaper. Returns whether there were any. */
-bool ReplaceMatches(const unsigned char* in, size_t start, const CodeLengths& code, LZ77Store* tokens) {
+/* Replaces matches for which literals are cheaper. Returns false if there are none, and does not set
+result then. */
+bool ReplaceMatches(const unsigned char* in, size_t start, const CodeLengths& code, const LZ77Store& tokens, LZ77Store* result) {
   const Prices prices(code);
-  LZ77Store result;
-  result.reserve(tokens->size() + tokens->size() / 8);
   bool changed = false;
-  for (const LZ77Token t : *tokens) {
+  for (size_t i = 0; i < tokens.size(); i++) {
+    const LZ77Token t = tokens[i];
     bool replace = false;
     if (t.dist && t.litlen <= 12) {
       float price = 0;
@@ -78,14 +70,17 @@ bool ReplaceMatches(const unsigned char* in, size_t start, const CodeLengths& co
       replace &= price < prices.Match(t.litlen, t.dist);
     }
     if (replace) {
-      for (unsigned k = 0; k < t.litlen; k++) result.push_back({in[start + k], 0});
-      changed = true;
-    } else {
-      result.push_back(t);
+      if (!changed) {
+        result->reserve(tokens.size() + tokens.size() / 8);
+        result->assign(tokens.begin(), tokens.begin() + i);
+        changed = true;
+      }
+      for (unsigned k = 0; k < t.litlen; k++) result->push_back({in[start + k], 0});
+    } else if (changed) {
+      result->push_back(t);
     }
     start += t.length();
   }
-  if (changed) tokens->swap(result);
   return changed;
 }
 
@@ -289,7 +284,7 @@ class Refiner {
   }
 
   /* Finds the final encoding of the tokens. */
-  Block Encode(size_t start, const LZ77Store& tokens) const;
+  Block Encode(size_t start, LZ77Store tokens) const;
 
   /* Improves the final encoding with a slower search. */
   void ImproveCode(Block* block) const;
@@ -443,26 +438,34 @@ void Refiner::Split(const RefinedBlock& block, std::vector<RefinedBlock>* result
   Split(best[1], result);
 }
 
-Block Refiner::Encode(size_t start, const LZ77Store& tokens) const {
+Block Refiner::Encode(size_t start, LZ77Store tokens) const {
   Block block;
   block.start = start;
-  block.tokens = tokens;
-  for (unsigned i = 0; i < options_.replaceCodes; i++) {
-    if (!ReplaceMatches(in_, start, GetTokenCodeLengths(block.tokens), &block.tokens)) break;
-  }
+  block.tokens = std::move(tokens);
   SymbolCounts counts;
   CountSymbols(block.tokens.data(), block.tokens.size(), &counts);
+  CodeLengths fixed;
+  GetFixedCodeLengths(&fixed);
+  const size_t fixedsize = 3 + GetSymbolSize(counts, fixed);
+
+  GetCodeLengths(counts, &block.lengths);
+  LZ77Store original, changed;
+  for (unsigned i = 0; i < options_.replaceCodes; i++) {
+    if (!ReplaceMatches(in_, start, block.lengths, block.tokens, &changed)) break;
+    if (!i) original.swap(block.tokens);
+    block.tokens.swap(changed);
+    CountSymbols(block.tokens.data(), block.tokens.size(), &counts);
+    GetCodeLengths(counts, &block.lengths);
+  }
   if (options_.advanced) GetBestCodeLengths(counts, &block.lengths);
-  else GetCodeLengths(counts, &block.lengths);
-  GetBestTreeEncoding(block.lengths, options_.applecompat, &block.tree);
+  GetBestTreeEncoding(block.lengths, options_.applecompat, options_.fast > 2, &block.tree);
   block.size = 3 + block.tree.size + GetSymbolSize(counts, block.lengths);
 
-  const size_t fixedsize = GetFixedBlockSize(tokens.data(), tokens.size());
   block.fixed = fixedsize <= block.size;
   if (block.fixed) {
     block.size = fixedsize;
-    block.tokens = tokens;
-    GetFixedCodeLengths(&block.lengths);
+    if (!original.empty()) block.tokens.swap(original);
+    block.lengths = fixed;
   }
   return block;
 }
@@ -601,7 +604,7 @@ void RefineBlocks(const ZopfliOptions& options, const unsigned char* in, std::ve
   RunJobs(refined.size(), threads, [&](size_t i) {
     refined[i].start = (*blocks)[i].start;
     refined[i].tokens = std::move((*blocks)[i].tokens);
-    refiner.Update(&refined[i]);
+    if (thorough || refined.size() > 1) refiner.Update(&refined[i]);
   });
   refiner.Join(&refined);
 
@@ -618,8 +621,8 @@ void RefineBlocks(const ZopfliOptions& options, const unsigned char* in, std::ve
     } else {
       split.push_back(std::move(refined[i]));
     }
-    for (const RefinedBlock& block : split) {
-      parts[i].push_back(refiner.Encode(block.start, block.tokens));
+    for (RefinedBlock& block : split) {
+      parts[i].push_back(refiner.Encode(block.start, thorough ? LZ77Store(block.tokens) : std::move(block.tokens)));
       if (thorough) refiner.AvoidRareLengths(block, &parts[i].back());
     }
   });

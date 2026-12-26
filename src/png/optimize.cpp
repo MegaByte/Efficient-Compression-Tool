@@ -54,19 +54,22 @@ struct Fingerprint {
 };
 
 /* The size of a zlib stream from zlib. */
-size_t GetZlibSize(const Bytes& data, const DeflateSize::Settings& settings) {
-  if (data.size() > DeflateSize::kMaxSize) return SIZE_MAX / 2;
-  Bytes padded(data.size() + DeflateSize::kPadding);
-  std::copy(data.begin(), data.end(), padded.begin());
+size_t GetZlibSize(Bytes* data, const DeflateSize::Settings& settings) {
+  const size_t size = data->size();
+  if (size > DeflateSize::kMaxSize) return SIZE_MAX / 2;
+  data->resize(size + DeflateSize::kPadding);
   DeflateSize zlib(settings, 0);
-  zlib.Start(padded.data());
-  return zlib.Finish(data.size()) / 2048 + 6;
+  zlib.Start(data->data());
+  const size_t result = zlib.Finish(size) / 2048 + 6;
+  data->resize(size);
+  return result;
 }
 
 /* Returns the highest index of a pixel, for an image with a palette. */
 unsigned GetLastIndex(const Bytes& pixels, const Header& header) {
   const unsigned depth = header.mode.depth;
   const size_t rowbytes = header.mode.RowBytes(header.w);
+  if (depth == 8) return *std::max_element(pixels.begin(), pixels.end());
   unsigned last = 0;
   for (size_t y = 0; y < header.h; y++) {
     const unsigned char* row = &pixels[y * rowbytes];
@@ -108,7 +111,7 @@ class StillImage {
   /* Whether the color of hidden pixels can change. */
   bool Clean(FilterStrategy strategy) const { return hidden_ && !options_.Strict && !frames_ && strategy != FILTER_GIVEN; }
   void ReadMetadata();
-  const Bytes& GetPixels(FilterStrategy strategy, Bytes* cleaned) const;
+  Pixels GetPixels(FilterStrategy strategy, Bytes* cleaned) const;
   void RankModes();
   void AddTrial(FilterStrategy strategy, const ColorMode& mode) { trials_.push_back({strategy, mode, {}, 0}); }
   void AddTrials(FilterStrategy strategy);
@@ -117,12 +120,12 @@ class StillImage {
   void AddSmallTrials();
   FilterStrategy GetUsualStrategy() const;
   Header GetHeader(const ColorMode& mode) const;
-  Bytes Filter(const Bytes& pixels, FilterStrategy strategy, const ColorMode& mode, unsigned scorer, unsigned threads) const;
+  Bytes Filter(const Pixels& pixels, FilterStrategy strategy, const ColorMode& mode, unsigned scorer, unsigned threads) const;
   size_t Estimate(const Trial& trial);
-  size_t Encode(const Trial& trial, const ECTOptions& options, unsigned threads);
+  size_t Encode(Trial* trial, const ECTOptions& options, unsigned threads);
   void RunRace();
-  ColorMode GetSimilarMode(const Bytes& pixels, bool cleared) const;
-  size_t GetQuickSize(const Bytes& pixels, Trial* trial) const;
+  ColorMode GetSimilarMode(const Pixels& pixels, bool cleared) const;
+  size_t GetQuickSize(const Pixels& pixels, Trial* trial) const;
   void RunFastTrials();
   void RunTrials();
   void AddSortedTrials();
@@ -135,12 +138,18 @@ class StillImage {
   const char* name_;
   const Bytes& png_;
   ECTOptions options_;
-  const unsigned threads_;
+  unsigned threads_;
   const unsigned level_;
 
   Header header_;
   unsigned depth_;     // of the decoded pixels
-  Bytes pixels_;       // RGBA
+  /* In RGBA. Empty for a file with a palette, unless it is thorough. */
+  Bytes pixels_;
+  /* The same with up to 256 colors, see Pixels. Files with a palette have these from the start, and
+     others after the ranking. */
+  Bytes indexes_;
+  ColorMode colors_;       // empty if only the cleaned ones are known
+  ColorMode cleancolors_;  // with another color for hidden pixels
   Bytes filters_;      // the filter types of the file
   unsigned lastindex_ = 0;  // the highest index of a pixel, if the file has a palette
   bool unusual_;       // whether the file has a color profile, or something that is often wrong
@@ -151,7 +160,10 @@ class StillImage {
   bool hidden_;        // whether there are fully transparent pixels
   bool reduced_ = false;  // whether 8 bits per sample are enough, although the file has 16
   Metadata metadata_;
+  Bytes cleaned_;      // the result of GetPixels() for most filter strategies, if it is not pixels_
+  ColorStats stats_;   // the colors of these pixels
   std::vector<RankedMode> ranked_;
+  ColorMode filemode_;  // that of the file, if the ranking includes it
   std::vector<Trial> trials_;
 
   struct Known {
@@ -182,11 +194,17 @@ void StillImage::ReadMetadata() {
 
 /* Returns the pixels to encode with this filter strategy. If hidden ones have to change, the result
    is in cleaned. */
-const Bytes& StillImage::GetPixels(FilterStrategy strategy, Bytes* cleaned) const {
-  if (!Clean(strategy)) return pixels_;
+Pixels StillImage::GetPixels(FilterStrategy strategy, Bytes* cleaned) const {
+  const bool clean = Clean(strategy);
+  const ColorMode& colors = clean ? cleancolors_ : colors_;
+  if (!colors.palette.empty()) return {indexes_.data(), colors};
+  const ColorMode raw(RGBA, depth_);
+  if (!clean) return {pixels_.data(), raw};
+  if (strategy > FILTER_PAETH) strategy = FILTER_SUB;
+  if (strategy == FILTER_SUB && !cleaned_.empty()) return {cleaned_.data(), raw};
   *cleaned = pixels_;
-  CleanHiddenPixels(cleaned, depth_, header_.w, header_.h, strategy <= FILTER_PAETH ? strategy : FILTER_SUB, 256, true);
-  return *cleaned;
+  CleanHiddenPixels(cleaned, depth_, header_.w, header_.h, strategy, 256, true);
+  return {cleaned->data(), raw};
 }
 
 void StillImage::RankModes() {
@@ -195,13 +213,40 @@ void StillImage::RankModes() {
   if (frames_) search.fixed = &header_.mode;
   if (thorough_) {
     search.orders = std::max(level_ < 3 ? 8u : level_ < 5 ? 16u : 32u, options_.palette_sort);
+  } else if (level_ < 2) {
+    search.orders = 4;
+    search.colorpixels = 16;
+    search.maxpixels = 16000;
   } else {
-    search.orders = level_ < 2 ? 4 : level_ > 4 ? 32 : small_ ? 16 : 8;
+    search.orders = level_ > 4 ? 32 : small_ ? 16 : 8;
     search.maxpixels = level_ < 5 ? 50000 : 100000;
   }
   search.threads = threads_;
-  Bytes cleaned;
-  ranked_ = RankColorModes(GetPixels(FILTER_SUB, &cleaned).data(), header_.w, header_.h, depth_, search);
+  search.stats = &stats_;
+  if (level_ < 2 && header_.mode.type == PALETTE && !frames_) {
+    /* Also try the order of the file. */
+    filemode_ = GetSimilarMode(GetPixels(FILTER_SUB, 0), false);
+    const Bytes& colors = cleancolors_.palette;
+    for (size_t i = 0; i < colors.size() && Clean(FILTER_SUB); i += 4) {
+      if (colors[i + 3]) continue;
+      for (size_t k = 0; k < filemode_.palette.size(); k += 4) {
+        if (!filemode_.palette[k + 3]) memcpy(&filemode_.palette[k], &colors[i], 4);
+      }
+      break;
+    }
+    if (filemode_.type == PALETTE) search.known = &filemode_;
+  }
+  Bytes cleaned, indexes;
+  search.indexes = &indexes;
+  ranked_ = RankColorModes(GetPixels(FILTER_SUB, &cleaned), header_.w, header_.h, search);
+  if (indexes_.empty() && !indexes.empty()) {
+    indexes_.swap(indexes);
+    cleancolors_ = ColorMode(PALETTE, 8);
+    cleancolors_.palette = stats_.palette;
+    if (!Clean(FILTER_SUB)) colors_ = cleancolors_;
+  } else if (indexes_.empty()) {
+    cleaned_.swap(cleaned);
+  }
 }
 
 /* Adds trials for the best color modes with this filter strategy. */
@@ -273,7 +318,7 @@ void StillImage::AddSmallTrials() {
 /* The filter strategy for images that are better with filters. */
 FilterStrategy StillImage::GetUsualStrategy() const {
   if (options_.Allfilterscheap) return FILTER_ALL_INCREMENTAL;
-  return level_ < 2 ? FILTER_ENTROPY : thorough_ ? FILTER_DEFAULT : FILTER_FAST;
+  return level_ < 2 ? FILTER_SUM_SIGNED : thorough_ ? FILTER_DEFAULT : FILTER_FAST;
 }
 
 Header StillImage::GetHeader(const ColorMode& mode) const {
@@ -284,11 +329,11 @@ Header StillImage::GetHeader(const ColorMode& mode) const {
 }
 
 /* Returns the data to compress. scorer is for the genetic search, see GeneticSettings. */
-Bytes StillImage::Filter(const Bytes& pixels, FilterStrategy strategy, const ColorMode& mode, unsigned scorer, unsigned threads) const {
+Bytes StillImage::Filter(const Pixels& pixels, FilterStrategy strategy, const ColorMode& mode, unsigned scorer, unsigned threads) const {
   FilterSettings settings = GetEncoderSettings(options_, strategy, threads).filter;
   settings.genetic.scorer = scorer;
   settings.types = strategy == FILTER_GENETIC ? population_.data() : filters_.data();
-  return FilterPixels(pixels.data(), ColorMode(RGBA, depth_), GetHeader(mode), settings, Clean(strategy));
+  return FilterPixels(pixels.data, pixels.mode, GetHeader(mode), settings, Clean(strategy));
 }
 
 /* Returns the approximate size of the file with this data. */
@@ -312,9 +357,9 @@ size_t StillImage::Estimate(const Trial& trial) {
 
 /* Compresses the data with the final settings, and updates the best result. Different strategies
    often lead to the same data, which is only compressed once. Returns the size of the file. */
-size_t StillImage::Encode(const Trial& trial, const ECTOptions& options, unsigned threads) {
-  const Bytes& filtered = trial.filtered;
-  const Header header = GetHeader(trial.mode);
+size_t StillImage::Encode(Trial* trial, const ECTOptions& options, unsigned threads) {
+  Bytes& filtered = trial->filtered;
+  const Header header = GetHeader(trial->mode);
   const Fingerprint fingerprint(filtered);
   /* With threads, the blocks are independent of each other, so the result is another one. */
   const bool independent = options.DeflateMultithreading > 1;
@@ -326,7 +371,8 @@ size_t StillImage::Encode(const Trial& trial, const ECTOptions& options, unsigne
       if (size >= best_.size()) return size;
     }
   }
-  const Bytes idat = MakeZlib(GetEncoderSettings(options, trial.strategy, threads).deflate(filtered.data(), filtered.size()), filtered.data(), filtered.size());
+  const Bytes deflated = GetEncoderSettings(options, trial->strategy, threads).deflate(&filtered);
+  const Bytes idat = MakeZlib(deflated, filtered.data(), filtered.size());
   Bytes result = MakeFile(header, idat);
   const size_t size = result.size();
   std::lock_guard<std::mutex> lock(mutex_);
@@ -334,7 +380,7 @@ size_t StillImage::Encode(const Trial& trial, const ECTOptions& options, unsigne
   /* The order in which threads finish must not matter. */
   if (best_.empty() || size < best_.size() || (size == best_.size() && result < best_)) {
     best_.swap(result);
-    bestmode_ = trial.mode;
+    bestmode_ = trial->mode;
   }
   return size;
 }
@@ -373,9 +419,10 @@ void StillImage::RunRace() {
 }
 
 /* Returns the color mode that is closest to that of the file. cleared is whether hidden pixels are black. */
-ColorMode StillImage::GetSimilarMode(const Bytes& pixels, bool cleared) const {
+ColorMode StillImage::GetSimilarMode(const Pixels& pixels, bool cleared) const {
   if (frames_) return header_.mode;
-  const ColorStats stats = GetColorStats({{pixels.data(), (size_t)header_.w * header_.h}}, depth_);
+  /* Without hidden pixels, the ranking had the same colors. */
+  const ColorStats stats = !Clean(FILTER_NONE) && !ranked_.empty() ? stats_ : GetColorStats(pixels, (size_t)header_.w * header_.h);
   ColorMode mode = GetSimpleMode(stats, header_.w, header_.h, 3, GetColorFamily(metadata_, header_.mode.type));
   if (mode.type != PALETTE) return mode;
   if (header_.mode.type == PALETTE) {
@@ -402,45 +449,60 @@ ColorMode StillImage::GetSimilarMode(const Bytes& pixels, bool cleared) const {
 
 /* Returns the size of the image data from zlib, and sets trial.filtered. This does not take long, but
    shows whether filters help. */
-size_t StillImage::GetQuickSize(const Bytes& pixels, Trial* trial) const {
+size_t StillImage::GetQuickSize(const Pixels& pixels, Trial* trial) const {
   trial->filtered = Filter(pixels, trial->strategy, trial->mode, 0, threads_);
-  if (level_ == 2) return GetZlibSize(trial->filtered, {false, 4, 6, 32, 32, true, 15, 8, true});
-  return GetZlibSize(trial->filtered, {true, 8, 16, 32, 32, true, 15, 8, level_ > 1 || trial->strategy == FILTER_NONE});
+  if (level_ == 2) return GetZlibSize(&trial->filtered, {false, 4, 6, 32, 32, true, 15, 8, true});
+  return GetZlibSize(&trial->filtered, {true, 8, 16, 32, level_ > 1 ? 32u : 8u, true, 15, 8, level_ > 1 || trial->strategy == FILTER_NONE});
 }
 
 /* Encodes the best trial, or the color mode that is closest to that of the file. The ranking is only a
    rough estimate, so it can miss that the file is good already. */
 void StillImage::RunFastTrials() {
-  Bytes pixels(pixels_);
   const bool clear = Clean(FILTER_NONE);
-  if (clear) ClearHiddenPixels(&pixels, depth_);
+  Bytes cleared;
+  Pixels pixels;
+  if (clear && indexes_.empty()) {
+    cleared = pixels_;
+    ClearHiddenPixels(&cleared, depth_);
+    pixels = {cleared.data(), ColorMode(RGBA, depth_)};
+  } else {
+    pixels = GetPixels(FILTER_NONE, &cleared);
+    if (clear) ClearHiddenPixels(&pixels.mode.palette, 8);
+  }
   const ColorMode mode = GetSimilarMode(pixels, clear);
   size_t sizes[2] = {SIZE_MAX, SIZE_MAX};
   for (const RankedMode& ranked : ranked_) sizes[ranked.filtered] = std::min(sizes[ranked.filtered], ranked.size);
-  /* With larger differences, the ranking is almost always right about whether filters help. */
-  const auto unlikely = [&](bool filtered) {return sizes[filtered] / 8 * 7 > sizes[!filtered];};
+  const auto likely = [&](bool filtered) {
+    /* With larger differences, the ranking is almost always right about whether filters help. For a
+       palette, it often overestimates that. */
+    if (sizes[filtered] / 40 * (mode.type == PALETTE && !filtered ? 32 : 35) > sizes[!filtered]) return false;
+    /* This is also the case for the order of the palette. */
+    return filemode_.type != PALETTE || filtered != ranked_[0].filtered || std::none_of(ranked_.begin(), ranked_.end(), [&](const RankedMode& ranked) {
+      return ranked.mode == filemode_ && ranked.filtered == filtered && ranked.size - ranked.size / 32 > ranked_[0].size;
+    });
+  };
 
   std::vector<Trial> trials;
-  if (!unlikely(false)) trials.push_back({FILTER_NONE, mode, {}, 0});
-  if (!unlikely(true)) trials.push_back({FILTER_SUM_SIGNED, mode, {}, 0});
+  if (likely(false)) trials.push_back({FILTER_NONE, mode, {}, 0});
+  if (likely(true)) trials.push_back({FILTER_SUM_SIGNED, mode, {}, 0});
   const size_t similar = trials.size();
   AddBestTrials(1, SIZE_MAX, false);
-  if (trials_[0].strategy != FILTER_NONE || !(trials_[0].mode == mode)) trials.push_back(trials_[0]);
+  const auto same = [&](const Trial& trial) {return trial.strategy == trials_[0].strategy && trial.mode == trials_[0].mode;};
+  if (std::none_of(trials.begin(), trials.end(), same)) trials.push_back(trials_[0]);
   trials_.clear();
-  if (trials.size() == 1) {
-    trials[0].filtered = Filter(pixels, trials[0].strategy, mode, 0, threads_);
-    Encode(trials[0], options_, threads_);
-    return;
-  }
+  size_t best = 0;
   RunJobs(trials.size(), threads_, [&](size_t i) {
     Trial& trial = trials[i];
     Bytes cleaned;
-    trial.size = GetQuickSize(i < similar ? pixels : GetPixels(trial.strategy, &cleaned), &trial) + MakeFile(GetHeader(trial.mode), {}).size();
+    const Pixels& source = i < similar ? pixels : GetPixels(trial.strategy, &cleaned);
+    if (trials.size() > 1) trial.size = GetQuickSize(source, &trial) + MakeFile(GetHeader(trial.mode), {}).size();
+    else trial.filtered = Filter(source, trial.strategy, trial.mode, 0, threads_);
   });
-  size_t best = similar > 1 && trials[1].size < trials[0].size;
-  /* Small differences can be wrong. */
-  if (trials.size() > similar && trials[similar].size + trials[similar].size / 200 < trials[best].size) best = similar;
-  Encode(trials[best], options_, threads_);
+  for (size_t i = 1; i < trials.size(); i++) {
+    /* Small differences to the ranked one can be wrong. */
+    if (trials[i].size + (i < similar ? 0 : trials[i].size / 200) < trials[best].size) best = i;
+  }
+  Encode(&trials[best], options_, threads_);
 }
 
 /* Adds trials for the best palettes of the ranking. Stops when the estimates for several in a row are
@@ -484,7 +546,7 @@ void StillImage::RunTrials() {
   workers = std::min<size_t>(threads_, trials_.size());
   ECTOptions options(options_);
   if (workers > 1) options.DeflateMultithreading = 0;
-  RunJobs(trials_.size(), workers, [&](size_t i) {Encode(trials_[i], options, threads_ / workers);});
+  RunJobs(trials_.size(), workers, [&](size_t i) {Encode(&trials_[i], options, threads_ / workers);});
   trials_.clear();
 }
 
@@ -495,12 +557,13 @@ void StillImage::RunTrials() {
    Appends the color modes to modes. */
 StillImage::Usual StillImage::RunUsualModes(FilterStrategy strategy, unsigned scorer, const ECTOptions& options, unsigned threads, std::vector<ColorMode>* modes) {
   const size_t w = header_.w, h = header_.h, numpixels = w * h;
-  Bytes pixels(pixels_);
+  Bytes cleaned;
   if (Clean(strategy)) {
+    cleaned = pixels_;
     const size_t maxcolors = numpixels < 24 ? 0 : std::min<size_t>(256, (numpixels / 2 - 12) / 4);
-    CleanHiddenPixels(&pixels, depth_, w, h, strategy <= FILTER_PAETH ? strategy : FILTER_SUB, maxcolors, false);
+    CleanHiddenPixels(&cleaned, depth_, w, h, strategy <= FILTER_PAETH ? strategy : FILTER_SUB, maxcolors, false);
   }
-  const ColorMode raw(RGBA, depth_);
+  const Pixels pixels = {cleaned.empty() ? pixels_.data() : cleaned.data(), ColorMode(RGBA, depth_)};
   Usual best = {SIZE_MAX, {}, {}};
   /* Returns whether this is the smallest result. */
   const auto update = [&](const Trial& trial, size_t size) {
@@ -511,9 +574,10 @@ StillImage::Usual StillImage::RunUsualModes(FilterStrategy strategy, unsigned sc
     return true;
   };
   const auto run = [&](const ColorMode& mode) {
-    const Trial trial = {strategy, mode, Filter(pixels, strategy, mode, scorer, threads), 0};
+    Trial trial = {strategy, mode, Filter(pixels, strategy, mode, scorer, threads), 0};
     Estimate(trial);
-    update(trial, Encode(trial, options, threads));
+    const size_t size = Encode(&trial, options, threads);
+    update(trial, size);
   };
   if (strategy == FILTER_GIVEN || frames_) {
     run(header_.mode);
@@ -521,7 +585,7 @@ StillImage::Usual StillImage::RunUsualModes(FilterStrategy strategy, unsigned sc
   }
 
   const ColorFamily family = GetColorFamily(metadata_, header_.mode.type);
-  const ColorStats stats = GetColorStats({{pixels.data(), numpixels}}, depth_);
+  const ColorStats stats = GetColorStats(pixels, numpixels);
   const ColorMode simple = GetSimpleMode(stats, w, h, options_.Mode == 2 ? 6 : options_.Mode < 8 ? 3 : 2, family);
   run(simple);
   if (simple.type != PALETTE) return best;
@@ -532,7 +596,7 @@ StillImage::Usual StillImage::RunUsualModes(FilterStrategy strategy, unsigned sc
   wide.depth = 8;
   if (count && stats.numcolors > 1) {
     Bytes indexes(numpixels);
-    Convert(pixels.data(), raw, indexes.data(), wide, w, h);
+    Convert(pixels.data, pixels.mode, indexes.data(), wide, w, h);
     const PaletteStats palette(wide, indexes.data(), w, h);
     std::vector<unsigned> numbers;
     for (unsigned i = 0; i < kNumVariedOrders && numbers.size() < count; i++) {
@@ -560,7 +624,7 @@ StillImage::Usual StillImage::RunUsualModes(FilterStrategy strategy, unsigned sc
         for (unsigned char color : orders[k]) trial.mode.palette.insert(trial.mode.palette.end(), palette.color(color), palette.color(color) + 4);
         trial.filtered = Filter(pixels, strategy, trial.mode, scorer, threads / workers);
         Estimate(trial);
-        sizes[k] = Encode(trial, shared, threads / workers);
+        sizes[k] = Encode(&trial, shared, threads / workers);
       });
       for (size_t k = 0; k < step; k++) without = update(trials[k], sizes[k]) ? 0 : without + 1;
       i += step;
@@ -594,9 +658,10 @@ void StillImage::RunUsualTrials() {
     /* Whether filters help. Earlier versions of ECT made the same test, and only encoded what was
        better. With another color type than that of the file, theirs could be different, so then it
        only counts if the difference is large. */
-    const ColorMode mode = GetSimilarMode(pixels_, false);
+    const Pixels pixels = {pixels_.data(), ColorMode(RGBA, depth_)};
+    const ColorMode mode = GetSimilarMode(pixels, false);
     Trial plain = {FILTER_NONE, mode, {}, 0}, filtered = {FILTER_SUM_SIGNED, mode, {}, 0};
-    const size_t plainsize = GetQuickSize(pixels_, &plain), filteredsize = GetQuickSize(pixels_, &filtered);
+    const size_t plainsize = GetQuickSize(pixels, &plain), filteredsize = GetQuickSize(pixels, &filtered);
     const bool same = mode.type == header_.mode.type;
     const auto larger = [same](size_t a, size_t b) {return a > (same ? b : b + b / 4 + 500);};
     const bool use_plain = unusual_ || !larger(plainsize, filteredsize);
@@ -650,6 +715,9 @@ void StillImage::RunGeneticTrials() {
     pixels.resize(pixels_.size() / 2);
     Convert(pixels_.data(), ColorMode(RGBA, 16), pixels.data(), ColorMode(RGBA, 8), header_.w, header_.h);
     pixels.swap(pixels_);
+    cleaned_.clear();
+    indexes_.clear();
+    colors_ = cleancolors_ = ColorMode();
     depth_ = 8;
   }
   /* Which of the three ways to estimate the size works best depends on the image. */
@@ -658,7 +726,8 @@ void StillImage::RunGeneticTrials() {
     RunUsualModes(FILTER_GENETIC, scorer, options_, threads_, &modes);
     if (!Clean(FILTER_GENETIC) && std::count(modes.begin(), modes.end(), mode)) continue;
     Bytes cleaned;
-    Encode({FILTER_GENETIC, mode, Filter(GetPixels(FILTER_GENETIC, &cleaned), FILTER_GENETIC, mode, scorer, threads_), 0}, options_, threads_);
+    Trial trial = {FILTER_GENETIC, mode, Filter(GetPixels(FILTER_GENETIC, &cleaned), FILTER_GENETIC, mode, scorer, threads_), 0};
+    Encode(&trial, options_, threads_);
   }
   if (reduced_) {
     pixels.swap(pixels_);
@@ -678,15 +747,26 @@ Bytes StillImage::GetKept() const {
 /* Decodes the result and compares it with the original. */
 bool StillImage::Verify(const Bytes& result) const {
   Header header;
-  Bytes pixels;
-  if (DecodeRGBA(result, depth_, &header, &pixels) || header.w != header_.w || header.h != header_.h) return false;
-  if (pixels == pixels_) return true;
-  if (options_.Strict || frames_) return false;
+  Bytes stored;
+  if (Decode(result, &header, &stored) || header.w != header_.w || header.h != header_.h) return false;
+  const ColorMode raw(RGBA, depth_);
+  const size_t storedbytes = header.mode.RowBytes(header.w), rowbytes = raw.RowBytes(header.w);
   const size_t pixel = depth_ / 2, alpha = pixel / 4 * 3;
-  for (size_t i = 0; i < pixels.size(); i += pixel) {
-    const unsigned char* a = &pixels_[i];
-    const unsigned char* b = &pixels[i];
-    if (memcmp(a, b, pixel) && (a[alpha] || a[pixel - 1] || b[alpha] || b[pixel - 1])) return false;
+  /* Some rows at a time, so that the pixels stay in the cache. */
+  const size_t step = 65536 / rowbytes + 1;
+  Bytes pixels(step * rowbytes), original(pixels_.empty() ? pixels.size() : 0);
+  for (size_t y = 0; y < header.h; y += step) {
+    const size_t rows = std::min(step, header.h - y);
+    if (pixels_.empty()) Convert(&indexes_[y * header.w], colors_, original.data(), raw, header.w, rows);
+    const unsigned char* const before = pixels_.empty() ? original.data() : &pixels_[y * rowbytes];
+    Convert(&stored[y * storedbytes], header.mode, pixels.data(), raw, header.w, rows);
+    if (!memcmp(before, pixels.data(), rows * rowbytes)) continue;
+    if (options_.Strict || frames_) return false;
+    for (size_t i = 0; i < rows * rowbytes; i += pixel) {
+      const unsigned char* a = before + i;
+      const unsigned char* b = &pixels[i];
+      if (memcmp(a, b, pixel) && (a[alpha] || a[pixel - 1] || b[alpha] || b[pixel - 1])) return false;
+    }
   }
   return true;
 }
@@ -702,13 +782,23 @@ bool StillImage::Optimize(Bytes* result) {
   unusual_ = HasChunk(png_, "iCCP") || (header_.mode.type == PALETTE && lastindex_ >= header_.mode.NumColors());
   for (const char* chunk : {"bKGD", "hIST", "sBIT"}) unusual_ |= HasChunk(png_, chunk);
   thorough_ = IsExhaustive(options_);
+  /* To start threads would take longer than what they do. */
+  if (level_ < 2 && (size_t)header_.w * header_.h < 32768) threads_ = 1;
   small_ = !thorough_ && level_ > 1 && (size_t)header_.w * header_.h <= 16384;
   depth_ = header_.mode.depth == 16 ? 16 : 8;
   const ColorMode raw(RGBA, depth_);
-  pixels_.resize(header_.h * raw.RowBytes(header_.w));
-  Convert(stored.data(), header_.mode, pixels_.data(), raw, header_.w, header_.h);
+  if (header_.mode.type == PALETTE) {
+    ReadIndexed(stored.data(), header_.mode, header_.w, header_.h, &indexes_, &colors_);
+    hidden_ = HasHiddenPixels(colors_.palette, 8);
+    cleancolors_ = colors_;
+    if (hidden_) CleanHiddenPixels(&cleancolors_.palette, 8, colors_.NumColors(), 1, FILTER_SUB, 256, true);
+  }
+  if (header_.mode.type != PALETTE || thorough_) {
+    pixels_.resize(header_.h * raw.RowBytes(header_.w));
+    Convert(stored.data(), header_.mode, pixels_.data(), raw, header_.w, header_.h);
+    hidden_ = HasHiddenPixels(pixels_, depth_);
+  }
   Bytes().swap(stored);
-  hidden_ = HasHiddenPixels(pixels_, depth_);
   ReadMetadata();
 
   if (options_.Reuse) {

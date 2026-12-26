@@ -10,11 +10,14 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <memory>
 #include <vector>
 
 struct LZ77Token;
 
 namespace png {
+
+struct MatchTables;
 
 /* Searches for matches like zlib, but only calculates the size of the result. The data can come in
    parts, and several variants of the next part can be compared. All data together must not be
@@ -37,6 +40,8 @@ class DeflateSize {
 
   /* maxpart is the largest size for Try() after the end of the last Add(). */
   DeflateSize(const Settings& settings, size_t maxpart);
+  ~DeflateSize();
+  DeflateSize(DeflateSize&&);
 
   /* Appends the literals and matches to this, for an exact size of lazy matching. */
   void Record(std::vector<LZ77Token>* tokens) { tokens_ = tokens; }
@@ -74,7 +79,7 @@ class DeflateSize {
   template <bool kExact> void AddMatch(unsigned length, unsigned distance);
   template <bool kExact> void FinishBlock();
   void MoveWindow(uint32_t position, uint32_t end);
-  unsigned FindLazy(uint32_t candidate, unsigned best, uint32_t end);
+  unsigned FindLazy(uint32_t position, uint32_t candidate, unsigned best, uint32_t end, uint32_t* match) const;
   template <bool kExact> void RunGreedy(uint32_t end, bool last);
   template <bool kExact> void RunLazy(uint32_t end, bool last);
   void Run(uint32_t end, bool last);
@@ -89,8 +94,7 @@ class DeflateSize {
      outside of the window and do not have to be removed. */
   const unsigned char* data_ = 0;  // the byte at position 0
   uint32_t start_ = 0;
-  /* The last position with each hash, and the one before each position. */
-  std::vector<uint32_t> head_, previous_;
+  std::unique_ptr<MatchTables> tables_;
   State state_;
 };
 

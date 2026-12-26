@@ -23,6 +23,7 @@ Author: jyrki.alakuijala@gmail.com (Jyrki Alakuijala)
 
 #include <string.h>
 
+#include <algorithm>
 #include <memory>
 
 #include "hashchain.h"
@@ -85,6 +86,19 @@ LZ77Symbols::LZ77Symbols(const LZ77Token* tokens, size_t numtokens) {
 }
 
 void LZ77Symbols::Count(size_t start, size_t end, SymbolCounts* counts) const {
+  if (end - start < 512) {
+    size_t litlens[512] = {0};
+    size_t dists[kNumDists + 1] = {0};
+    for (size_t i = start; i < end; i++) {
+      litlens[litlens_[i] & 511]++;
+      dists[dists_[i]]++;
+    }
+    std::copy(litlens, litlens + kNumLitLens, counts->litlens);
+    counts->litlens[256] = 1;
+    std::copy(dists + 1, dists + kNumDists, counts->dists);
+    counts->dists[kNumDists - 1] = 0;
+    return;
+  }
   size_t litlens[4][kNumLitLens] = {{0}};
   size_t dists[4][kNumDists] = {{0}};
   size_t i = start;
@@ -121,7 +135,8 @@ typedef HashChain<3, 10, 10> Chain3;
 
 /* Finds a match at p that is longer than length, which is at least 3. Returns its length,
 or length if there is none. */
-unsigned FindLongerMatch(Chain4* chain, const unsigned char* p, const unsigned char* end, unsigned length, unsigned* dist) {
+unsigned FindLongerMatch(Chain4* chain, int attempts, const unsigned char* p, const unsigned char* end, unsigned length,
+                         unsigned* dist) {
   chain->InsertUpTo(p);
   const uint32_t limit = chain->Limit(p);
   uint32_t index = chain->Last(p);
@@ -130,7 +145,7 @@ unsigned FindLongerMatch(Chain4* chain, const unsigned char* p, const unsigned c
   const uint32_t first4 = ECTLoadU32(p);
   uint32_t last4 = ECTLoadU32(p + length - 3);
 
-  for (int attempts = 650; index >= limit && attempts; attempts--) {
+  for (; index >= limit && attempts; attempts--) {
     const unsigned char* match = chain->Pointer(index);
     if (ECTLoadU32(match + length - 3) == last4 && ECTLoadU32(match) == first4) {
       const unsigned found = GetMatch(p + 2, match + 2, end) - p;
@@ -169,6 +184,8 @@ LZ77Symbols::LZ77Symbols(const ZopfliOptions& options, const unsigned char* in, 
     Chain4(&in[start > 32768 ? start - 32768 : 0]),
     Chain3(&in[start > 1024 ? start - 1024 : 0])});
 
+  const int attempts = options.fast > 3 ? 16 : 650;
+
   /* The match of the previous position, if it is not certain yet whether to use it. */
   unsigned prevlength = 0;
   unsigned prevdist = 0;
@@ -179,8 +196,8 @@ LZ77Symbols::LZ77Symbols(const ZopfliOptions& options, const unsigned char* in, 
     unsigned length = 0;
     unsigned dist = 0;
     if (left > minlength) {
-      length = FindLongerMatch(&finders->chain4, &in[i], &in[i + (left < ZOPFLI_MAX_MATCH ? left : ZOPFLI_MAX_MATCH)],
-                               minlength, &dist);
+      length = FindLongerMatch(&finders->chain4, attempts, &in[i],
+                               &in[i + (left < ZOPFLI_MAX_MATCH ? left : ZOPFLI_MAX_MATCH)], minlength, &dist);
     }
     if (!dist) {
       length = 0;

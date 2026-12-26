@@ -138,6 +138,12 @@ struct LengthSequence {
   unsigned char lengths[kNumLitLens + kNumDists];
   unsigned size;
   unsigned hlit, hdist;
+  /* The runs of equal lengths. */
+  struct Run {
+    unsigned char length;
+    uint16_t count;
+  } runs[kNumLitLens + kNumDists];
+  unsigned numruns = 0;
 
   explicit LengthSequence(const CodeLengths& code) : hlit(29), hdist(29) {
     while (hlit && !code.litlens[256 + hlit]) hlit--;
@@ -145,6 +151,10 @@ struct LengthSequence {
     std::copy(code.litlens, code.litlens + 257 + hlit, lengths);
     std::copy(code.dists, code.dists + hdist + 1, lengths + 257 + hlit);
     size = 257 + hlit + hdist + 1;
+    for (unsigned i = 0, count; i < size; i += count) {
+      for (count = 1; i + count < size && lengths[i + count] == lengths[i];) count++;
+      runs[numruns++] = {lengths[i], (uint16_t)count};
+    }
   }
 };
 
@@ -157,15 +167,15 @@ enum {
   SPLIT_7 = 16  /* 7 repetitions as 4 + 3 instead of 6 + 1 */
 };
 
+/* The most lengths of these symbols that GetBestTreeEncoding() remembers. */
+enum { MAX_KNOWN = 64 };
+
 /* Encodes the lengths with the longest repetitions, and calls emit(symbol, extra, times). */
 template <class Emit>
 void EncodeSimple(const LengthSequence& sequence, unsigned flags, const Emit& emit) {
-  for (unsigned i = 0; i < sequence.size;) {
-    const unsigned length = sequence.lengths[i];
-    unsigned count = 1;
-    while (i + count < sequence.size && sequence.lengths[i + count] == length) count++;
-    i += count;
-
+  for (unsigned i = 0; i < sequence.numruns; i++) {
+    const unsigned length = sequence.runs[i].length;
+    unsigned count = sequence.runs[i].count;
     if (!length) {
       for (; flags & USE_18 && count >= 11; count -= std::min(count, 138u)) {
         emit(18, std::min(count, 138u) - 11, 1);
@@ -223,15 +233,27 @@ void FindTreeEncoding(const LengthSequence& sequence, const unsigned* prices, bo
   const Step* const afterzeros = applecompat ? others : steps;
 
   unsigned zeros = 0;
+  /* The positions that an 18 can lead to and that can still be the best ones, sorted by position.
+  Their costs decrease, so the last one is the best. */
+  uint16_t targets[MAX_SIZE + 1];
+  unsigned firsttarget = MAX_SIZE + 1;
+  unsigned lasttarget = MAX_SIZE;
   for (unsigned i = size; i--;) {
     Step best = {prices[lengths[i]] + steps[i + 1].cost, lengths[i], 1};
     auto consider = [&](unsigned symbol, unsigned cost, unsigned length) {
       if (cost < best.cost) best = {cost, (unsigned char)symbol, (unsigned char)length};
     };
     zeros = lengths[i] ? 0 : std::min(zeros + 1, 138u);
-    for (unsigned n = 3; n <= zeros; n++) {
-      if (n <= 10) consider(17, prices[17] + 3 + afterzeros[i + n].cost, n);
-      else consider(18, prices[18] + 7 + afterzeros[i + n].cost, n);
+    for (unsigned n = 3; n <= std::min(zeros, 10u); n++) consider(17, prices[17] + 3 + afterzeros[i + n].cost, n);
+    if (zeros == 11) {
+      firsttarget = MAX_SIZE + 1;
+      lasttarget = MAX_SIZE;
+    }
+    if (zeros >= 11) {
+      while (firsttarget <= lasttarget && afterzeros[targets[firsttarget]].cost >= afterzeros[i + 11].cost) firsttarget++;
+      targets[--firsttarget] = i + 11;
+      while (targets[lasttarget] > i + zeros) lasttarget--;
+      consider(18, prices[18] + 7 + afterzeros[targets[lasttarget]].cost, targets[lasttarget] - i);
     }
     others[i] = best;
     for (unsigned n = 1; i && n <= 6 && i + n <= size && lengths[i + n - 1] == lengths[i - 1]; n++) {
@@ -299,7 +321,11 @@ void GetBestCodeLengths(const SymbolCounts& counts, CodeLengths* best) {
     return size == bestsize;
   };
   for (const SymbolCounts& variant : variants) consider(variant, 15);
-  for (int maxbits = 14; maxbits > 8 && consider(*bestvariant, maxbits); maxbits--) {}
+  /* A limit that is not below the longest length changes nothing. */
+  const auto longest = [&]() {
+    return (int)std::max(*std::max_element(best->litlens, best->litlens + kNumLitLens), *std::max_element(best->dists, best->dists + kNumDists));
+  };
+  for (int maxbits = std::min(longest(), 15) - 1; maxbits > 8 && consider(*bestvariant, maxbits); maxbits--) {}
 }
 
 size_t GetTreeSize(const CodeLengths& lengths, unsigned effort) {
@@ -312,12 +338,16 @@ size_t GetTreeSize(const CodeLengths& lengths, unsigned effort) {
   };
   const LengthSequence sequence(lengths);
   size_t best = SIZE_MAX;
-  for (unsigned i = 0; i < (effort == 0 ? 1 : effort == 1 ? 9 : sizeof(kFlags)); i++) {
-    size_t counts[19] = {0};
+  size_t counts[sizeof(kFlags)][19];
+  const unsigned num = effort == 0 ? 1 : effort == 1 ? 9 : sizeof(kFlags);
+  for (unsigned i = 0; i < num; i++) {
+    std::fill(counts[i], counts[i] + 19, 0);
+    EncodeSimple(sequence, kFlags[i], [&](unsigned symbol, unsigned, unsigned times) {counts[i][symbol] += times;});
+    /* Many of them often have the same symbols. */
+    if (std::any_of(counts, counts + i, [&](const size_t* other) {return std::equal(other, other + 19, counts[i]);})) continue;
     unsigned codelengths[19];
     unsigned hclen;
-    EncodeSimple(sequence, kFlags[i], [&](unsigned symbol, unsigned, unsigned times) {counts[symbol] += times;});
-    best = std::min(best, FinishTreeEncoding(counts, codelengths, &hclen));
+    best = std::min(best, FinishTreeEncoding(counts[i], codelengths, &hclen));
   }
   return best;
 }
@@ -338,12 +368,22 @@ size_t GetFixedBlockSize(const LZ77Token* tokens, size_t numtokens) {
   return 3 + GetSymbolSize(counts, lengths);
 }
 
-void GetBestTreeEncoding(const CodeLengths& lengths, bool applecompat, TreeEncoding* best) {
+void GetBestTreeEncoding(const CodeLengths& lengths, bool applecompat, bool fast, TreeEncoding* best) {
   /* The best symbols depend on their code lengths, and these on the symbols, so this
   alternates between them until nothing improves. The result depends on the start. */
   const LengthSequence sequence(lengths);
   best->size = SIZE_MAX;
+  /* The prices only depend on the lengths of the symbols, and the same ones come up again and again.
+  What followed from these was not smaller than the best one so far. */
+  struct Known {
+    unsigned lengths[19];
+    unsigned next[19];
+    size_t size;
+  } known[MAX_KNOWN];
+  unsigned numknown = 0;
   for (unsigned start = 0; start <= 10; start++) {
+    /* These are most often the best ones. */
+    if (fast && start != 4 && start != 7 && start != 10) continue;
     TreeEncoding encoding;
     size_t counts[19] = {0};
     encoding.hlit = sequence.hlit;
@@ -363,14 +403,25 @@ void GetBestTreeEncoding(const CodeLengths& lengths, bool applecompat, TreeEncod
     }
     encoding.size = FinishTreeEncoding(counts, encoding.lengths, &encoding.hclen);
     if (start == 10) encoding.size = SIZE_MAX;
+    if (encoding.size < best->size) *best = encoding;
 
-    for (;;) {
-      if (encoding.size < best->size) *best = encoding;
-      unsigned prices[19];
-      for (unsigned i = 0; i < 19; i++) prices[i] = encoding.lengths[i] ? encoding.lengths[i] : 15;
-      const size_t lastsize = encoding.size;
-      FindTreeEncoding(sequence, prices, applecompat, &encoding, counts);
-      encoding.size = FinishTreeEncoding(counts, encoding.lengths, &encoding.hclen);
+    for (size_t lastsize = encoding.size;; lastsize = encoding.size) {
+      const Known* const end = &known[numknown];
+      const Known* const same = std::find_if((const Known*)known, end, [&](const Known& k) {return std::equal(k.lengths, k.lengths + 19, encoding.lengths);});
+      if (same != end) {
+        std::copy(same->next, same->next + 19, encoding.lengths);
+        encoding.size = same->size;
+      } else {
+        Known& added = known[numknown < MAX_KNOWN ? numknown++ : MAX_KNOWN - 1];
+        std::copy(encoding.lengths, encoding.lengths + 19, added.lengths);
+        unsigned prices[19];
+        for (unsigned i = 0; i < 19; i++) prices[i] = encoding.lengths[i] ? encoding.lengths[i] : 15;
+        FindTreeEncoding(sequence, prices, applecompat, &encoding, counts);
+        encoding.size = FinishTreeEncoding(counts, encoding.lengths, &encoding.hclen);
+        std::copy(encoding.lengths, encoding.lengths + 19, added.next);
+        added.size = encoding.size;
+        if (encoding.size < best->size) *best = encoding;
+      }
       if (encoding.size >= lastsize) break;
     }
   }
