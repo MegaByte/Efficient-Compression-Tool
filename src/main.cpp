@@ -116,7 +116,8 @@ unsigned GetThreadsPerFile(const ECTOptions& Options){
 #ifdef NOMULTI
     return 1;
 #else
-    return std::max(std::thread::hardware_concurrency() / std::max(Options.FileMultithreading, 1u), 1u);
+    static const unsigned threads = std::thread::hardware_concurrency();
+    return std::max(threads / std::max(Options.FileMultithreading, 1u), 1u);
 #endif
 }
 

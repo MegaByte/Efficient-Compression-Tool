@@ -23,6 +23,8 @@
 #endif
 #ifdef __APPLE__
 #include <copyfile.h>
+#include <sys/acl.h>
+#include <sys/xattr.h>
 #endif
 
 long long filesize(const char* Infile) {
@@ -125,6 +127,28 @@ static std::string UniqueSuffix() {
     return buf;
 }
 
+#ifdef __APPLE__
+/* Copies the extended attributes and the access control list. copyfile() takes a lot of time, and most
+   files have none, or only the short one that the system adds to new files. */
+static void CopyAttributes(const char* from, const char* to, int to_fd) {
+    static const char kProvenance[] = "com.apple.provenance";
+    char names[128], value[128];
+    const ssize_t size = listxattr(from, names, sizeof(names), 0);
+    bool simple = !size || (size == sizeof(kProvenance) && !memcmp(names, kProvenance, sizeof(kProvenance)));
+    if (simple) {
+        errno = 0;
+        acl_t acl = acl_get_file(from, ACL_TYPE_EXTENDED);
+        simple = !acl && errno == ENOENT;
+        if (acl) {acl_free(acl);}
+    }
+    if (simple && size) {
+        const ssize_t length = getxattr(from, kProvenance, value, sizeof(value), 0, 0);
+        simple = length >= 0 && !fsetxattr(to_fd, kProvenance, value, length, 0, 0);
+    }
+    if (!simple) {copyfile(from, to, 0, COPYFILE_ACL | COPYFILE_XATTR);}
+}
+#endif
+
 /* Writes a file that must not exist yet, and removes it again if anything goes
    wrong. With |like| set it takes over the attributes of that file, otherwise
    mode is applied unless it is negative. */
@@ -144,9 +168,11 @@ static int WriteNewFile(const std::string& path, const char* like, int mode, boo
         }
         mode = st.st_mode & 07777;
     }
-    if (mode >= 0 && fchmod(fileno(fp), (mode_t)mode)) {/* not every file system has modes */}
+    struct stat created;
+    if (mode >= 0 && (fstat(fileno(fp), &created) || (created.st_mode & 07777) != (mode_t)mode) &&
+        fchmod(fileno(fp), (mode_t)mode)) {/* not every file system has modes */}
 #ifdef __APPLE__
-    if (like && attributes) {copyfile(like, path.c_str(), 0, COPYFILE_ACL | COPYFILE_XATTR);}
+    if (like && attributes) {CopyAttributes(like, path.c_str(), fileno(fp));}
 #endif
 #endif
     bool failed = size && fwrite(data, 1, size, fp) != size;
