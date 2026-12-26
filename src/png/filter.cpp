@@ -266,10 +266,11 @@ class DeflateRater {
  public:
   enum { kLastFirst = 0 };
 
-  DeflateRater(size_t size, unsigned numrows, bool exact)
+  /* chain is how many positions to compare for a match, without exact. */
+  DeflateRater(size_t size, unsigned numrows, bool exact, unsigned chain = 100)
       : above_(numrows * size), buffer_(above_ + size + DeflateSize::kPadding),
         size_(exact ? DeflateSize::Settings{false, 0, 258, 258, 550, true, WindowBits(above_ + size), 3}
-                    : DeflateSize::Settings{false, 0, 258, 258, 100}, size) {}
+                    : DeflateSize::Settings{false, 0, 258, 258, chain}, size) {}
 
   double Score(const unsigned char* row, size_t size) {
     memcpy(&buffer_[filled_], row, size);
@@ -615,6 +616,81 @@ void UseBest(const ImageRows& image, const FilterSettings& settings, const std::
   std::copy(best.begin(), best.begin() + size, out);
 }
 
+/* Compares the entropy of rows of the same size, faster than EntropyRater. */
+class QuickEntropy {
+ public:
+  explicit QuickEntropy(size_t size) : change_(size) {
+    double last = 0;
+    for (size_t n = 1; n <= size; n++) {
+      const double value = n * std::log2((double)n);
+      change_[n - 1] = (uint32_t)((value - last) * 256 + 0.5);
+      last = value;
+    }
+  }
+
+  /* The entropy is n * log2(n) - sum of c * log2(c) for n bytes that occur c times each. This returns
+     the sum, so the largest result is the best one. */
+  uint64_t Score(const unsigned char* row, size_t size) const {
+    uint32_t counts[256] = {0};
+    uint64_t sum = 0;
+    for (size_t i = 0; i < size; i++) sum += change_[counts[row[i]]++];
+    return sum;
+  }
+
+ private:
+  std::vector<uint32_t> change_;  // how one more occurrence changes the sum
+};
+
+/* Like the better one of FILTER_BRUTE_FORCE_ROWS and FILTER_ENTROPY, but the first one only compares
+   the types that the second one ranks best. */
+void FilterFast(const ImageRows& image, unsigned char* out) {
+  const unsigned kTypes = 3;  // how many to compare
+  const size_t size = image.linebytes + 1, total = image.h * size;
+  std::vector<unsigned char> rows(5 * size), entropy(total + DeflateSize::kPadding), deflate(total + DeflateSize::kPadding);
+  RowFilter filter(image), entropyfilter(image);
+  const QuickEntropy quick(size);
+  DeflateRater rater(size, 2, false, 12);
+  typedef std::pair<uint64_t, unsigned> Ranked;
+  Ranked ranking[5];
+  const auto rank = [&](RowFilter* filter) {
+    for (unsigned type = 0; type < 5; type++) {
+      filter->Filter(type, &rows[type * size]);
+      ranking[type] = {~quick.Score(&rows[type * size], size), type};
+    }
+    std::sort(ranking, ranking + 5);
+  };
+  for (size_t y = 0; y < image.h; y++) {
+    if (image.clean) {
+      /* The colors of hidden pixels depend on the types so far, which are not the same for both. */
+      rank(&entropyfilter);
+      entropyfilter.Next(ranking[0].second);
+      memcpy(&entropy[y * size], &rows[ranking[0].second * size], size);
+    }
+    rank(&filter);
+    if (!image.clean) memcpy(&entropy[y * size], &rows[ranking[0].second * size], size);
+
+    /* The rater needs type 0 first. */
+    Ranked* const none = std::find_if(ranking, ranking + 5, [](const Ranked& r) {return !r.second;});
+    std::rotate(ranking, none, none + 1);
+    std::pair<double, unsigned> best(HUGE_VAL, 0);
+    for (unsigned i = 0; i < kTypes; i++) {
+      const unsigned type = ranking[i].second;
+      best = std::min(best, {rater.Score(&rows[type * size], size), type});
+    }
+    unsigned char* const row = &deflate[y * size];
+    memcpy(row, &rows[best.second * size], size);
+    filter.Next(best.second);
+    rater.Use(row, size);
+  }
+
+  DeflateSize estimate({false, 0, 258, 258, 32}, 0);
+  estimate.Start(entropy.data());
+  const uint64_t entropysize = estimate.Finish(total);
+  estimate.Start(deflate.data());
+  const std::vector<unsigned char>& best = estimate.Finish(total) <= entropysize ? deflate : entropy;
+  std::copy(best.begin(), best.begin() + total, out);
+}
+
 }  // namespace
 
 void FilterImage(const ImageRows& image, const FilterSettings& settings, unsigned char* out) {
@@ -671,7 +747,7 @@ void FilterImage(const ImageRows& image, const FilterSettings& settings, unsigne
               GetImageSettings(0, image.h * (image.linebytes + 1)), out);
       break;
     case FILTER_FAST:
-      UseBest(image, settings, {FILTER_BRUTE_FORCE_ROWS, FILTER_ENTROPY}, {false, 0, 258, 258, 32}, out);
+      FilterFast(image, out);
       break;
     case FILTER_DEFAULT:
       UseBest(image, settings, {FILTER_BRUTE_FORCE, FILTER_BRUTE_FORCE_ROWS, FILTER_ENTROPY}, {false, 0, 258, 258, 32}, out);

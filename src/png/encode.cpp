@@ -65,7 +65,7 @@ Bytes DeflateFast(const unsigned char* in, size_t size, bool short_matches) {
   Bytes padded(size + DeflateSize::kPadding);
   std::copy(in, in + size, padded.begin());
   LZ77Store tokens;
-  DeflateSize zlib({true, 16, 258, 258, 4096, true, 15, 8, short_matches}, 0);
+  DeflateSize zlib({true, 16, 258, 258, 1024, true, 15, 8, short_matches}, 0);
   zlib.Record(&tokens);
   zlib.Start(padded.data());
   const size_t goal = zlib.Finish(size) / 2048;
@@ -109,6 +109,7 @@ EncoderSettings GetEncoderSettings(const ECTOptions& options, FilterStrategy str
   }
   ZopfliOptions zopfli;
   ZopfliInitOptions(&zopfli, options.Mode, options.DeflateMultithreading, 1, options.Iterations, options.Stagnations, options.Ultra);
+  if (IsExhaustive(options)) zopfli.fast = 0;
   const unsigned count = options.Extreme;
   settings.deflate = [=](const unsigned char* in, size_t size) {
     return count > 1 ? DeflateSeveral(in, size, zopfli, count, threads) : ZopfliDeflate(zopfli, in, size);

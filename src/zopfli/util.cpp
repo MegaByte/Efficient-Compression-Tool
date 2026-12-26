@@ -81,6 +81,7 @@ void ZopfliInitOptions(ZopfliOptions* options, unsigned mode, unsigned multithre
   const ModeOptions& m = kModes[mode - 2];
   options->numiterations = iterations != UINT_MAX ? iterations > 0 ? iterations : 1 : m.numiterations;
   options->numstagnations = stagnations ? stagnations : options->numiterations;
+  options->fast = iterations != UINT_MAX || mode > 5 ? 0 : mode > 3 ? 1 : 2;
   options->searchext = m.searchext;
   options->noblocksplit = m.noblocksplit;
   options->trystatic = m.trystatic;

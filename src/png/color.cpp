@@ -197,10 +197,12 @@ void Convert(const unsigned char* in, const ColorMode& from, unsigned char* out,
   }
 }
 
-ColorStats GetColorStats(const std::vector<PixelRange>& images, unsigned depth) {
+/* step is the number of bytes per sample. */
+template <size_t step>
+static ColorStats GetStats(const std::vector<PixelRange>& images) {
   ColorStats stats;
-  const size_t step = depth / 8, pixel = 4 * step;
-  if (depth == 16) {
+  const size_t pixel = 4 * step;
+  if (step == 2) {
     for (const PixelRange& image : images) {
       for (size_t i = 0; i < image.count * pixel && stats.depth < 16; i += 2) {
         if (image.pixels[i] != image.pixels[i + 1]) stats.depth = 16;
@@ -247,6 +249,10 @@ ColorStats GetColorStats(const std::vector<PixelRange>& images, unsigned depth) 
   }
   for (int k = 0; k < 3; k++) stats.key[k] = key[k * step] << 8 | key[k * step + step - 1];
   return stats;
+}
+
+ColorStats GetColorStats(const std::vector<PixelRange>& images, unsigned depth) {
+  return depth == 16 ? GetStats<2>(images) : GetStats<1>(images);
 }
 
 }  // namespace png

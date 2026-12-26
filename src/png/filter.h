@@ -38,7 +38,7 @@ enum FilterStrategy {
   FILTER_INCREMENTAL, FILTER_INCREMENTAL2, FILTER_INCREMENTAL3,
   /* The best one of these three. */
   FILTER_ALL_INCREMENTAL,
-  /* The better one of FILTER_ENTROPY and FILTER_BRUTE_FORCE_ROWS. */
+  /* Almost the better one of FILTER_ENTROPY and FILTER_BRUTE_FORCE_ROWS, but faster. */
   FILTER_FAST,
   /* The best one of these two and FILTER_BRUTE_FORCE. */
   FILTER_DEFAULT,

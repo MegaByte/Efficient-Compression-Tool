@@ -114,6 +114,15 @@ inline void RelaxRange(float* costs, unsigned* steps, const float* lengthprices,
   }
 }
 
+/* The same for a single length. */
+inline void Relax(float* costs, unsigned* steps, const float* lengthprices, unsigned length, float cost, unsigned dist) {
+  const float x = cost + lengthprices[length];
+  if (x < costs[length]) {
+    costs[length] = x;
+    steps[length] = length + dist;
+  }
+}
+
 /* The most matches that FindAllMatches returns: one for each of the 30 distance symbols,
 and 10 more because after an improvement for a symbol >= 20, the end of its distances
 (1537..32769) takes the place of the next symbols. */
@@ -156,6 +165,8 @@ int FindAllMatches(Chain3* chain, const unsigned char* p, const unsigned char* e
 struct Prices {
   float literals[256];
   float lengths[ZOPFLI_MAX_MATCH + 1];
+  /* For each length, the next one for which a longer match costs more, which can be itself. */
+  uint16_t ends[ZOPFLI_MAX_MATCH + 2];
   std::vector<float> dists = std::vector<float>(ZOPFLI_WINDOW_SIZE);
 
   /* Sets them from the lengths of the symbols. */
@@ -164,6 +175,8 @@ struct Prices {
     for (unsigned i = ZOPFLI_MIN_MATCH; i <= ZOPFLI_MAX_MATCH; i++) {
       lengths[i] = (float)litlens[GetLengthSymbol(i)] + GetLengthExtraBits(i);
     }
+    ends[ZOPFLI_MAX_MATCH + 1] = ends[ZOPFLI_MAX_MATCH] = ZOPFLI_MAX_MATCH;
+    for (unsigned i = ZOPFLI_MAX_MATCH - 1; i >= ZOPFLI_MIN_MATCH; i--) ends[i] = lengths[i + 1] > lengths[i] ? i : ends[i + 1];
     unsigned i = 1;
     for (unsigned symbol = 0; symbol < 30; symbol++) {
       const float price = (float)distlengths[symbol] + GetDistSymbolExtraBits(symbol);
@@ -183,6 +196,14 @@ int RemoveUselessMatches(uint16_t* matches, int numvalues) {
     matches[size++] = matches[i + 1];
   }
   return size;
+}
+
+/* The size of the symbols with these statistics, without extra bits. */
+double GetPrice(const SymbolCounts& counts, const SymbolStats& stats) {
+  double price = 0;
+  for (unsigned i = 0; i < kNumLitLens; i++) price += (double)counts.litlens[i] * stats.litlens[i];
+  for (unsigned i = 0; i < kNumDists; i++) price += (double)counts.dists[i] * stats.dists[i];
+  return price;
 }
 
 /* Finds the cheapest way to encode a block, possibly several times with other prices. */
@@ -272,6 +293,17 @@ void Parser::FindSteps() {
   } next = NOTHING;
   unsigned maxdist = 0;
 
+  /* The cost of a position, and for each of its matches the length and the lowest price of a
+  distance for that length. */
+  struct Position {
+    int nummatches = 0;
+    float cost = 0;
+    unsigned lengths[ZOPFLI_MAX_MATCH];
+    float distprices[ZOPFLI_MAX_MATCH];
+  } positions[2];
+  Position* previous = &positions[0];
+  Position* current = &positions[1];
+
   if (find) finder = StartMatchFinder();
   costs[0] = 0;
   std::fill(costs_.begin() + 1, costs_.end(), FLT_MAX);
@@ -283,6 +315,7 @@ void Parser::FindSteps() {
       /* Keep the costs small, as floats have only 24 significant bits. */
       const float base = costs[j];
       for (size_t k = j; k <= j + ZOPFLI_MAX_MATCH && k <= end - start_; k++) costs[k] -= base;
+      previous->nummatches = 0;
     }
 
     if (next == LONG_RUN) {
@@ -307,6 +340,7 @@ void Parser::FindSteps() {
           finder->SkipInRun(count);
         }
         i += count;
+        previous->nummatches = 0;
       }
       next = i + ZOPFLI_MAX_MATCH < end ? RUN : NOTHING;
     }
@@ -336,7 +370,7 @@ void Parser::FindSteps() {
 
       /* A match can also be used for a shorter length, and a longer match can have a
       cheaper distance. */
-      float distprices[ZOPFLI_MAX_MATCH];
+      float* const distprices = current->distprices;
       unsigned dists[ZOPFLI_MAX_MATCH];
       float distprice = FLT_MAX;
       unsigned dist = 0;
@@ -351,11 +385,28 @@ void Parser::FindSteps() {
         dists[k] = dist;
       }
       unsigned first = ZOPFLI_MIN_MATCH;
+      int longer = costs[j] >= previous->cost ? 0 : previous->nummatches;
       for (int k = 0; k < nummatches; k++) {
         const unsigned last = matches[2 * k];
-        RelaxRange(costs + j, steps + j, lengthprices, first, last, costs[j] + distprices[k], dists[k] << 9);
+        const float cost = costs[j] + distprices[k];
+        /* Often, the previous position could reach the same ones, with matches that are longer by one
+        byte. If these do not cost more, only the lengths with a lower price than the next one can
+        be better. For few lengths, it is not worth it to look at them separately. */
+        while (longer < previous->nummatches && previous->lengths[longer] < std::min<unsigned>(last + 1, ZOPFLI_MAX_MATCH)) longer++;
+        if (longer < previous->nummatches && previous->distprices[longer] <= distprices[k] && last - first >= 8) {
+          for (unsigned c = prices_.ends[first]; c < last; c = prices_.ends[c + 1]) Relax(costs + j, steps + j, lengthprices, c, cost, dists[k] << 9);
+          Relax(costs + j, steps + j, lengthprices, last, cost, dists[k] << 9);
+        } else {
+          RelaxRange(costs + j, steps + j, lengthprices, first, last, cost, dists[k] << 9);
+        }
+        current->lengths[k] = last;
         first = last + 1;
       }
+      current->nummatches = nummatches;
+      current->cost = costs[j];
+      std::swap(current, previous);
+    } else {
+      previous->nummatches = 0;
     }
     if (find && storematches_) matches_[matchpos] = numvalues;
     if (storematches_) matchpos += numvalues + 1;
@@ -610,6 +661,7 @@ LZ77Store OptimalParse(const ZopfliOptions& options, const unsigned char* in, si
     } else {
       stagnations++;
     }
+    if (options.fast > 1 && options.isPNG && GetPrice(stats.counts, laststats) < GetPrice(stats.counts, stats) * 1.01) break;
 
     if (i == 4) {
       keptstats = beststats;

@@ -30,6 +30,11 @@ struct ZopfliOptions {
   /* Stops after this many iterations without improvement. */
   int numstagnations;
 
+  /* Leaves out what takes long for a small gain. With 1, these are the last improvements of the
+  finished blocks. With 2, also most of those before, and for PNG a second iteration if the
+  statistics for the first one were good. */
+  unsigned fast;
+
   /* Blocks up to this many bytes only use the fixed code. */
   unsigned skipdynamic;
 

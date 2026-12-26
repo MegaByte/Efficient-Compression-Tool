@@ -595,7 +595,7 @@ void RefineBlocks(const ZopfliOptions& options, const unsigned char* in, std::ve
   const Refiner refiner(options, in);
   const unsigned threads = options.multithreading;
   /* For PNG, this takes too much time below -8. */
-  const bool thorough = options.searchext >= 2 || !options.isPNG;
+  const bool thorough = options.searchext >= 2 || (!options.isPNG && options.fast < 2);
 
   std::vector<RefinedBlock> refined(blocks->size());
   RunJobs(refined.size(), threads, [&](size_t i) {
@@ -628,6 +628,7 @@ void RefineBlocks(const ZopfliOptions& options, const unsigned char* in, std::ve
     for (Block& block : part) blocks->push_back(std::move(block));
   }
 
+  if (options.fast) return;
   MoveBoundaries(blocks->size(), threads, 4, [&](size_t i) {return refiner.MoveFinalBoundary(&(*blocks)[i], &(*blocks)[i + 1]);});
   RunJobs(blocks->size(), threads, [&](size_t i) {refiner.ImproveCode(&(*blocks)[i]);});
 }
