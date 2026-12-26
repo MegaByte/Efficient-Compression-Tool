@@ -237,8 +237,8 @@ void StillImage::AddBestTrials(size_t max, size_t limit, bool orders) {
 void StillImage::AddFilterTrials() {
   const ColorMode mode = trials_[0].mode;
   const bool filtered = trials_[0].strategy != FILTER_NONE;
-  /* With palettes, it is wrong more often. */
-  const size_t limit = ranked_[0].size + ranked_[0].size / 20 * (filtered && mode.type == PALETTE ? 10 : 1);
+  /* It often overestimates how much filters help, for example with noise, and even more with palettes. */
+  const size_t limit = ranked_[0].size + ranked_[0].size / 20 * (!filtered ? 1 : mode.type == PALETTE ? 10 : 5);
   for (const RankedMode& ranked : ranked_) {
     if (ranked.filtered == filtered || ranked.mode.type != mode.type) continue;
     if (ranked.size <= limit) AddTrial(filtered ? FILTER_NONE : GetUsualStrategy(), ranked.mode);
@@ -301,7 +301,9 @@ size_t StillImage::Estimate(const Trial& trial) {
     const auto known = known_.find(fingerprint);
     if (known != known_.end() && known->second.estimate) return known->second.estimate + rest;
   }
-  const size_t size = MakeZlib(FastDeflate(filtered.data(), filtered.size(), thorough_ || small_ || level_ > 5 ? 9 : 6), filtered.data(), filtered.size()).size();
+  /* Below 7, the difference between data with and without filters can be very wrong. */
+  const int level = thorough_ || small_ || level_ > 5 ? 9 : 7;
+  const size_t size = MakeZlib(FastDeflate(filtered.data(), filtered.size(), level), filtered.data(), filtered.size()).size();
   std::lock_guard<std::mutex> lock(mutex_);
   known_[fingerprint].estimate = size;
   estimate_ = std::min(estimate_, size + rest);
